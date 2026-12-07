@@ -4627,8 +4627,10 @@ onBeforeUnmount(() => {
 				<span class="muted ellipsis foot-path">{{ cwdLabel(state.cwd, state.remote) }}</span>
 				<button type="button" class="iconbtn foot-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
 					<svg viewBox="0 0 16 16" aria-hidden="true">
-						<circle cx="8" cy="8" r="2.2" />
-						<path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+						<path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+						<circle cx="5.5" cy="4" r="1.3" />
+						<circle cx="10.5" cy="8" r="1.3" />
+						<circle cx="7" cy="12" r="1.3" />
 					</svg>
 				</button>
 				<!-- No nifetun extension, no tunnel control: the bridge reports whether it is usable -->
@@ -4851,8 +4853,10 @@ onBeforeUnmount(() => {
 					</span>
 					<button type="button" class="iconbtn top-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
-							<circle cx="8" cy="8" r="2.2" />
-							<path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+							<path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+							<circle cx="5.5" cy="4" r="1.3" />
+							<circle cx="10.5" cy="8" r="1.3" />
+							<circle cx="7" cy="12" r="1.3" />
 						</svg>
 					</button>
 					<span class="dot" :class="{ busy: streaming, offline: !online }"></span>
@@ -5632,12 +5636,6 @@ onBeforeUnmount(() => {
 							<p v-if="usageLine && statsVisible" class="composer-stats">
 								<span class="ellipsis">{{ usageLine }}</span>
 							</p>
-							<button type="button" class="composer-settings" title="Settings" aria-label="Settings" @click="openSettings('general')">
-								<svg viewBox="0 0 16 16" aria-hidden="true">
-									<circle cx="8" cy="8" r="2.2" />
-									<path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
-								</svg>
-							</button>
 						</div>
 
 						<div class="foot-right">

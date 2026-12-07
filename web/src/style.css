@@ -4879,8 +4879,8 @@ img {
 }
 
 .mm-tag.current {
-	border-color: color-mix(in oklab, var(--accent) 45%, var(--line));
-	background: var(--accent-soft);
+	border-color: var(--line);
+	background: var(--hover);
 	color: var(--text);
 }
 
@@ -6193,8 +6193,11 @@ img {
 	gap: 10px;
 }
 .settings-card .mm-row.current {
-	background: var(--accent-soft);
-	box-shadow: inset 2px 0 var(--accent);
+	background: transparent;
+	box-shadow: none;
+}
+.settings-card .mm-row.current .mm-row-name {
+	font-weight: 600;
 }
 .settings-card .mm-row:hover {
 	background: var(--hover);
@@ -6310,15 +6313,15 @@ img {
 	--sidebar: #ffffff;
 	--hover: #f2f2f1;
 	--active: #ececeb;
-	--line: #e5e5e2;
-	--line-soft: #efefec;
+	--line: #d5d5cf;
+	--line-soft: #e7e7e2;
 	--text: #151515;
 	--muted: #6b6f76;
 	--dim: #8a8e95;
 	--bubble: #f3f3f1;
 	--surface: #ffffff;
-	--surface-2: #f8f8f6;
-	--surface-3: #efefec;
+	--surface-2: #f7f7f5;
+	--surface-3: #ecece8;
 	--well: #fbfbfa;
 	--accent-soft: color-mix(in oklab, var(--accent) 14%, transparent);
 }
@@ -6338,9 +6341,6 @@ html[data-theme="light"] :is(.settings-search, .settings-segmented, .mm-filter, 
 	background-color: var(--well);
 	color: var(--text);
 	border-color: var(--line);
-}
-html[data-theme="light"] .mm-row.current {
-	background: var(--accent-soft);
 }
 html[data-theme="light"] .composer-box,
 html[data-theme="light"] .composer {
@@ -6383,6 +6383,63 @@ html[data-font-size="large"] .app {
 }
 :root[data-density="compact"] .process-body {
 	gap: 4px;
+}
+
+/* Light edges: fills alone disappear on white, so give the interactive surfaces a real border. */
+html[data-theme="light"] .settings-card {
+	border: 1px solid var(--line-soft);
+}
+html[data-theme="light"] .top-actions-pill {
+	border-color: var(--line);
+	background: var(--surface-2);
+}
+html[data-theme="light"] .queue {
+	background: var(--surface-2);
+}
+html[data-theme="light"] .edit-card {
+	background: var(--surface-2);
+	border-color: color-mix(in oklab, var(--accent) 45%, var(--line));
+}
+html[data-theme="light"] .settings-search {
+	border: 1px solid var(--line);
+	background: #fff;
+}
+html[data-theme="light"] .settings-segmented {
+	border: 1px solid var(--line-soft);
+	background: #f5f5f3;
+}
+html[data-theme="light"] .settings-segmented button.on {
+	background: #fff;
+	box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.05);
+}
+html[data-theme="light"] .settings-nav-item.active {
+	background: var(--active);
+	box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+html[data-theme="light"] .settings-switch {
+	background: #cfcfc9;
+	box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.08);
+}
+html[data-theme="light"] .settings-device-form,
+html[data-theme="light"] .tool-body,
+html[data-theme="light"] .process-body {
+	border-color: var(--line);
+}
+html[data-theme="light"] .bubble {
+	border: 1px solid var(--line-soft);
+}
+html[data-theme="light"] .composer-box {
+	border: 1px solid var(--line);
+}
+html[data-theme="light"] :is(.menu, .model-menu, .session-menu, .workspace-menu, .search-panel, .modal-card) {
+	border: 1px solid var(--line);
+}
+html[data-theme="light"] .settings-card .mm-field input,
+html[data-theme="light"] .settings-card .mm-field textarea,
+html[data-theme="light"] .settings-card .mm-kv-row input,
+html[data-theme="light"] .settings-card .mm-tier input,
+html[data-theme="light"] .settings-card .mm-filter {
+	border-color: var(--line);
 }
 
 /* Reduce motion: the marquee still moves its content, but the transition is a jump. */
@@ -6526,8 +6583,7 @@ html[data-reduce-motion="true"] *::after {
 .file-input-hidden {
 	display: none;
 }
-.composer-plus,
-.composer-settings {
+.composer-plus {
 	flex: 0 0 auto;
 	width: 28px;
 	height: 28px;
@@ -6536,20 +6592,15 @@ html[data-reduce-motion="true"] *::after {
 	border-radius: 999px;
 	color: var(--muted);
 }
-.composer-plus svg,
-.composer-settings svg {
+.composer-plus svg {
 	width: 14px;
 	height: 14px;
 	stroke: currentColor;
 	stroke-width: 1.6;
 }
-.composer-plus:hover,
-.composer-settings:hover {
+.composer-plus:hover {
 	background: var(--hover);
 	color: var(--text);
-}
-.composer-settings {
-	margin-left: 2px;
 }
 
 .foot-settings {
@@ -6642,7 +6693,6 @@ html[data-theme="light"] :is(
 	border-color: var(--line);
 }
 html[data-theme="light"] :is(
-	.mm-row.current,
 	.menu-item.active,
 	.workspace-tab.on,
 	.workspace-option.selected,
