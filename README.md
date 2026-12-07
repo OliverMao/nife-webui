@@ -424,15 +424,35 @@ From the browser:
   input is used in both states
 - model chip in the composer lists available/scoped models with a filter, `setModel` runs in the CLI
   session so the terminal switches too; models without credentials are reported, not switched
-- `Manage models` in the model menu is the editor for `~/.nife/agent/models.json` (the path itself
-  is only a tooltip on the header). A provider rail on the left, alphabetical with row counts,
-  filters the catalog on the right, and the catalog is grouped by provider: each group opens with a
-  plain header (provider id, its endpoint, an `Edit` link into the provider form) followed by its
-  models - name, `current`/`override`/`no key` state, id, limits, resolved endpoint and how many
-  advanced blocks it sets. `Add model` writes a new row (an existing provider, or a brand-new one
-  with its base URL, API and optional key), the pencil opens the row's form, the bin deletes it
-  (also removing an `modelOverrides` entry and the empty scaffolding, since an empty `models: []`
-  would fail the whole file).
+- one **Settings** dialog holds the page's preferences. Open it from the gear in the sidebar footer,
+  the gear in the topbar, the gear beside the composer stats, `Ctrl/Cmd+,`, or `Manage models` in the
+  model menu. The left rail groups `General`, `Chat`, `About`, and the `Workspace` tabs `Models` and
+  `Devices`; the search field indexes tab names, every setting row, model names, provider ids and
+  device names, and clicking a result switches tab and flashes the row. On narrow windows the rail
+  becomes a horizontal tab row and the dialog goes full-screen.
+- **General** stores appearance in `localStorage` (`nife-webui.settings.v1`): theme (`Dark`, `Light`,
+  `System`), accent colour, density (`Comfortable`/`Compact`), interface font size and a reduce-motion
+  switch. The light palette is a full token remap, not an inverted page: the sidebar, composer,
+  menus, transcript, code blocks and model manager all read the same `--surface`/`--text` variables.
+  **Chat** changes the send shortcut (`Enter` or `Ctrl/Cmd+Enter`), whether usage stats are always
+  shown, shown when the turn settles, or hidden, and whether a live reply auto-scrolls. **About**
+  shows the extension version, machine identity and the agent/models/session paths from the snapshot.
+- the **Models** tab is the editor for `~/.nife/agent/models.json` (the path sits under the title and
+  in the search index). A provider rail on the left, alphabetical with row counts, filters the
+  catalog on the right, and the catalog is grouped by provider: each group opens with a two-line
+  header (provider id, its endpoint, an `Edit` link into the provider form) followed by its models -
+  name, `current`/`override`/`no key` state, id, limits, resolved endpoint and how many advanced
+  blocks it sets. Rows show their edit/delete actions on hover or keyboard focus; the current row is
+  a quiet accent wash with a 2px left bar. `Add model` writes a new row (an existing provider, or a
+  brand-new one with its base URL, API and optional key), `Add provider` creates a provider entry on
+  its own (no model required), the pencil opens the row's form, the bin deletes it (also removing an
+  `modelOverrides` entry and the empty scaffolding, since an empty `models: []` would fail the whole
+  file). The form footer says `Saved` / `Unsaved changes` / `Not saved yet`, disables `Save` when an
+  existing entry is pristine, and asks before discarding a dirty form.
+- the **Devices** tab lists the same SSH hosts as the New Work picker (name, `user@host:port`, last
+  probe, `未测试`/`已连接`/`连接失败`), with add, edit, test and remove. The form is the picker's
+  device form without the directory browser: name, host, user, port, identity file, password (stored
+  separately, never read back), proxy jump, then `Test` and `Save`.
 - Every field models.json accepts is editable: identity and endpoint, capabilities (reasoning,
   text/image input, context window, max output), pricing (four rates plus the `tiers` table), and an
   `Advanced` block with `thinkingLevelMap`, image/request limits, `promptCache`, `headers`,

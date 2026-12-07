@@ -55,6 +55,7 @@ const transcriptBody = ref(null);
 let resizeObserver;
 const inputEl = ref(null);
 const composerBox = ref(null);
+const fileInput = ref(null);
 const sidebarOpen = ref(false);
 const collapsed = ref(localStorage.getItem("nife-webui.collapsed") === "1");
 // Conversation mode: Work declares the coding tools; Chat declares none and uses nife's chat prompt.
@@ -299,6 +300,8 @@ const deviceDraft = ref({ alias: "", host: "", user: "", port: "", identity: "",
 const deviceStatus = ref("");
 const deviceBad = ref(false);
 const deviceBusy = ref(false);
+const hostTesting = ref("");
+const hostTestText = reactive({});
 
 const browseDir = ref("");
 const browseParent = ref(null);
@@ -346,8 +349,279 @@ const modelManagerError = ref("");
 const modelFilter = ref("");
 const modelProviderFilter = ref(""); // provider selected in the manager's rail
 const modelForm = ref(null); // create/edit view over one row
+const modelFormOriginal = ref("");
 const modelFormError = ref("");
+const modelFormDirty = computed(
+	() => Boolean(modelForm.value) && JSON.stringify(modelForm.value) !== modelFormOriginal.value,
+);
+function setModelForm(form) {
+	modelForm.value = form;
+	modelFormOriginal.value = form ? JSON.stringify(form) : "";
+}
 const modelDelete = ref(null); // row waiting for the inline delete confirmation
+
+/* ------------------------------------------------------------------ settings
+ * One dialog for appearance, chat behaviour, models, devices and about. The old model manager
+ * modal becomes the Models tab; everything here is page-local and stored in localStorage.
+ */
+const SETTINGS_KEY = "nife-webui.settings.v1";
+const DEFAULT_SETTINGS = {
+	theme: "dark",
+	accent: "#6b8fe8",
+	density: "comfortable",
+	fontSize: "default",
+	reduceMotion: false,
+	sendKey: "enter",
+	showStats: "always",
+	autoScroll: true,
+};
+function readStoredSettings() {
+	try {
+		const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+		return { ...DEFAULT_SETTINGS, ...(raw && typeof raw === "object" ? raw : {}) };
+	} catch {
+		return { ...DEFAULT_SETTINGS };
+	}
+}
+const appSettings = reactive(readStoredSettings());
+const settingsOpen = ref(false);
+const settingsTab = ref("general");
+const settingsQuery = ref("");
+const settingsContentEl = ref(null);
+const settingsSearchEl = ref(null);
+let systemThemeQuery = null;
+const ACCENTS = [
+	{ value: "#6b8fe8", label: "Blue" },
+	{ value: "#17b88b", label: "Mint" },
+	{ value: "#c084fc", label: "Violet" },
+	{ value: "#f59e0b", label: "Amber" },
+	{ value: "#f2777a", label: "Coral" },
+	{ value: "#9a9da3", label: "Graphite" },
+];
+const settingsTabs = [
+	{ id: "general", label: "General", group: "", icon: "gear", keywords: "appearance theme accent density font motion" },
+	{ id: "chat", label: "Chat", group: "", icon: "chat", keywords: "composer send shortcut scroll stats" },
+	{ id: "models", label: "Models", group: "Workspace", icon: "cube", keywords: "providers endpoints api keys catalog models.json" },
+	{ id: "devices", label: "Devices", group: "Workspace", icon: "terminal", keywords: "ssh remote hosts server" },
+	{ id: "about", label: "About", group: "", icon: "info", keywords: "version paths machine build" },
+];
+const settingsNavGroups = computed(() => {
+	const groups = [];
+	for (const tab of settingsTabs) {
+		let group = groups.find((entry) => entry.label === tab.group);
+		if (!group) {
+			group = { label: tab.group, tabs: [] };
+			groups.push(group);
+		}
+		group.tabs.push(tab);
+	}
+	return groups;
+});
+const settingsTabLabel = (id) => settingsTabs.find((tab) => tab.id === id)?.label ?? id;
+const SETTINGS_INDEX = [
+	{ tab: "general", label: "Theme", keywords: "dark light system appearance color" },
+	{ tab: "general", label: "Accent color", keywords: "color highlight" },
+	{ tab: "general", label: "Density", keywords: "compact comfortable spacing" },
+	{ tab: "general", label: "Font size", keywords: "text scale" },
+	{ tab: "general", label: "Reduce motion", keywords: "animation accessibility" },
+	{ tab: "chat", label: "Send shortcut", keywords: "enter ctrl enter keyboard" },
+	{ tab: "chat", label: "Auto-scroll", keywords: "scroll follow transcript" },
+	{ tab: "chat", label: "Usage stats", keywords: "tokens context messages tools" },
+	{ tab: "models", label: "Add model", keywords: "new model create" },
+	{ tab: "models", label: "Add provider", keywords: "new provider endpoint" },
+	{ tab: "models", label: "models.json", keywords: "path file reload" },
+	{ tab: "devices", label: "Add SSH device", keywords: "new device host" },
+	{ tab: "devices", label: "SSH devices", keywords: "remote hosts keys password" },
+	{ tab: "about", label: "Version", keywords: "build release" },
+	{ tab: "about", label: "Paths", keywords: "models.json sessions agent directory" },
+];
+const settingsSearchRows = computed(() => {
+	const rows = [...SETTINGS_INDEX];
+	for (const model of state.value.models ?? []) {
+		rows.push({
+			tab: "models",
+			label: model.name || model.id,
+			hint: model.provider,
+			provider: model.provider,
+			keywords: `${model.id} ${model.provider}`,
+		});
+	}
+	for (const provider of modelManager.value?.providers ?? []) {
+		rows.push({
+			tab: "models",
+			label: provider.id,
+			hint: provider.baseUrl || "provider",
+			provider: provider.id,
+			keywords: `provider ${provider.id} ${provider.baseUrl ?? ""}`,
+		});
+	}
+	for (const host of hostRows.value) {
+		rows.push({
+			tab: "devices",
+			label: host.alias,
+			hint: `${host.user ? `${host.user}@` : ""}${host.host}`,
+			keywords: `ssh ${host.alias} ${host.host}`,
+		});
+	}
+	return rows;
+});
+const settingsSearchGroups = computed(() => {
+	const query = settingsQuery.value.trim().toLowerCase();
+	if (!query) return null;
+	const groups = new Map();
+	for (const row of settingsSearchRows.value) {
+		const hay = `${row.label} ${row.hint ?? ""} ${row.keywords ?? ""}`.toLowerCase();
+		if (!hay.includes(query)) continue;
+		if (!groups.has(row.tab)) groups.set(row.tab, []);
+		const list = groups.get(row.tab);
+		if (list.length < 12) list.push(row);
+	}
+	return [...groups].map(([tab, rows]) => ({ tab, label: settingsTabLabel(tab), rows }));
+});
+function applyAppSettings() {
+	const root = document.documentElement;
+	const systemLight =
+		typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: light)").matches;
+	const theme = appSettings.theme === "system" ? (systemLight ? "light" : "dark") : appSettings.theme;
+	root.dataset.theme = theme;
+	root.dataset.density = appSettings.density;
+	root.dataset.fontSize = appSettings.fontSize;
+	root.dataset.reduceMotion = appSettings.reduceMotion ? "true" : "false";
+	root.style.setProperty("--accent", appSettings.accent);
+	root.style.setProperty("--accent-soft", `${appSettings.accent}14`);
+}
+function saveAppSettings() {
+	try {
+		localStorage.setItem(SETTINGS_KEY, JSON.stringify(appSettings));
+	} catch {
+		// private mode: the settings still apply to this tab
+	}
+}
+watch(
+	appSettings,
+	() => {
+		applyAppSettings();
+		saveAppSettings();
+	},
+	{ deep: true },
+);
+applyAppSettings();
+
+async function openSettings(tab = "general") {
+	settingsOpen.value = true;
+	settingsTab.value = tab;
+	settingsQuery.value = "";
+	menu.value = null;
+	if (tab === "models") await openModelManager();
+	else if (!modelManager.value) void loadModelManager();
+	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
+	else void loadHosts();
+	await nextTick();
+	settingsContentEl.value?.focus?.({ preventScroll: true });
+}
+
+function closeSettings() {
+	if (modelManagerBusy.value) return;
+	if (modelForm.value && modelFormDirty.value && !window.confirm("Discard unsaved changes?")) return;
+	settingsOpen.value = false;
+	settingsTab.value = "general";
+	settingsQuery.value = "";
+	modelForm.value = null;
+	modelFormOriginal.value = "";
+	modelDelete.value = null;
+	modelFormError.value = "";
+	modelManagerError.value = "";
+}
+
+async function switchSettingsTab(tab) {
+	if (tab === "models" && !modelManager.value) await openModelManager();
+	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
+	settingsTab.value = tab;
+	settingsQuery.value = "";
+	await nextTick();
+	settingsContentEl.value?.scrollTo?.({ top: 0 });
+}
+
+async function openSettingsResult(row) {
+	settingsQuery.value = "";
+	if (row.tab === "models" && modelForm.value) {
+		cancelModelForm();
+		if (modelForm.value) return;
+	}
+	if (row.tab === "models" && !modelManager.value) await openModelManager();
+	if (row.tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
+	if (row.tab === "models") {
+		modelFilter.value = "";
+		modelProviderFilter.value = row.provider ?? "";
+	}
+	settingsTab.value = row.tab;
+	await nextTick();
+	if (row.label === "Add model") {
+		startCreateModel();
+		return;
+	}
+	if (row.label === "Add provider") {
+		startCreateProvider();
+		return;
+	}
+	if (row.label === "Add SSH device") {
+		startDeviceForm();
+		return;
+	}
+	const escaped =
+		typeof CSS !== "undefined" && typeof CSS.escape === "function"
+			? CSS.escape(row.label)
+			: String(row.label).replace(/["\\]/g, "\\$&");
+	const target = settingsContentEl.value?.querySelector(`[data-settings-label="${escaped}"]`);
+	if (target) {
+		target.scrollIntoView({ block: "center", behavior: "smooth" });
+		target.classList.add("settings-flash");
+		window.setTimeout(() => target.classList.remove("settings-flash"), 1400);
+	} else if (row.tab === "models") {
+		modelFilter.value = row.label;
+	}
+}
+
+const emptySuggestions = computed(() =>
+	isChat.value
+		? [
+				{ label: "Explain a concept", text: "Explain how " },
+				{ label: "Compare options", text: "Compare " },
+				{ label: "Think it through", text: "Help me think through " },
+			]
+		: [
+				{ label: "Explain this repo", text: "Explain the structure of this repository." },
+				{ label: "Find a bug", text: "Look for a likely bug in this project and explain how to fix it." },
+				{ label: "Write tests", text: "Add tests for the most important behavior in this project." },
+			],
+);
+
+/** Keep Tab inside the settings dialog; the page behind it is not part of this task. */
+function trapSettingsFocus(event) {
+	const card = event.currentTarget;
+	const focusable = [...card.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])')].filter(
+		(node) => !node.disabled && node.offsetParent !== null,
+	);
+	if (focusable.length === 0) return;
+	const first = focusable[0];
+	const last = focusable[focusable.length - 1];
+	if (event.shiftKey && document.activeElement === first) {
+		event.preventDefault();
+		last.focus();
+	} else if (!event.shiftKey && document.activeElement === last) {
+		event.preventDefault();
+		first.focus();
+	}
+}
+
+function useSuggestion(value) {
+	text.value = value;
+	nextTick(() => {
+		resize();
+		inputEl.value?.focus();
+	});
+}
+
 const subagents = ref([]);
 const notice = ref("");
 const noticeStyle = ref({});
@@ -1101,6 +1375,10 @@ watch(compacting, (running) => {
 
 const progressPercent = computed(() => (compacting.value ? sweepPercent.value : (contextPercent.value ?? 0)));
 
+const statsVisible = computed(
+	() => appSettings.showStats === "always" || (appSettings.showStats === "done" && !streaming.value),
+);
+
 const usageLine = computed(() => {
 	const stats = state.value.stats;
 	const usage = state.value.usage;
@@ -1260,18 +1538,24 @@ const SCROLL_KEYS = new Set(["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home
  */
 let followFrame = 0;
 let followTries = 0;
-function follow() {
+function follow(force = false) {
 	if (followFrame) return;
 	followFrame = requestAnimationFrame(() => {
 		followFrame = 0;
 		const el = transcript.value;
 		if (!el || !stick.value) return;
+		// Manual scroll: a live turn must not drag the reader back down. Sending and the Latest button
+		// pass force so those explicit actions still land on the tail.
+		if (!force && !appSettings.autoScroll && streaming.value) {
+			stick.value = false;
+			return;
+		}
 		trimWindow();
 		writeScrollTop(el, el.scrollHeight);
 		// content can grow between reading scrollHeight and writing scrollTop (a markdown delta, an
 		// image decoding); one more frame settles it instead of leaving the view a line short
 		if (atBottom() || ++followTries > 2) followTries = 0;
-		else follow();
+		else follow(force);
 	});
 }
 
@@ -1280,13 +1564,15 @@ function scrollToBottom() {
 	// the window may be parked in the middle of the history; reopen it on the tail before following
 	if (runEnd.value !== Number.POSITIVE_INFINITY || rows.value.length - runStart.value > WIN_MAX * 2) openWindow();
 	stick.value = true;
-	follow();
+	follow(true);
 }
 
-/** Enter sends; Shift+Enter breaks the line. Composition must finish first (IME picks with Enter). */
+/** Enter sends by default; Ctrl/Cmd+Enter is the alternative. IME composition must finish first. */
 function onComposerKeydown(event) {
-	if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-	if (event.isComposing) return;
+	if (event.key !== "Enter" || event.altKey || event.isComposing) return;
+	const modifier = event.ctrlKey || event.metaKey;
+	const sendWithModifier = appSettings.sendKey === "ctrl-enter";
+	if (sendWithModifier ? !modifier : modifier || event.shiftKey) return;
 	event.preventDefault();
 	send();
 }
@@ -1534,8 +1820,6 @@ function handle(payload) {
 			}
 			// the prompt being edited belongs to the session that just went away
 			cancelEdit();
-			// the manager's highlight belongs to the session that just went away
-			closeModelManager();
 			loadState();
 			loadGroups({ reveal: true });
 			break;
@@ -1752,7 +2036,8 @@ async function clearDevicePassword() {
 function deviceState(host) {
 	if (host.status?.error) return "连接失败";
 	if (host.status?.ms) return `已连接 · ${host.status.ms}ms`;
-	return host.profile?.os || "已连接";
+	if (host.profile?.os) return host.profile.os;
+	return "未测试";
 }
 
 function deviceStateTitle(host) {
@@ -1761,6 +2046,41 @@ function deviceStateTitle(host) {
 	const parts = [host.profile?.os, host.profile?.kernel].filter(Boolean);
 	if (when) parts.push(`测试于 ${when}`);
 	return parts.join(" · ");
+}
+
+async function testHostAlias(host) {
+	if (hostTesting.value) return;
+	hostTesting.value = host.alias;
+	hostTestText[host.alias] = "连接中…";
+	const result = await postDetailed("hosts/test", { alias: host.alias });
+	hostTesting.value = "";
+	if (!result.ok) {
+		hostTestText[host.alias] = result.message || "连接失败";
+		return;
+	}
+	const profile = result.data?.profile ?? {};
+	hostTestText[host.alias] = `连接成功 · ${profile.os || profile.kernel || "unknown"} · ${profile.user || ""} · ${result.data?.ms ?? "?"}ms`;
+	hostRows.value = hostRows.value.map((entry) =>
+		entry.alias === host.alias
+			? { ...entry, profile, status: { at: Date.now(), ms: result.data?.ms } }
+			: entry,
+	);
+}
+
+async function removeHostAlias(host) {
+	if (deviceBusy.value) return;
+	if (!window.confirm(`删除设备“${host.alias}”？`)) return;
+	deviceBusy.value = true;
+	const result = await postDetailed("hosts/remove", { alias: host.alias });
+	deviceBusy.value = false;
+	if (!result.ok) {
+		showNotice(result.message || "删除失败");
+		return;
+	}
+	hostRows.value = Array.isArray(result.data?.hosts)
+		? result.data.hosts
+		: hostRows.value.filter((entry) => entry.alias !== host.alias);
+	showNotice("设备已删除");
 }
 
 function startDeviceForm(host) {
@@ -2957,6 +3277,13 @@ function removeFile(id) {
 	files.value = files.value.filter((entry) => entry.id !== id);
 }
 
+/** A picked file goes through the same path as a dropped one: images inline, other files upload. */
+function onFilePick(event) {
+	const picked = [...(event.target?.files ?? [])];
+	if (event.target) event.target.value = "";
+	if (picked.length > 0) void attachDropped(picked);
+}
+
 /** Files dropped anywhere in the page: images attach inline, everything else becomes a path. */
 function onDrop(event) {
 	if (compacting.value) {
@@ -3408,7 +3735,7 @@ function startCreateModel() {
 	const form = emptyModelForm("create");
 	form.provider = (providers.find((provider) => provider.defined) ?? providers[0])?.id ?? "";
 	if (modelProviderFilter.value) form.provider = modelProviderFilter.value;
-	modelForm.value = form;
+	setModelForm(form);
 }
 
 function startEditModel(row) {
@@ -3451,7 +3778,7 @@ function startEditModel(row) {
 	form.canEditEndpoint = row.source === "models";
 	form.endpointSource = row.endpointSource ?? "inherited";
 	form.inheritedEndpoint = row.endpoint ?? "";
-	modelForm.value = form;
+	setModelForm(form);
 }
 
 /** The provider form: everything the entry holds except its models and its key's value. */
@@ -3479,12 +3806,27 @@ function startEditProvider(provider) {
 	form.compatText = jsonText(entry.compat);
 	form.hasKey = Boolean(row.hasKey);
 	form.defined = row.defined !== false;
-	modelForm.value = form;
+	setModelForm(form);
+}
+
+/** A provider that does not exist yet. The id becomes editable; saving writes the entry. */
+function startCreateProvider() {
+	const form = emptyModelForm("provider");
+	form.provider = "";
+	form.name = "";
+	form.baseUrl = "";
+	form.api = "openai-completions";
+	form.defined = false;
+	modelDelete.value = null;
+	modelFormError.value = "";
+	setModelForm(form);
 }
 
 function cancelModelForm() {
 	if (modelManagerBusy.value) return;
+	if (modelFormDirty.value && !window.confirm("Discard unsaved changes?")) return;
 	modelForm.value = null;
+	modelFormOriginal.value = "";
 	modelFormError.value = "";
 }
 
@@ -3637,12 +3979,27 @@ async function saveModelForm() {
 		return;
 	}
 	modelForm.value = null;
+	modelFormOriginal.value = "";
 	await loadModelManager();
 	await loadState();
 	showNotice(form.mode === "create" ? "Model added" : "Model saved");
 }
 
 async function saveProviderForm(form) {
+	if (!String(form.provider ?? "").trim()) {
+		modelFormError.value = "Provider id is required";
+		return;
+	}
+	if (!form.defined) {
+		if (!String(form.baseUrl ?? "").trim()) {
+			modelFormError.value = "Base URL is required for a new provider";
+			return;
+		}
+		if (!String(form.api ?? "").trim()) {
+			modelFormError.value = "API is required for a new provider";
+			return;
+		}
+	}
 	const compat = parseJsonObject(form.compatText, "Compat");
 	if (compat.error) {
 		modelFormError.value = compat.error;
@@ -3651,6 +4008,7 @@ async function saveProviderForm(form) {
 	modelManagerBusy.value = true;
 	const result = await postDetailed("models/provider", {
 		provider: form.provider,
+		create: !form.defined,
 		name: form.name,
 		baseUrl: form.baseUrl,
 		api: form.api,
@@ -3667,6 +4025,7 @@ async function saveProviderForm(form) {
 		return;
 	}
 	modelForm.value = null;
+	modelFormOriginal.value = "";
 	await loadModelManager();
 	await loadState();
 	showNotice("Provider saved");
@@ -3699,6 +4058,8 @@ async function openModelManager() {
 	modelManagerError.value = "";
 	modelFilter.value = "";
 	modelProviderFilter.value = "";
+	settingsOpen.value = true;
+	settingsTab.value = "models";
 	const response = await fetch(api("models"));
 	if (!response.ok) {
 		showNotice((await response.text()).slice(0, 200) || "could not load models");
@@ -3725,14 +4086,7 @@ async function loadModelManager() {
 }
 
 function closeModelManager() {
-	if (modelManagerBusy.value) return;
-	modelManager.value = null;
-	modelForm.value = null;
-	modelDelete.value = null;
-	modelFilter.value = "";
-	modelProviderFilter.value = "";
-	modelManagerError.value = "";
-	modelFormError.value = "";
+	closeSettings();
 }
 
 async function onThinkingChange(index) {
@@ -3908,6 +4262,8 @@ async function onTranscriptClick(event) {
 
 onMounted(async () => {
 	const query = window.matchMedia("(max-width: 820px)");
+	systemThemeQuery = window.matchMedia("(prefers-color-scheme: light)");
+	systemThemeQuery.addEventListener("change", applyAppSettings);
 	narrow.value = query.matches;
 	query.addEventListener("change", (event) => {
 		narrow.value = event.matches;
@@ -3937,6 +4293,12 @@ onMounted(async () => {
 	window.addEventListener("keydown", (event) => {
 		// keyboard scrolling is a gesture too, otherwise PageUp/ArrowUp would be read as a clamp
 		if (SCROLL_KEYS.has(event.key)) markGesture();
+		if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+			event.preventDefault();
+			if (settingsOpen.value) closeSettings();
+			else void openSettings("general");
+			return;
+		}
 		if (event.key !== "Escape") return;
 		menu.value = null;
 		tunnelMenu.value = false;
@@ -3965,12 +4327,12 @@ onMounted(async () => {
 			closeSearch();
 			return;
 		}
-		if (modelForm.value) {
-			cancelModelForm();
-			return;
-		}
-		if (modelManager.value) {
-			closeModelManager();
+		if (settingsOpen.value) {
+			if (modelForm.value) {
+				cancelModelForm();
+				return;
+			}
+			closeSettings();
 			return;
 		}
 		cancelEdit();
@@ -3997,6 +4359,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+	systemThemeQuery?.removeEventListener("change", applyAppSettings);
 	cancelAnimationFrame(sweepFrame);
 	if (drainTimer) clearTimeout(drainTimer);
 	resizeObserver?.disconnect();
@@ -4009,7 +4372,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-	<div class="app" :class="{ collapsed, chat: isChat }">
+	<div class="app" :class="{ collapsed, chat: isChat }" :inert="settingsOpen">
 		<nav class="sidebar" :class="{ open: sidebarOpen }">
 			<div v-if="selecting" class="sidebar-head select-head">
 				<span class="select-title">已选择 {{ selectedCount }} 个对话</span>
@@ -4262,6 +4625,12 @@ onBeforeUnmount(() => {
 
 			<div v-else class="sidebar-foot">
 				<span class="muted ellipsis foot-path">{{ cwdLabel(state.cwd, state.remote) }}</span>
+				<button type="button" class="iconbtn foot-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
+					<svg viewBox="0 0 16 16" aria-hidden="true">
+						<circle cx="8" cy="8" r="2.2" />
+						<path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+					</svg>
+				</button>
 				<!-- No nifetun extension, no tunnel control: the bridge reports whether it is usable -->
 				<button
 					v-if="state.tunnelAvailable"
@@ -4480,6 +4849,12 @@ onBeforeUnmount(() => {
 						<span class="agent-dot"></span>
 						{{ child.agent || "agent" }}<template v-if="child.count > 1"> ×{{ child.count }}</template>
 					</span>
+					<button type="button" class="iconbtn top-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
+						<svg viewBox="0 0 16 16" aria-hidden="true">
+							<circle cx="8" cy="8" r="2.2" />
+							<path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+						</svg>
+					</button>
 					<span class="dot" :class="{ busy: streaming, offline: !online }"></span>
 				</div>
 			</header>
@@ -4503,6 +4878,17 @@ onBeforeUnmount(() => {
 									: "This page drives the session running in your terminal. Anything you send here shows up in the CLI too."
 							}}
 						</p>
+						<div class="empty-actions">
+							<button
+								v-for="suggestion in emptySuggestions"
+								:key="suggestion.label"
+								type="button"
+								class="empty-action"
+								@click="useSuggestion(suggestion.text)"
+							>
+								{{ suggestion.label }}
+							</button>
+						</div>
 					</div>
 
 					<div
@@ -5135,6 +5521,10 @@ onBeforeUnmount(() => {
 					></textarea>
 					<div class="composer-foot">
 						<div class="foot-left">
+							<input ref="fileInput" type="file" multiple class="file-input-hidden" @change="onFilePick" />
+							<button type="button" class="composer-plus" title="Attach files" aria-label="Attach files" @click="fileInput?.click()">
+								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
+							</button>
 							<div class="menu-wrap">
 								<button type="button" class="chip" @click.stop="toggleMenu('model')">
 									<span class="ellipsis">{{ modelLabel }}</span>
@@ -5239,9 +5629,15 @@ onBeforeUnmount(() => {
 								</div>
 							</div>
 
-							<p v-if="usageLine" class="composer-stats">
+							<p v-if="usageLine && statsVisible" class="composer-stats">
 								<span class="ellipsis">{{ usageLine }}</span>
 							</p>
+							<button type="button" class="composer-settings" title="Settings" aria-label="Settings" @click="openSettings('general')">
+								<svg viewBox="0 0 16 16" aria-hidden="true">
+									<circle cx="8" cy="8" r="2.2" />
+									<path d="M8 2.2v1.3M8 12.5v1.3M2.2 8h1.3M12.5 8h1.3M3.9 3.9l.9.9M11.2 11.2l.9.9M12.1 3.9l-.9.9M4.8 11.2l-.9.9" />
+								</svg>
+							</button>
 						</div>
 
 						<div class="foot-right">
@@ -5324,21 +5720,409 @@ onBeforeUnmount(() => {
 		</div>
 
 	<!-- The model manager: providers on the left, the catalog on the right, forms over models.json. -->
-	<div v-if="modelManager" class="modal" @click.self="closeModelManager">
-		<div class="modal-card mm-card" role="dialog" aria-modal="true" aria-labelledby="mm-title">
-			<header class="mm-head" :title="modelManager.path">
-				<h2 id="mm-title">Models</h2>
-				<div class="mm-head-actions">
-					<button type="button" class="mm-add" :disabled="modelManagerBusy || Boolean(modelForm)" @click="startCreateModel">
-						<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.75v8.5M3.75 8h8.5" /></svg>
-						<span>Add</span>
-					</button>
-					<button type="button" class="mm-x" title="Close" @click="closeModelManager">
-						<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8" /></svg>
-					</button>
+	<!-- Settings: the one dialog for appearance, chat, models, devices and about. -->
+	<Teleport to="body">
+	<div v-if="settingsOpen" class="settings-modal" @click.self="closeSettings">
+		<div class="settings-card" role="dialog" aria-modal="true" aria-labelledby="settings-title" @keydown.tab="trapSettingsFocus">
+			<aside class="settings-rail">
+				<div class="settings-rail-head">
+					<h2 id="settings-title">Settings</h2>
 				</div>
-			</header>
-			<p v-if="modelManager.warning" class="mm-error" role="alert">{{ modelManager.warning }}</p>
+				<label class="settings-search">
+					<svg viewBox="0 0 16 16" aria-hidden="true">
+						<circle cx="7" cy="7" r="4.2" />
+						<path d="M10.2 10.2L14 14" />
+					</svg>
+					<input
+						ref="settingsSearchEl"
+						v-model="settingsQuery"
+						type="text"
+						placeholder="Search settings"
+						aria-label="Search settings"
+						@keydown.esc.prevent="settingsQuery = ''"
+					/>
+					<button
+						v-if="settingsQuery"
+						type="button"
+						class="settings-search-clear"
+						title="Clear search"
+						aria-label="Clear search"
+						@click="settingsQuery = ''"
+					>
+						×
+					</button>
+				</label>
+
+				<div v-if="settingsSearchGroups" class="settings-search-list">
+					<div v-for="group in settingsSearchGroups" :key="group.tab" class="settings-search-group">
+						<div class="settings-search-group-label">{{ group.label }}</div>
+						<button
+							v-for="row in group.rows"
+							:key="`${group.tab}:${row.label}:${row.hint || ''}`"
+							type="button"
+							class="settings-search-item"
+							@click="openSettingsResult(row)"
+						>
+							<span class="ellipsis">{{ row.label }}</span>
+							<small v-if="row.hint" class="ellipsis">{{ row.hint }}</small>
+						</button>
+					</div>
+					<p v-if="settingsSearchGroups.length === 0" class="settings-search-empty">No matches</p>
+				</div>
+
+				<nav v-else class="settings-nav" aria-label="Settings sections">
+					<div v-for="group in settingsNavGroups" :key="group.label || 'main'" class="settings-nav-group">
+						<div v-if="group.label" class="settings-nav-label">{{ group.label }}</div>
+						<button
+							v-for="tab in group.tabs"
+							:key="tab.id"
+							type="button"
+							class="settings-nav-item"
+							:class="{ active: settingsTab === tab.id }"
+							:aria-current="settingsTab === tab.id ? 'page' : undefined"
+							@click="switchSettingsTab(tab.id)"
+						>
+							<svg v-if="tab.icon === 'gear'" viewBox="0 0 16 16" aria-hidden="true">
+								<circle cx="8" cy="8" r="2.4" />
+								<path d="M8 1.8v1.5M8 12.7v1.5M1.8 8h1.5M12.7 8h1.5M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1" />
+							</svg>
+							<svg v-else-if="tab.icon === 'chat'" viewBox="0 0 16 16" aria-hidden="true">
+								<path d="M3 3.5h10v6H7l-3 2.5v-2.5H3z" />
+							</svg>
+							<svg v-else-if="tab.icon === 'cube'" viewBox="0 0 16 16" aria-hidden="true">
+								<path d="M8 2.2l5 2.8v6L8 13.8l-5-2.8v-6z" />
+								<path d="M3 5l5 2.8L13 5M8 7.8V13.8" />
+							</svg>
+							<svg v-else-if="tab.icon === 'terminal'" viewBox="0 0 16 16" aria-hidden="true">
+								<rect x="2.5" y="3" width="11" height="10" rx="1.5" />
+								<path d="M5 6l2 2-2 2M9 10h2.5" />
+							</svg>
+							<svg v-else viewBox="0 0 16 16" aria-hidden="true">
+								<circle cx="8" cy="8" r="5.5" />
+								<path d="M8 7.2v3.2M8 5.2v.2" />
+							</svg>
+							<span>{{ tab.label }}</span>
+						</button>
+					</div>
+				</nav>
+
+				<div class="settings-rail-foot" :title="state.cwd">
+					<span class="ellipsis">{{ state.version ? `v${state.version}` : "dev" }}</span>
+					<span class="settings-rail-dot"></span>
+					<span class="ellipsis">{{ cwdLabel(state.cwd, state.remote) }}</span>
+				</div>
+			</aside>
+
+			<main class="settings-main">
+				<button type="button" class="settings-close" title="Close settings" aria-label="Close settings" @click="closeSettings">
+					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
+				</button>
+				<div
+					ref="settingsContentEl"
+					class="settings-content"
+					:class="{ 'settings-content-fixed': settingsTab === 'models' }"
+					tabindex="-1"
+				>
+					<section v-if="settingsTab === 'general'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>General</h1>
+								<p>How Nife Web looks and feels on this machine.</p>
+							</div>
+						</header>
+
+						<div class="settings-section" data-settings-label="Theme">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Theme</span>
+									<span class="settings-row-desc">Dark, light, or follow the system appearance.</span>
+								</div>
+								<div class="settings-segmented">
+									<button
+										v-for="option in [{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'System' }]"
+										:key="option.value"
+										type="button"
+										:class="{ on: appSettings.theme === option.value }"
+										@click="appSettings.theme = option.value"
+									>
+										{{ option.label }}
+									</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Accent color">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Accent color</span>
+									<span class="settings-row-desc">Used for selection, focus rings and the send button.</span>
+								</div>
+								<div class="settings-swatches">
+									<button
+										v-for="accent in ACCENTS"
+										:key="accent.value"
+										type="button"
+										class="settings-swatch"
+										:class="{ on: appSettings.accent === accent.value }"
+										:style="{ '--swatch': accent.value }"
+										:title="accent.label"
+										:aria-label="accent.label"
+										@click="appSettings.accent = accent.value"
+									></button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Density">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Density</span>
+									<span class="settings-row-desc">Comfortable adds breathing room; compact fits more rows.</span>
+								</div>
+								<div class="settings-segmented">
+									<button
+										v-for="option in [{ value: 'comfortable', label: 'Comfortable' }, { value: 'compact', label: 'Compact' }]"
+										:key="option.value"
+										type="button"
+										:class="{ on: appSettings.density === option.value }"
+										@click="appSettings.density = option.value"
+									>
+										{{ option.label }}
+									</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Font size">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Font size</span>
+									<span class="settings-row-desc">Scales the interface without changing the code font.</span>
+								</div>
+								<div class="settings-segmented">
+									<button
+										v-for="option in [{ value: 'small', label: 'Small' }, { value: 'default', label: 'Default' }, { value: 'large', label: 'Large' }]"
+										:key="option.value"
+										type="button"
+										:class="{ on: appSettings.fontSize === option.value }"
+										@click="appSettings.fontSize = option.value"
+									>
+										{{ option.label }}
+									</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Reduce motion">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Reduce motion</span>
+									<span class="settings-row-desc">Turn off marquee, modal and transcript animations.</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: appSettings.reduceMotion }"
+									role="switch"
+									:aria-checked="appSettings.reduceMotion"
+									@click="appSettings.reduceMotion = !appSettings.reduceMotion"
+								>
+									<span></span>
+								</button>
+							</div>
+						</div>
+					</section>
+
+					<section v-else-if="settingsTab === 'chat'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>Chat</h1>
+								<p>How the composer and the transcript behave while a reply streams.</p>
+							</div>
+						</header>
+
+						<div class="settings-section" data-settings-label="Send shortcut">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Send shortcut</span>
+									<span class="settings-row-desc">The other key inserts a new line.</span>
+								</div>
+								<div class="settings-segmented">
+									<button type="button" :class="{ on: appSettings.sendKey === 'enter' }" @click="appSettings.sendKey = 'enter'">Enter</button>
+									<button type="button" :class="{ on: appSettings.sendKey === 'ctrl-enter' }" @click="appSettings.sendKey = 'ctrl-enter'">Ctrl / ⌘ + Enter</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Usage stats">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Usage stats</span>
+									<span class="settings-row-desc">Messages, tools, context, tokens and cost under the composer.</span>
+								</div>
+								<div class="settings-segmented">
+									<button type="button" :class="{ on: appSettings.showStats === 'always' }" @click="appSettings.showStats = 'always'">Always</button>
+									<button type="button" :class="{ on: appSettings.showStats === 'done' }" @click="appSettings.showStats = 'done'">When done</button>
+									<button type="button" :class="{ on: appSettings.showStats === 'off' }" @click="appSettings.showStats = 'off'">Off</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Auto-scroll">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Auto-scroll</span>
+									<span class="settings-row-desc">Follow new text while a reply streams. Manual keeps your reading position.</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: appSettings.autoScroll }"
+									role="switch"
+									:aria-checked="appSettings.autoScroll"
+									@click="appSettings.autoScroll = !appSettings.autoScroll"
+								>
+									<span></span>
+								</button>
+							</div>
+						</div>
+					</section>
+
+					<section v-else-if="settingsTab === 'devices'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>Devices</h1>
+								<p>SSH hosts this page can run a conversation on. Nothing is installed there.</p>
+							</div>
+							<div class="settings-panel-actions">
+								<button type="button" class="settings-btn" data-settings-label="Add SSH device" :disabled="deviceBusy" @click="startDeviceForm()">Add device</button>
+							</div>
+						</header>
+
+						<div class="settings-section" data-settings-label="SSH devices">
+							<div v-for="host in hostRows" :key="host.alias" class="settings-device" :data-settings-label="host.alias">
+								<div class="settings-device-copy">
+									<span class="settings-device-name">{{ host.alias }}</span>
+									<span class="settings-device-target">
+										{{ host.user ? `${host.user}@` : "" }}{{ host.host }}{{ host.port ? `:${host.port}` : "" }}
+									</span>
+									<span v-if="host.profile" class="settings-device-meta">
+										{{ host.profile.os || host.profile.kernel || "unknown" }} · {{ host.profile.user || "" }}
+									</span>
+									<span v-if="hostTestText[host.alias]" class="settings-device-test">{{ hostTestText[host.alias] }}</span>
+								</div>
+								<span
+									class="settings-device-state"
+									:class="{ ok: host.status && !host.status.error, bad: host.status?.error }"
+									:title="deviceStateTitle(host)"
+								>
+									{{ deviceState(host) }}
+								</span>
+								<div class="settings-device-actions">
+									<button type="button" class="settings-icon-btn" title="Test connection" :disabled="Boolean(hostTesting)" @click="testHostAlias(host)">
+										<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" /></svg>
+									</button>
+									<button type="button" class="settings-icon-btn" title="Edit device" @click="startDeviceForm(host)">
+										<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8l2 2L6 12H4v-2z" /></svg>
+									</button>
+									<button type="button" class="settings-icon-btn danger" title="Remove device" @click="removeHostAlias(host)">
+										<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V2.5h3v2M4.8 4.5l.6 9h5.2l.6-9" /></svg>
+									</button>
+								</div>
+							</div>
+							<p v-if="!hostRows.length" class="settings-empty">No SSH devices yet. Add one to run a conversation on another machine.</p>
+						</div>
+
+						<div v-if="deviceForm" class="settings-section settings-device-form">
+							<div class="settings-section-head">
+								<h2 class="settings-form-title">{{ deviceForm === "new" ? "New device" : `Edit ${deviceForm}` }}</h2>
+							</div>
+							<div class="settings-form-grid">
+								<label class="settings-field">
+									<span>Name</span>
+									<input v-model="deviceDraft.alias" type="text" spellcheck="false" placeholder="router" />
+								</label>
+								<label class="settings-field">
+									<span>Host</span>
+									<input v-model="deviceDraft.host" type="text" spellcheck="false" placeholder="192.168.1.1" />
+								</label>
+								<label class="settings-field">
+									<span>User</span>
+									<input v-model="deviceDraft.user" type="text" spellcheck="false" placeholder="root" />
+								</label>
+								<label class="settings-field">
+									<span>Port</span>
+									<input v-model="deviceDraft.port" type="text" inputmode="numeric" placeholder="22" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>Identity file</span>
+									<input v-model="deviceDraft.identity" type="text" spellcheck="false" placeholder="~/.ssh/id_ed25519 (empty uses ssh-agent)" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>Password<template v-if="deviceHasPassword"> (saved — leave blank to keep)</template></span>
+									<input v-model="deviceDraft.password" type="password" autocomplete="new-password" :placeholder="deviceHasPassword ? 'saved' : 'optional when no key is available'" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>Proxy jump</span>
+									<input v-model="deviceDraft.proxyJump" type="text" spellcheck="false" placeholder="optional" />
+								</label>
+							</div>
+							<p v-if="deviceStatus" class="settings-form-status" :class="{ bad: deviceBad }">{{ deviceStatus }}</p>
+							<div class="settings-form-actions">
+								<button v-if="deviceForm !== 'new'" type="button" class="settings-btn danger" :disabled="deviceBusy" @click="removeDevice()">Remove</button>
+								<button v-if="deviceHasPassword" type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="clearDevicePassword()">Clear password</button>
+								<span class="settings-grow"></span>
+								<button type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="deviceForm = null">Cancel</button>
+								<button type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="testDevice()">Test</button>
+								<button type="button" class="settings-btn primary" :disabled="deviceBusy" @click="saveDevice()">Save</button>
+							</div>
+						</div>
+					</section>
+
+					<section v-else-if="settingsTab === 'about'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>About</h1>
+								<p>What this page is running and where it keeps its files.</p>
+							</div>
+						</header>
+						<div class="settings-section" data-settings-label="Version">
+							<div class="settings-about-row"><span>Version</span><strong>{{ state.version || "dev" }}</strong></div>
+							<div class="settings-about-row"><span>Machine</span><strong>{{ state.machine?.label || "unknown" }}</strong></div>
+							<div class="settings-about-row"><span>Host</span><strong>{{ state.machine?.host || "unknown" }}</strong></div>
+						</div>
+						<div class="settings-section" data-settings-label="Paths">
+							<div class="settings-about-row"><span>Agent directory</span><code>{{ state.paths?.agent || "—" }}</code></div>
+							<div class="settings-about-row"><span>models.json</span><code>{{ state.paths?.models || "—" }}</code></div>
+							<div class="settings-about-row"><span>Sessions</span><code>{{ state.paths?.sessions || "—" }}</code></div>
+							<div class="settings-about-row"><span>Current session</span><code>{{ state.paths?.session || currentFile || "—" }}</code></div>
+						</div>
+					</section>
+
+					<section v-else class="settings-panel settings-models">
+						<header class="settings-panel-head">
+							<div>
+								<h1>Models</h1>
+								<p data-settings-label="models.json">
+									Providers and models from
+									<code :title="modelManager?.path">{{ modelManager?.path || "models.json" }}</code>.
+								</p>
+							</div>
+							<div v-if="!modelForm" class="settings-panel-actions">
+								<button type="button" class="settings-btn" data-settings-label="Add model" :disabled="modelManagerBusy" @click="startCreateModel">
+									Add model
+								</button>
+								<button type="button" class="settings-btn" data-settings-label="Add provider" :disabled="modelManagerBusy" @click="startCreateProvider">
+									Add provider
+								</button>
+								<button type="button" class="settings-btn ghost" :disabled="modelManagerBusy" @click="loadModelManager">
+									Reload
+								</button>
+							</div>
+						</header>
+
+						<template v-if="modelManager">
+							<p v-if="modelManager.warning" class="mm-error" role="alert">{{ modelManager.warning }}</p>
 
 			<!-- one form at a time: a model, a new model, or a provider -->
 			<template v-if="modelForm">
@@ -5352,7 +6136,9 @@ onBeforeUnmount(() => {
 								modelForm.mode === "create"
 									? "New model"
 									: modelForm.mode === "provider"
-										? modelForm.provider
+										? modelForm.defined
+											? modelForm.provider
+											: "New provider"
 										: modelForm.name || modelForm.id
 							}}
 						</h3>
@@ -5361,7 +6147,9 @@ onBeforeUnmount(() => {
 								modelForm.mode === "create"
 									? modelForm.provider || "provider"
 									: modelForm.mode === "provider"
-										? "provider"
+										? modelForm.defined
+											? "provider"
+											: "new provider"
 										: `${modelForm.provider} · ${modelForm.id}`
 							}}
 						</span>
@@ -5371,11 +6159,12 @@ onBeforeUnmount(() => {
 						<!-- provider: everything the entry holds except its models and the key's value -->
 						<template v-if="modelForm.mode === 'provider'">
 							<section class="mm-section">
-								<div class="mm-section-head"><h4>Endpoint</h4></div>
+								<div class="mm-section-head"><h4>{{ modelForm.mode === "provider" ? "Provider" : "Endpoint" }}</h4></div>
 								<div class="mm-grid">
 									<label class="mm-field">
 										<span>Id</span>
-										<input :value="modelForm.provider" disabled />
+										<input v-if="modelForm.defined" :value="modelForm.provider" disabled />
+										<input v-else v-model.trim="modelForm.provider" spellcheck="false" placeholder="provider id" />
 									</label>
 									<label class="mm-field">
 										<span>Name</span>
@@ -5582,8 +6371,23 @@ onBeforeUnmount(() => {
 
 					<p v-if="modelFormError" class="mm-error" role="alert">{{ modelFormError }}</p>
 					<footer class="mm-actions">
+						<span class="mm-save-state" :class="{ dirty: modelFormDirty }">
+							{{
+								modelForm.mode === "create" || (modelForm.mode === "provider" && !modelForm.defined)
+									? "Not saved yet"
+									: modelFormDirty
+										? "Unsaved changes"
+										: "Saved"
+							}}
+						</span>
+						<span class="settings-grow"></span>
 						<button type="button" class="mm-secondary" :disabled="modelManagerBusy" @click="cancelModelForm">Cancel</button>
-						<button type="button" class="mm-primary" :disabled="modelManagerBusy || !modelManager.writable" @click="saveModelForm">
+						<button
+							type="button"
+							class="mm-primary"
+							:disabled="modelManagerBusy || !modelManager.writable || (modelForm.mode === 'edit' && !modelFormDirty) || (modelForm.mode === 'provider' && modelForm.defined && !modelFormDirty)"
+							@click="saveModelForm"
+						>
 							{{ modelManagerBusy ? "Saving…" : modelForm.mode === "create" ? "Add model" : "Save" }}
 						</button>
 					</footer>
@@ -5628,7 +6432,7 @@ onBeforeUnmount(() => {
 
 						<div class="mm-rows">
 							<div v-for="group in modelGroups" :key="group.provider" class="mm-group">
-								<div class="mm-group-head">
+								<div class="mm-group-head" :data-settings-label="group.provider">
 									<span class="mm-group-label">Provider</span>
 									<p class="mm-group-name ellipsis" :title="group.provider">{{ group.provider }}</p>
 									<p class="mm-group-url ellipsis" :title="group.info?.entry?.baseUrl">
@@ -5649,6 +6453,7 @@ onBeforeUnmount(() => {
 								:key="`${row.provider}/${row.id}`"
 								class="mm-row"
 								:class="{ current: row.current }"
+								:data-settings-label="row.name || row.id"
 							>
 								<template v-if="modelDelete && modelDelete.provider === row.provider && modelDelete.id === row.id">
 									<p class="mm-row-confirm">Delete “{{ modelDelete.name }}”?</p>
@@ -5713,7 +6518,13 @@ onBeforeUnmount(() => {
 					<option v-for="provider in modelProviderRows" :key="provider.id" :value="provider.id" />
 				</datalist>
 			</template>
+						</template>
+						<p v-else class="settings-loading">{{ modelManagerError || "Loading models…" }}</p>
+					</section>
+				</div>
+			</main>
 		</div>
 	</div>
+	</Teleport>
 	</div>
 </template>

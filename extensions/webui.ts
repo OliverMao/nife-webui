@@ -119,6 +119,16 @@ const CHAT_SYSTEM_PROMPT = `You are a helpful conversation assistant. You are in
  * to the directory nife happened to start in. A session header carries the project cwd, which lets
  * `switchSession` rebuild the runtime (and its tools) for that directory.
  */
+/** Version of this extension, read once so About can show what the page is running. */
+const WEBUI_VERSION = (() => {
+	try {
+		const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf-8"));
+		return typeof pkg.version === "string" ? pkg.version : "dev";
+	} catch {
+		return "dev";
+	}
+})();
+
 const WEBUI_DATA_DIR = join(dirname(getAgentDir()), "webui");
 const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
@@ -2337,7 +2347,14 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 	return {
 		sid: target.sid,
 		kind: target.kind,
+		version: WEBUI_VERSION,
 		machine: MACHINE,
+		paths: {
+			agent: getAgentDir(),
+			models: modelsJsonPath(),
+			sessions: join(WEBUI_DATA_DIR, targetWorkspace(b, target)),
+			session: manager.getSessionFile(),
+		},
 		sessionId: manager.getSessionId(),
 		sessionFile: manager.getSessionFile(),
 		name: target.kind === "host" ? b.api.getSessionName() : workerName(target.worker),
@@ -3660,15 +3677,34 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (providerId.error) return send(res, 400, providerId.error);
 		const { root, content, error: loadError } = await readModelsJson();
 		if (loadError) return send(res, 409, loadError);
-		const providerEntry = root?.providers?.[providerId.id];
-		if (!root || !providerEntry || typeof providerEntry !== "object") {
-			return send(
-				res,
-				400,
-				`${providerId.id} is registered outside models.json, so its endpoint cannot be edited here`,
-			);
+		if (!root) return send(res, 409, "models.json could not be read");
+		let providerEntry = root.providers?.[providerId.id];
+		let created = false;
+		if (!providerEntry || typeof providerEntry !== "object") {
+			// Creating a provider is the provider form's job; editing one that lives outside models.json
+			// still gets the old refusal below.
+			if (body.create !== true) {
+				return send(
+					res,
+					400,
+					`${providerId.id} is registered outside models.json, so its endpoint cannot be edited here`,
+				);
+			}
+			const parsedUrl = readBaseUrl(body.baseUrl);
+			if (parsedUrl.error) return send(res, 400, parsedUrl.error);
+			if (!parsedUrl.value) return send(res, 400, "base URL is required for a new provider");
+			const parsedApi = readApi(body.api);
+			if (parsedApi.error) return send(res, 400, parsedApi.error);
+			if (!parsedApi.value) return send(res, 400, "api is required for a new provider");
+			root.providers ??= {};
+			providerEntry = root.providers[providerId.id] = {
+				name: providerId.id,
+				baseUrl: parsedUrl.value,
+				api: parsedApi.value,
+			};
+			created = true;
 		}
-		let changed = false;
+		let changed = created;
 		if (body.name !== undefined) {
 			if (typeof body.name !== "string") return send(res, 400, "name must be a string");
 			const name = body.name.trim();
@@ -3737,6 +3773,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			changed = true;
 		}
 		if (!changed) return send(res, 400, "nothing to save");
+		if (!root) return send(res, 409, "models.json could not be read");
 		let failure: string | null;
 		try {
 			failure = await saveCatalog(b, root, content, providerId.id);
