@@ -431,8 +431,7 @@ From the browser:
   device names, and clicking a result switches tab and flashes the row. On narrow windows the rail
   becomes a horizontal tab row and the dialog goes full-screen.
 - **General** stores appearance in `localStorage` (`nife-webui.settings.v1`): theme (`Dark`, `Light`,
-  `System`), accent colour, density (`Comfortable`/`Compact`), interface font size and a reduce-motion
-  switch. The light palette is a full token remap, not an inverted page: the sidebar, composer,
+  `System`), accent colour, density (`Comfortable`/`Compact`) and a reduce-motion switch. The light palette is a full token remap, not an inverted page: the sidebar, composer,
   menus, transcript, code blocks and model manager all read the same `--surface`/`--text` variables.
   **Chat** changes the send shortcut (`Enter` or `Ctrl/Cmd+Enter`), whether usage stats are always
   shown, shown when the turn settles, or hidden, and whether a live reply auto-scrolls. **About**

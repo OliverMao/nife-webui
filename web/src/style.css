@@ -6353,7 +6353,7 @@ html[data-theme="light"] .settings-device:hover {
 	background: var(--hover);
 }
 
-/* Density and font size are applied at the root; px rules stay readable through zoom. */
+/* Density is applied at the root. */
 :root[data-density="compact"] {
 	--settings-pad: 22px 30px;
 }
@@ -6366,13 +6366,6 @@ html[data-theme="light"] .settings-device:hover {
 :root[data-density="compact"] .settings-card .mm-row-main {
 	padding: 6px 8px;
 }
-html[data-font-size="small"] .app {
-	zoom: 0.94;
-}
-html[data-font-size="large"] .app {
-	zoom: 1.06;
-}
-
 :root[data-density="compact"] .session {
 	padding-top: 3px;
 	padding-bottom: 3px;

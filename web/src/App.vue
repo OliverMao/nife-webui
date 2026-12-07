@@ -369,7 +369,6 @@ const DEFAULT_SETTINGS = {
 	theme: "dark",
 	accent: "#6b8fe8",
 	density: "comfortable",
-	fontSize: "default",
 	reduceMotion: false,
 	sendKey: "enter",
 	showStats: "always",
@@ -378,7 +377,9 @@ const DEFAULT_SETTINGS = {
 function readStoredSettings() {
 	try {
 		const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
-		return { ...DEFAULT_SETTINGS, ...(raw && typeof raw === "object" ? raw : {}) };
+		const stored = raw && typeof raw === "object" ? { ...raw } : {};
+		delete stored.fontSize;
+		return { ...DEFAULT_SETTINGS, ...stored };
 	} catch {
 		return { ...DEFAULT_SETTINGS };
 	}
@@ -422,7 +423,6 @@ const SETTINGS_INDEX = [
 	{ tab: "general", label: "Theme", keywords: "dark light system appearance color" },
 	{ tab: "general", label: "Accent color", keywords: "color highlight" },
 	{ tab: "general", label: "Density", keywords: "compact comfortable spacing" },
-	{ tab: "general", label: "Font size", keywords: "text scale" },
 	{ tab: "general", label: "Reduce motion", keywords: "animation accessibility" },
 	{ tab: "chat", label: "Send shortcut", keywords: "enter ctrl enter keyboard" },
 	{ tab: "chat", label: "Auto-scroll", keywords: "scroll follow transcript" },
@@ -485,7 +485,6 @@ function applyAppSettings() {
 	const theme = appSettings.theme === "system" ? (systemLight ? "light" : "dark") : appSettings.theme;
 	root.dataset.theme = theme;
 	root.dataset.density = appSettings.density;
-	root.dataset.fontSize = appSettings.fontSize;
 	root.dataset.reduceMotion = appSettings.reduceMotion ? "true" : "false";
 	root.style.setProperty("--accent", appSettings.accent);
 	root.style.setProperty("--accent-soft", `${appSettings.accent}14`);
@@ -5884,26 +5883,6 @@ onBeforeUnmount(() => {
 										type="button"
 										:class="{ on: appSettings.density === option.value }"
 										@click="appSettings.density = option.value"
-									>
-										{{ option.label }}
-									</button>
-								</div>
-							</div>
-						</div>
-
-						<div class="settings-section" data-settings-label="Font size">
-							<div class="settings-row">
-								<div class="settings-row-copy">
-									<span class="settings-row-label">Font size</span>
-									<span class="settings-row-desc">Scales the interface without changing the code font.</span>
-								</div>
-								<div class="settings-segmented">
-									<button
-										v-for="option in [{ value: 'small', label: 'Small' }, { value: 'default', label: 'Default' }, { value: 'large', label: 'Large' }]"
-										:key="option.value"
-										type="button"
-										:class="{ on: appSettings.fontSize === option.value }"
-										@click="appSettings.fontSize = option.value"
 									>
 										{{ option.label }}
 									</button>
