@@ -321,7 +321,7 @@ const deleting = ref(false);
 const renaming = ref("");
 const renameText = ref("");
 const renameEl = ref(null);
-// Pinned sessions live in localStorage, shared by every project in the workspace.
+// Pinned sessions live on the bridge (and in localStorage as a fallback), shared by every project.
 const pinnedPaths = ref([]);
 // Rows for the pinned section: pins are paths, and a pinned conversation may live in a group that is
 // collapsed and never loaded, so it cannot come from `sessionsByProject`.
@@ -2629,22 +2629,51 @@ const allSelectedPinned = computed(
 	() => selectedSessions.value.length > 0 && selectedSessions.value.every((session) => isPinned(session.path)),
 );
 
-const pinKey = () => `nife-webui.pinned:workspace:${mode.value}`;
+const pinKey = (modeValue = mode.value) => `nife-webui.pinned:workspace:${modeValue}`;
+let pinsLoadId = 0;
 
-function loadPinned() {
+function localPinnedPaths(modeValue) {
 	try {
-		const key = pinKey();
 		// Pins belong to the workspace now, not to one project. Carry the old per-directory list over
 		// once, then keep every project's pins together.
-		const oldKey = `nife-webui.pinned:${state.value.cwd || ""}:${mode.value}`;
+		const key = pinKey(modeValue);
+		const oldKey = `nife-webui.pinned:${state.value.cwd || ""}:${modeValue}`;
 		const olderKey = `nife-webui.pinned:${state.value.cwd || ""}`;
-		const raw = localStorage.getItem(key) ?? localStorage.getItem(oldKey) ?? (mode.value === "work" ? localStorage.getItem(olderKey) : null);
+		const raw = localStorage.getItem(key) ?? localStorage.getItem(oldKey) ?? (modeValue === "work" ? localStorage.getItem(olderKey) : null);
 		const parsed = JSON.parse(raw ?? "[]");
-		pinnedPaths.value = Array.isArray(parsed) ? parsed.filter((path) => typeof path === "string") : [];
-		if (raw !== null && localStorage.getItem(key) === null) savePinned();
+		return Array.isArray(parsed) ? parsed.filter((path) => typeof path === "string") : [];
 	} catch {
-		pinnedPaths.value = [];
+		return [];
 	}
+}
+
+async function loadPinned() {
+	const requestedMode = mode.value;
+	const loadId = ++pinsLoadId;
+	const local = localPinnedPaths(requestedMode);
+	try {
+		const response = await fetch(api(`pins?mode=${encodeURIComponent(requestedMode)}`));
+		if (response.ok) {
+			const data = await response.json();
+			if (loadId !== pinsLoadId || requestedMode !== mode.value) return;
+			const paths = Array.isArray(data.paths) ? data.paths.filter((path) => typeof path === "string") : [];
+			// First visit on this machine: carry a browser-local list into the shared server store once.
+			if (paths.length === 0 && local.length > 0) {
+				pinnedPaths.value = local;
+				void savePinned();
+				void refreshPinnedRows();
+			} else {
+				pinnedPaths.value = paths;
+				void refreshPinnedRows();
+			}
+			return;
+		}
+	} catch {
+		// The server is the source of truth, but a bridge that cannot answer should not wipe the page.
+	}
+	if (loadId !== pinsLoadId || requestedMode !== mode.value) return;
+	pinnedPaths.value = local;
+	if (local.length > 0 && localStorage.getItem(pinKey(requestedMode)) === null) saveLocalPinned(requestedMode);
 	void refreshPinnedRows();
 }
 
@@ -2666,11 +2695,27 @@ async function refreshPinnedRows() {
 	}
 }
 
-function savePinned() {
+function saveLocalPinned(modeValue = mode.value) {
 	try {
-		localStorage.setItem(pinKey(), JSON.stringify(pinnedPaths.value));
+		localStorage.setItem(pinKey(modeValue), JSON.stringify(pinnedPaths.value));
 	} catch {
-		// storage can be disabled; pinning simply does not survive a reload then
+		// storage can be disabled; the server copy still survives a reload
+	}
+}
+
+async function savePinned() {
+	const requestedMode = mode.value;
+	pinsLoadId += 1;
+	saveLocalPinned(requestedMode);
+	try {
+		const response = await fetch(api("pins"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ mode: requestedMode, paths: pinnedPaths.value }),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 120) || "could not save pins");
+	} catch {
+		showNotice("could not save pins on the server; kept in this browser only");
 	}
 }
 
@@ -2690,7 +2735,7 @@ function setPinned(list, pinned) {
 		else next.delete(session.path);
 	}
 	pinnedPaths.value = [...next];
-	savePinned();
+	void savePinned();
 	void refreshPinnedRows();
 }
 
@@ -2840,7 +2885,7 @@ async function confirmDeleteSessions() {
 		sessionsByProject.value = kept;
 		selectedPaths.value = selectedPaths.value.filter((path) => !gone.has(path));
 		pinnedPaths.value = pinnedPaths.value.filter((path) => !gone.has(path));
-		savePinned();
+		void savePinned();
 		if (wasCurrent) {
 			// The conversation that was open is gone: start a fresh one in the same project, the way the
 			// bridge used to move the runtime to an empty session.

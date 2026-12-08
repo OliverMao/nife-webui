@@ -348,8 +348,9 @@ From the browser:
 - hovering a session reveals a `⋯` menu with `重命名`, `置顶`, `多选` and `删除`. Rename edits the
   row in place (Enter commits, Escape cancels) and prefers the stored `session_info` name over the
   first prompt. Pinned rows sort above the rest **within their project group** and keep a pin mark;
-  the pin list is stored in `localStorage` per workspace (not per project), because it is a browser
-  preference, not session content
+  the pin list is stored on the bridge in `~/.nife/webui/pins.json`, with `localStorage` only as a
+  fallback, so pins survive WebUI restarts and its new random port. Existing browser-local pins are
+  imported into the shared store on the first load.
 - after a new conversation's first turn settles, the bridge asks the current model for a short
   title (a separate request, never part of the transcript) and writes the same `session_info` entry
   a manual rename writes. The sidebar updates through `sessions_changed`. A manual name always

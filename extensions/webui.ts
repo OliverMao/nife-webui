@@ -135,6 +135,7 @@ const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
 /** Parsed prose rows live here, never in the process heap; source mtime/size validates each file. */
 const SEARCH_CACHE_DIR = join(WEBUI_DATA_DIR, "search-cache");
+const PINS_FILE = join(WEBUI_DATA_DIR, "pins.json");
 const SEARCH_CACHE_VERSION = 1;
 /** Old Chat sessions lived under each project's nife session directory. Keep reading them. */
 const LEGACY_CHAT_DIR = "webui-chat";
@@ -3765,6 +3766,30 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		);
 	}
 
+	// Pinned session paths live on disk, not only in the page's localStorage: the WebUI port changes
+	// whenever nife restarts, and browser storage is origin-specific. One small file per machine keeps
+	// the pinned section across restarts and across browsers on the same machine.
+	if (req.method === "GET" && path === "/api/pins") {
+		const store = await loadPinnedStore();
+		const wanted = url.searchParams.get("mode") === "chat" ? "chat" : "work";
+		return send(res, 200, JSON.stringify({ mode: wanted, paths: store[wanted] }), "application/json");
+	}
+	if (req.method === "POST" && path === "/api/pins") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 64 * 1024);
+		} catch {
+			return send(res, 400, "bad JSON");
+		}
+		const mode = body.mode === "chat" ? "chat" : "work";
+		const paths = normalizePinnedPaths(body.paths);
+		if (!paths.ok) return send(res, 400, paths.error);
+		const store = await loadPinnedStore();
+		store[mode] = paths.value;
+		await savePinnedStore(store);
+		return send(res, 200, JSON.stringify({ mode, paths: store[mode] }), "application/json");
+	}
+
 	if (req.method === "GET" && path === "/api/sessions/pins") {
 		// Pins are the page's own list of paths, so they can span projects, devices and workspaces.
 		// One request answers "what is in the pinned section" without expanding their groups.
@@ -4535,6 +4560,43 @@ async function loadPrefs(): Promise<Prefs> {
 async function savePrefs(prefs: Prefs): Promise<void> {
 	await mkdir(getAgentDir(), { recursive: true });
 	await writeFile(prefsPath(), `${JSON.stringify(prefs, null, 2)}\n`, "utf8");
+}
+
+type PinnedStore = { work: string[]; chat: string[] };
+type NormalizedPinnedPaths = { ok: true; value: string[] } | { ok: false; error: string };
+
+function normalizePinnedPaths(value: unknown): NormalizedPinnedPaths {
+	if (!Array.isArray(value) || value.length > 200) return { ok: false, error: "paths must be an array of at most 200 entries" };
+	const next: string[] = [];
+	const seen = new Set<string>();
+	for (const entry of value) {
+		if (typeof entry !== "string") return { ok: false, error: "paths must be strings" };
+		const path = entry.trim();
+		if (!path || seen.has(path)) continue;
+		seen.add(path);
+		next.push(path);
+	}
+	return { ok: true, value: next };
+}
+
+async function loadPinnedStore(): Promise<PinnedStore> {
+	const empty = (): PinnedStore => ({ work: [], chat: [] });
+	try {
+		const raw = JSON.parse(await readFile(PINS_FILE, "utf8")) as Partial<Record<"work" | "chat", unknown>>;
+		const work = normalizePinnedPaths(raw.work);
+		const chat = normalizePinnedPaths(raw.chat);
+		if (!work.ok || !chat.ok) return empty();
+		return { work: work.value, chat: chat.value };
+	} catch {
+		return empty();
+	}
+}
+
+async function savePinnedStore(store: PinnedStore): Promise<void> {
+	await mkdir(WEBUI_DATA_DIR, { recursive: true });
+	const temporary = `${PINS_FILE}.${process.pid}.tmp`;
+	await writeFile(temporary, `${JSON.stringify(store, null, 2)}\n`, "utf8");
+	await rename(temporary, PINS_FILE);
 }
 
 function webuiUrl(b: Bridge): string {
