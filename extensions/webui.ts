@@ -1505,6 +1505,18 @@ function workerUI(b: Bridge, worker: Worker): ExtensionUIContext {
 	}) as unknown as ExtensionUIContext;
 }
 
+/** Make a background run say what it is about to run, instead of silently firing commands. */
+const WORKER_COMMAND_PROMPT = `Before every tool call, write one short sentence explaining what you are about to do and why. This is mandatory for anything that runs or delegates work - bash, PowerShell, subagent, or any other command-line tool: the sentence must appear in the assistant message immediately before the tool call, so the user can see what is about to run. If you issue several calls, explain each batch. Do not run a command without this explanation. Avoid speculative commands: if you are unsure, say what you are checking and why.`;
+
+const WORKER_EXTENSION = {
+	name: "webui-worker",
+	factory: (api: ExtensionAPI) => {
+		api.on("before_agent_start", (event) => ({
+			systemPrompt: `${event.systemPrompt}\n\n${WORKER_COMMAND_PROMPT}`,
+		}));
+	},
+};
+
 /** Chat sessions never declare tools and use nife's chat prompt, same rule as the host session. */
 const CHAT_EXTENSION = {
 	name: "webui-chat",
@@ -1538,6 +1550,12 @@ function openWorkerSession(
 			const profile = remoteHost ? await deviceProfile(b, remoteHost) : undefined;
 			const remoteExtension = remote && remoteHost ? remoteExtensionFor(remoteHost.alias, remote.path, profile) : undefined;
 			const settingsManager = SettingsManager.create(worker.cwd, agentDir);
+			const extensionFactories =
+				worker.workspace === "chat"
+					? [CHAT_EXTENSION]
+					: remoteExtension
+						? [WORKER_EXTENSION, remoteExtension]
+						: [WORKER_EXTENSION];
 			const loader = new DefaultResourceLoader({
 				cwd: worker.cwd,
 				agentDir,
@@ -1547,8 +1565,7 @@ function openWorkerSession(
 					...base,
 					extensions: base.extensions.filter((extension) => resolve(extension.resolvedPath) !== WEBUI_MODULE),
 				}),
-				extensionFactories:
-					worker.workspace === "chat" ? [CHAT_EXTENSION] : remoteExtension ? [remoteExtension] : undefined,
+				extensionFactories,
 			});
 			await loader.reload();
 			const modelRuntime = await workerModelRuntime(b);

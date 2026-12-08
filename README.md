@@ -296,7 +296,9 @@ From the browser:
 - **background sessions**: opening a conversation attaches it, it does not replace the terminal's
   runtime. The terminal's own session runs in place; every other conversation the page opens gets
   its own in-process `AgentSession` (`POST /api/attach`), so switching the page away from a running
-  turn keeps it running instead of answering `stop the current turn first`. Two different limits:
+  turn keeps it running instead of answering `stop the current turn first`. Every background
+  runtime is also told to write a short sentence before each tool call, so the page shows what a
+  command is about to do instead of only its output. Two different limits:
   at most 12 session files are open at once (a parsed transcript, cheap) and at most 5 of them hold
   a *runtime* (a whole agent with tools, a model and an event stream). Reading a conversation needs
   only the parse, so opening one - clicking a row, switching Work/Chat - never waits for a
