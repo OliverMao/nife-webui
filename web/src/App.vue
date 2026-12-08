@@ -4545,23 +4545,23 @@ onBeforeUnmount(() => {
 					/>
 					<template v-else>
 						<button type="button" class="session-main" @click="switchTo(session.path)">
+							<span
+								v-if="session.running"
+								class="session-state running"
+								title="正在后台运行"
+								aria-label="running"
+							></span>
+							<span
+								v-else-if="session.done"
+								class="session-state done"
+								title="已完成，点开查看"
+								aria-label="finished"
+							></span>
 							<span class="session-clip">
 								<span class="session-scroll">
 									<span class="session-copy">
 										<span class="session-name">{{ sessionTitle(session) }}</span>
 									</span>
-									<span
-										v-if="session.running"
-										class="session-state running"
-										title="正在后台运行"
-										aria-label="running"
-									></span>
-									<span
-										v-else-if="session.done"
-										class="session-state done"
-										title="已完成，点开查看"
-										aria-label="finished"
-									></span>
 									<svg
 										v-if="group.pinned && session.device"
 										class="session-ssh"
