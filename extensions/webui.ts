@@ -1059,6 +1059,8 @@ interface Worker {
 	opening?: Promise<{ ok: true; session: AgentSession } | { ok: false; message: string }>;
 	unsub?: () => void;
 	running: boolean;
+	/** Page setting: make this run explain each tool call before executing it. */
+	explainCommands: boolean;
 	/** The turn finished while the page was looking at another session: the sidebar shows a dot. */
 	done: boolean;
 	/** Partial assistant text, so switching back mid-turn renders what is streaming. */
@@ -1353,6 +1355,7 @@ function attachSession(b: Bridge, rawPath: string): AttachOutcome {
 		manager,
 		path,
 		running: false,
+		explainCommands: false,
 		done: false,
 		live: null,
 		lastUsed: Date.now(),
@@ -1508,14 +1511,17 @@ function workerUI(b: Bridge, worker: Worker): ExtensionUIContext {
 /** Make a background run say what it is about to run, instead of silently firing commands. */
 const WORKER_COMMAND_PROMPT = `Before every tool call, write one short sentence explaining what you are about to do and why. This is mandatory for anything that runs or delegates work - bash, PowerShell, subagent, or any other command-line tool: the sentence must appear in the assistant message immediately before the tool call, so the user can see what is about to run. If you issue several calls, explain each batch. Do not run a command without this explanation. Avoid speculative commands: if you are unsure, say what you are checking and why.`;
 
-const WORKER_EXTENSION = {
-	name: "webui-worker",
-	factory: (api: ExtensionAPI) => {
-		api.on("before_agent_start", (event) => ({
-			systemPrompt: `${event.systemPrompt}\n\n${WORKER_COMMAND_PROMPT}`,
-		}));
-	},
-};
+function workerExtensionFor(worker: Worker) {
+	return {
+		name: "webui-worker",
+		factory: (api: ExtensionAPI) => {
+			api.on("before_agent_start", (event) => {
+				if (!worker.explainCommands) return;
+				return { systemPrompt: `${event.systemPrompt}\n\n${WORKER_COMMAND_PROMPT}` };
+			});
+		},
+	};
+}
 
 /** Chat sessions never declare tools and use nife's chat prompt, same rule as the host session. */
 const CHAT_EXTENSION = {
@@ -1554,8 +1560,8 @@ function openWorkerSession(
 				worker.workspace === "chat"
 					? [CHAT_EXTENSION]
 					: remoteExtension
-						? [WORKER_EXTENSION, remoteExtension]
-						: [WORKER_EXTENSION];
+						? [workerExtensionFor(worker), remoteExtension]
+						: [workerExtensionFor(worker)];
 			const loader = new DefaultResourceLoader({
 				cwd: worker.cwd,
 				agentDir,
@@ -1708,8 +1714,11 @@ async function promptWorker(
 	worker: Worker,
 	text: string,
 	images: ImageBlock[],
+	explainCommands: boolean,
 ): Promise<{ ok: true } | { ok: false; message: string }> {
 	if (worker.running) return { ok: false, message: "busy" };
+	// The setting travels with the prompt: a worker can outlive the page setting that created it.
+	worker.explainCommands = explainCommands;
 	// The model check needs the runtime, and a worker is built on its first prompt anyway.
 	const opened = await ensureWorkerSession(b, worker);
 	if (!opened.ok) return { ok: false, message: opened.message };
@@ -3427,6 +3436,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, message === "body too large" ? 413 : 400, message);
 		}
 		const text = typeof body.text === "string" ? body.text.trim() : "";
+		const explainCommands = body.explainCommands === true;
 		const images = parseImages(body.images);
 		if (typeof images === "string") return send(res, 400, images);
 		if (!text && images.length === 0) return send(res, 400, "empty prompt");
@@ -3435,7 +3445,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// A background session runs its own loop: the page's queue is per session, so "busy" here only
 		// concerns the conversation the reader is looking at.
 		if (target.kind === "worker") {
-			const outcome = await promptWorker(b, target.worker, text, images);
+			const outcome = await promptWorker(b, target.worker, text, images, explainCommands);
 			return send(res, outcome.ok ? 200 : outcome.message === "busy" ? 409 : 409, outcome.ok ? "ok" : outcome.message);
 		}
 		if (images.length > 0 && !b.ctx.model?.input?.includes("image")) {
@@ -4046,6 +4056,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const request = requestTarget(b, body.sid ?? url.searchParams.get("sid"));
 		if (!request) return send(res, 404, "unknown session");
 		if (targetRunning(b, request)) return send(res, 409, "stop the current turn first");
+		const explainCommands = body.explainCommands === true;
 		const found = contextMessages(targetManager(b, request)).find((message) => message.entryId === entryId);
 		if (!found) return send(res, 404, "unknown entry");
 		if (found.role !== "user") return send(res, 400, "only a prompt can be retried");
@@ -4057,7 +4068,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			const content = found.content;
 			const text = typeof content === "string" ? content : messageText(content);
 			const images = typeof content === "string" ? [] : messageImages(content);
-			const sent = await promptWorker(b, request.worker, text, images);
+			const sent = await promptWorker(b, request.worker, text, images, explainCommands);
 			if (!sent.ok) return send(res, 409, sent.message);
 			broadcast(b, { type: "session_tree", sid: request.sid });
 			return send(res, 200, "ok");

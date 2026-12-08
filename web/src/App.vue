@@ -373,6 +373,7 @@ const DEFAULT_SETTINGS = {
 	sendKey: "enter",
 	showStats: "always",
 	autoScroll: true,
+	explainCommands: false,
 };
 function readStoredSettings() {
 	try {
@@ -426,6 +427,7 @@ const SETTINGS_INDEX = [
 	{ tab: "general", label: "Reduce motion", keywords: "animation accessibility" },
 	{ tab: "chat", label: "Send shortcut", keywords: "enter ctrl enter keyboard" },
 	{ tab: "chat", label: "Auto-scroll", keywords: "scroll follow transcript" },
+	{ tab: "chat", label: "Command explanations", keywords: "worker tool call command explain narration" },
 	{ tab: "chat", label: "Usage stats", keywords: "tokens context messages tools" },
 	{ tab: "models", label: "Add model", keywords: "new model create" },
 	{ tab: "models", label: "Add provider", keywords: "new provider endpoint" },
@@ -2879,7 +2881,11 @@ function clearComposer() {
 /** POSTs one item; resolves with the bridge's answer and marks the turn as in flight on success. */
 async function dispatch(item) {
 	draining.value = true;
-	const result = await postDetailed("prompt", { text: promptTextOf(item), images: item.images });
+	const result = await postDetailed("prompt", {
+		text: promptTextOf(item),
+		images: item.images,
+		explainCommands: appSettings.explainCommands === true,
+	});
 	draining.value = false;
 	if (result.ok) turnPending = true;
 	return result;
@@ -3136,7 +3142,10 @@ async function retryAnswer(item) {
 	}
 	movingBranch.value = true;
 	try {
-		const result = await postDetailed("retry", { entryId: prompt.entryId });
+		const result = await postDetailed("retry", {
+			entryId: prompt.entryId,
+			explainCommands: appSettings.explainCommands === true,
+		});
 		if (!result.ok) {
 			showNotice(result.message || "could not retry this answer");
 			return;
@@ -5958,6 +5967,25 @@ onBeforeUnmount(() => {
 									role="switch"
 									:aria-checked="appSettings.autoScroll"
 									@click="appSettings.autoScroll = !appSettings.autoScroll"
+								>
+									<span></span>
+								</button>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Command explanations">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Command explanations</span>
+									<span class="settings-row-desc">Background runs write a short sentence before each tool call, instead of running it silently.</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: appSettings.explainCommands }"
+									role="switch"
+									:aria-checked="appSettings.explainCommands"
+									@click="appSettings.explainCommands = !appSettings.explainCommands"
 								>
 									<span></span>
 								</button>

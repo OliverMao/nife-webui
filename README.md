@@ -296,9 +296,10 @@ From the browser:
 - **background sessions**: opening a conversation attaches it, it does not replace the terminal's
   runtime. The terminal's own session runs in place; every other conversation the page opens gets
   its own in-process `AgentSession` (`POST /api/attach`), so switching the page away from a running
-  turn keeps it running instead of answering `stop the current turn first`. Every background
-  runtime is also told to write a short sentence before each tool call, so the page shows what a
-  command is about to do instead of only its output. Two different limits:
+  turn keeps it running instead of answering `stop the current turn first`. With **Command
+  explanations** enabled in Settings, every background runtime is also told to write a short
+  sentence before each tool call, so the page shows what a command is about to do instead of only
+  its output. It is off by default. Two different limits:
   at most 12 session files are open at once (a parsed transcript, cheap) and at most 5 of them hold
   a *runtime* (a whole agent with tools, a model and an event stream). Reading a conversation needs
   only the parse, so opening one - clicking a row, switching Work/Chat - never waits for a
@@ -436,7 +437,8 @@ From the browser:
   `System`), accent colour, density (`Comfortable`/`Compact`) and a reduce-motion switch. The light palette is a full token remap, not an inverted page: the sidebar, composer,
   menus, transcript, code blocks and model manager all read the same `--surface`/`--text` variables.
   **Chat** changes the send shortcut (`Enter` or `Ctrl/Cmd+Enter`), whether usage stats are always
-  shown, shown when the turn settles, or hidden, and whether a live reply auto-scrolls. **About**
+  shown, shown when the turn settles, or hidden, whether a live reply auto-scrolls, and whether
+  background runs explain each tool call before executing it (off by default). **About**
   shows the extension version, machine identity and the agent/models/session paths from the snapshot.
 - the **Models** tab is the editor for `~/.nife/agent/models.json` (the path sits under the title and
   in the search index). A provider rail on the left, alphabetical with row counts, filters the
