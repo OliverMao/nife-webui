@@ -323,6 +323,14 @@ From the browser:
   an empty New Work / New Chat is not a row, so there is no group to leave behind either. The
   footer always shows the active project. Search scans every conversation in the current workspace,
   again across projects, and its results carry a project label
+- **approval**: the shield chip in the composer footer offers `完全权限` (default), `替我审批`,
+  and `严格审批` in an upward popover. In `替我审批`, delete/edit/long-sleep shell commands and
+  write/edit/subagent calls are sent to a separate one-shot model review that answers `ALLOW` or
+  `DENY`; a failed review falls back to the user. `严格审批` asks for every tool call. Changing the
+  mode applies to the next tool call, even while a turn is running, and the choice is stored with
+  the page settings.
+- **usage stats**: the composer shows context and `in`/`out`; hovering it reveals messages, tools,
+  cache and cost.
 - the mode selector switches workspace but keeps the current project directory: it opens that
   project's last session in the target workspace, or an empty New Work / New Chat for it. Each
   workspace has its own Recents, pins and search; the page queue belongs to the conversation, so it

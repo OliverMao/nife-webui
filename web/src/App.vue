@@ -374,12 +374,16 @@ const DEFAULT_SETTINGS = {
 	showStats: "always",
 	autoScroll: true,
 	explainCommands: false,
+	approvalMode: "full",
 };
 function readStoredSettings() {
 	try {
 		const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
 		const stored = raw && typeof raw === "object" ? { ...raw } : {};
 		delete stored.fontSize;
+		if (stored.approvalMode !== "full" && stored.approvalMode !== "auto" && stored.approvalMode !== "strict") {
+			delete stored.approvalMode;
+		}
 		return { ...DEFAULT_SETTINGS, ...stored };
 	} catch {
 		return { ...DEFAULT_SETTINGS };
@@ -392,6 +396,11 @@ const settingsQuery = ref("");
 const settingsContentEl = ref(null);
 const settingsSearchEl = ref(null);
 let systemThemeQuery = null;
+const APPROVAL_MODES = [
+	{ value: "full", label: "完全权限", desc: "所有操作直接执行。" },
+	{ value: "auto", label: "替我审批", desc: "有风险的操作先自动审核。" },
+	{ value: "strict", label: "严格审批", desc: "每次操作都需要你确认。" },
+];
 const ACCENTS = [
 	{ value: "#6b8fe8", label: "Blue" },
 	{ value: "#17b88b", label: "Mint" },
@@ -1379,8 +1388,29 @@ const progressPercent = computed(() => (compacting.value ? sweepPercent.value : 
 const statsVisible = computed(
 	() => appSettings.showStats === "always" || (appSettings.showStats === "done" && !streaming.value),
 );
+const approvalModeLabel = computed(
+	() => APPROVAL_MODES.find((mode) => mode.value === appSettings.approvalMode)?.label ?? "完全权限",
+);
+const approvalDesc = computed(
+	() => APPROVAL_MODES.find((mode) => mode.value === appSettings.approvalMode)?.desc ?? "",
+);
 
 const usageLine = computed(() => {
+	const stats = state.value.stats;
+	const usage = state.value.usage;
+	const parts = [];
+	if (usage?.contextWindow) {
+		parts.push(
+			usage.percent != null
+				? `context ${compact(usage.tokens)} / ${compact(usage.contextWindow)} (${Math.round(usage.percent)}%)`
+				: `context — / ${compact(usage.contextWindow)}`,
+		);
+	}
+	if (stats) parts.push(`in ${compact(stats.input)} out ${compact(stats.output)}`);
+	return parts.join(" · ");
+});
+
+const usageDetail = computed(() => {
 	const stats = state.value.stats;
 	const usage = state.value.usage;
 	const parts = [];
@@ -2822,6 +2852,23 @@ async function post(path, body) {
 	return (await postDetailed(path, body)).ok;
 }
 
+/** The mode is page-wide and takes effect on the next tool call, even mid-turn. */
+async function setApprovalMode(mode) {
+	if (appSettings.approvalMode === mode) return;
+	const previous = appSettings.approvalMode;
+	appSettings.approvalMode = mode;
+	const result = await postDetailed("approval", { mode });
+	if (!result.ok) {
+		appSettings.approvalMode = previous;
+		showNotice(result.message || "无法切换审批方式");
+	}
+}
+
+function pickApprovalMode(mode) {
+	menu.value = null;
+	void setApprovalMode(mode);
+}
+
 /**
  * Queued sends belong to one conversation: park the current list when the view moves, so a task
  * typed for A is not delivered into B after a switch.
@@ -2885,6 +2932,7 @@ async function dispatch(item) {
 		text: promptTextOf(item),
 		images: item.images,
 		explainCommands: appSettings.explainCommands === true,
+		approvalMode: appSettings.approvalMode,
 	});
 	draining.value = false;
 	if (result.ok) turnPending = true;
@@ -3145,6 +3193,7 @@ async function retryAnswer(item) {
 		const result = await postDetailed("retry", {
 			entryId: prompt.entryId,
 			explainCommands: appSettings.explainCommands === true,
+			approvalMode: appSettings.approvalMode,
 		});
 		if (!result.ok) {
 			showNotice(result.message || "could not retry this answer");
@@ -4349,6 +4398,8 @@ onMounted(async () => {
 		if (dialog.value) answer(undefined);
 	});
 	await loadState();
+	// A stored mode is page-wide: apply it before the first tool call of a reattached worker.
+	void post("approval", { mode: appSettings.approvalMode });
 	// the first scan lands after the first state request, so give it a moment before ports count as
 	// "new" - otherwise opening the page would announce the servers that were already there
 	noteServices(state.value.services);
@@ -5534,9 +5585,6 @@ onBeforeUnmount(() => {
 					<div class="composer-foot">
 						<div class="foot-left">
 							<input ref="fileInput" type="file" multiple class="file-input-hidden" @change="onFilePick" />
-							<button type="button" class="composer-plus" title="Attach files" aria-label="Attach files" @click="fileInput?.click()">
-								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
-							</button>
 							<div class="menu-wrap">
 								<button type="button" class="chip" @click.stop="toggleMenu('model')">
 									<span class="ellipsis">{{ modelLabel }}</span>
@@ -5641,12 +5689,50 @@ onBeforeUnmount(() => {
 								</div>
 							</div>
 
-							<p v-if="usageLine && statsVisible" class="composer-stats">
+<div v-if="!isChat" class="menu-wrap approval-wrap">
+								<button
+									type="button"
+									class="chip approval-chip"
+									:title="`${approvalModeLabel}：${approvalDesc}`"
+									aria-haspopup="menu"
+									:aria-expanded="menu === 'approval'"
+									@click.stop="toggleMenu('approval')"
+								>
+									<svg class="approval-shield" viewBox="0 0 16 16" aria-hidden="true">
+										<path d="M8 2.3l4.2 1.6v3.3c0 2.6-1.7 4.5-4.2 5.3-2.5-.8-4.2-2.7-4.2-5.3V3.9L8 2.3z" />
+									</svg>
+									<span class="ellipsis">{{ approvalModeLabel }}</span>
+									<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
+								</button>
+								<div v-if="menu === 'approval'" class="menu approval-menu" @click.stop>
+									<div class="menu-label">审批权限</div>
+									<button
+										v-for="mode in APPROVAL_MODES"
+										:key="mode.value"
+										type="button"
+										class="approval-option"
+										:class="{ on: appSettings.approvalMode === mode.value }"
+										:title="mode.desc"
+										@click="pickApprovalMode(mode.value)"
+									>
+										<span class="approval-option-head">
+											<span>{{ mode.label }}</span>
+											<svg v-if="appSettings.approvalMode === mode.value" viewBox="0 0 16 16" aria-hidden="true">
+												<path d="M3.5 8.5l3 3 6-7" />
+											</svg>
+										</span>
+									</button>
+								</div>
+							</div>
+							<p v-if="usageLine && statsVisible" class="composer-stats" :title="usageDetail" :aria-label="usageDetail">
 								<span class="ellipsis">{{ usageLine }}</span>
 							</p>
 						</div>
 
 						<div class="foot-right">
+							<button type="button" class="composer-plus" title="Attach files" aria-label="Attach files" @click="fileInput?.click()">
+								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
+							</button>
 							<button
 								type="button"
 								class="send"
@@ -5699,17 +5785,18 @@ onBeforeUnmount(() => {
 		</div>
 
 		<div v-if="dialog" class="modal">
-			<div class="modal-card">
+			<div class="modal-card" :class="{ 'approval-card': dialog.approval }">
 				<h2>{{ dialog.title }}</h2>
 				<p v-if="dialog.message">{{ dialog.message }}</p>
+				<pre v-if="dialog.detail" class="approval-command">{{ dialog.detail }}</pre>
 				<div v-if="dialog.kind === 'input' || dialog.kind === 'editor'">
 					<textarea v-if="dialog.kind === 'editor'" v-model="dialogText" rows="8" :placeholder="dialog.placeholder"></textarea>
 					<input v-else v-model="dialogText" type="text" :placeholder="dialog.placeholder" />
 				</div>
 				<div class="modal-actions">
 					<template v-if="dialog.kind === 'confirm'">
-						<button type="button" class="ghost" @click="answer(false)">No</button>
-						<button type="button" class="primary" @click="answer(true)">Yes</button>
+						<button type="button" class="ghost" @click="answer(false)">{{ dialog.approval ? "拒绝" : "No" }}</button>
+						<button type="button" class="primary" @click="answer(true)">{{ dialog.approval ? "允许" : "Yes" }}</button>
 					</template>
 					<template v-else-if="dialog.kind === 'select'">
 						<button v-for="option in dialog.options" :key="option" type="button" class="ghost" @click="answer(option)">
