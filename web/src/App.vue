@@ -76,6 +76,7 @@ const narrow = ref(false);
 const groups = ref([]);
 const sessionsByProject = ref({});
 const sessions = computed(() => Object.values(sessionsByProject.value).flat());
+const runningRows = ref([]);
 const expandedProjects = ref([]);
 const loadingProjects = ref([]);
 const groupsMode = ref("");
@@ -437,7 +438,7 @@ const SETTINGS_INDEX = [
 	{ tab: "chat", label: "Send shortcut", keywords: "enter ctrl enter keyboard" },
 	{ tab: "chat", label: "Auto-scroll", keywords: "scroll follow transcript" },
 	{ tab: "chat", label: "Command explanations", keywords: "worker tool call command explain narration" },
-	{ tab: "chat", label: "Usage stats", keywords: "tokens context messages tools" },
+	{ tab: "chat", label: "Usage stats", keywords: "tokens context cache hit rate price cost messages tools" },
 	{ tab: "models", label: "Add model", keywords: "new model create" },
 	{ tab: "models", label: "Add provider", keywords: "new provider endpoint" },
 	{ tab: "models", label: "models.json", keywords: "path file reload" },
@@ -1395,6 +1396,14 @@ const approvalDesc = computed(
 	() => APPROVAL_MODES.find((mode) => mode.value === appSettings.approvalMode)?.desc ?? "",
 );
 
+const cacheHitRate = computed(() => {
+	const stats = state.value.stats;
+	if (!stats) return null;
+	const prompt = stats.input + stats.cacheRead + stats.cacheWrite;
+	if (prompt <= 0 || (stats.cacheRead <= 0 && stats.cacheWrite <= 0)) return null;
+	return Math.round((stats.cacheRead / prompt) * 100);
+});
+
 const usageLine = computed(() => {
 	const stats = state.value.stats;
 	const usage = state.value.usage;
@@ -1406,7 +1415,9 @@ const usageLine = computed(() => {
 				: `context — / ${compact(usage.contextWindow)}`,
 		);
 	}
-	if (stats) parts.push(`in ${compact(stats.input)} out ${compact(stats.output)}`);
+	if (cacheHitRate.value != null) parts.push(`cache ${cacheHitRate.value}%`);
+	const cost = stats ? money(stats.cost) : "";
+	if (cost) parts.push(cost);
 	return parts.join(" · ");
 });
 
@@ -1424,7 +1435,10 @@ const usageDetail = computed(() => {
 	}
 	if (stats) {
 		parts.push(`in ${compact(stats.input)} out ${compact(stats.output)}`);
-		if (stats.cacheRead) parts.push(`cache ${compact(stats.cacheRead)}`);
+		if (stats.cacheRead || stats.cacheWrite) {
+			const rate = cacheHitRate.value != null ? ` (${cacheHitRate.value}%)` : "";
+			parts.push(`cache ${compact(stats.cacheRead)}${rate}`);
+		}
 		const cost = money(stats.cost);
 		if (cost) parts.push(cost);
 	}
@@ -1716,6 +1730,34 @@ function withLiveStatus(rows, clock) {
 	});
 }
 
+/**
+ * Keeps the pinned Running copies in sync for every conversation, not just the open one. The
+ * initial list comes from the snapshot; from then on each session_status event is the truth, so a
+ * turn that starts or ends in another project moves in and out without reloading the sidebar.
+ */
+function trackRunning(payload) {
+	if (payload.type !== "session_status" || !payload.path) return;
+	const path = payload.path;
+	const existing = runningRows.value.find((row) => row.path === path);
+	if (!payload.running) {
+		if (existing) runningRows.value = runningRows.value.filter((row) => row.path !== path);
+		return;
+	}
+	const row = {
+		...(existing ?? {}),
+		sid: payload.sid ?? existing?.sid,
+		path,
+		name: payload.name || existing?.name || projectName(payload.cwd) || "Running",
+		cwd: payload.cwd || existing?.cwd || "",
+		...(payload.device || existing?.device ? { device: payload.device || existing.device } : {}),
+		running: true,
+		done: false,
+	};
+	runningRows.value = existing
+		? runningRows.value.map((entry) => (entry.path === path ? row : entry))
+		: [row, ...runningRows.value];
+}
+
 function patchSessionRow(path, patch) {
 	if (!path) return;
 	if ("running" in patch) rememberStatus(path, patch.running, patch.done);
@@ -1757,6 +1799,7 @@ function fromOtherSession(payload) {
 }
 
 function handle(payload) {
+	trackRunning(payload);
 	if (fromOtherSession(payload)) return;
 	switch (payload.type) {
 		case "message_start":
@@ -1914,6 +1957,7 @@ function connect() {
 }
 
 async function loadState() {
+	const runningClock = statusClock;
 	let response = await fetch(api("state"));
 	if (response.status === 404) {
 		// The background runtime behind this sid was evicted, the file was deleted, or the bridge
@@ -1932,6 +1976,10 @@ async function loadState() {
 	// while this nife process does (a stale one falls back to the re-attach above).
 	setSessionSid(loaded.sid, loaded.sessionFile);
 	state.value = loaded;
+	// A status that arrived while the snapshot was in flight is newer than the snapshot's list.
+	if (statusClock === runningClock) {
+		runningRows.value = Array.isArray(loaded.runningSessions) ? loaded.runningSessions : [];
+	}
 	syncTitle();
 	mode.value = loaded.mode === "chat" ? "chat" : "work";
 	subagents.value = loaded.subagents ?? [];
@@ -3515,7 +3563,7 @@ function scheduleSearch() {
 		return;
 	}
 	searchBusy.value = true;
-	searchTimer = setTimeout(() => void runSearch(query), 180);
+	searchTimer = setTimeout(() => void runSearch(query), 250);
 }
 
 watch(searchQuery, scheduleSearch);
@@ -4517,6 +4565,45 @@ onBeforeUnmount(() => {
 				<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
 				{{ isChat ? "New Chat" : "New Work" }}
 			</button>
+
+			<template v-if="!selecting && runningRows.length">
+				<div class="section-label">Running</div>
+				<div class="running-list" @mouseover="hoverScrollStart" @mouseout="hoverScrollEnd">
+					<div
+						v-for="session in runningRows"
+						:key="session.path"
+						class="session"
+						:class="{ current: session.path === currentFile }"
+					>
+						<button type="button" class="session-main" @click="switchTo(session.path)">
+							<span class="session-state running" title="正在后台运行" aria-label="running"></span>
+							<span class="session-clip">
+								<span class="session-scroll">
+									<span class="session-copy">
+										<span class="session-name">{{ sessionTitle(session) }}</span>
+									</span>
+									<svg
+										v-if="session.device"
+										class="session-ssh"
+										viewBox="0 0 16 16"
+										aria-hidden="true"
+										:title="session.device"
+									>
+										<path d="M4.5 4.5L1.5 8l3 3.5M11.5 4.5L14.5 8l-3 3.5M9.2 3.2l-2.4 9.6" />
+									</svg>
+									<span
+										v-if="session.cwd && (session.device || (projectTag(session) && projectName(session.cwd) !== sessionTitle(session)))"
+										class="session-dir"
+										:title="session.cwd"
+									>
+										{{ projectName(session.cwd) }}
+									</span>
+								</span>
+							</span>
+						</button>
+					</div>
+				</div>
+			</template>
 
 			<div v-if="!selecting" class="section-label">{{ isChat ? "Chats" : "Recents" }}</div>
 			<div
@@ -6031,7 +6118,7 @@ onBeforeUnmount(() => {
 							<div class="settings-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">Usage stats</span>
-									<span class="settings-row-desc">Messages, tools, context, tokens and cost under the composer.</span>
+									<span class="settings-row-desc">Context, cache hit rate and cost under the composer; hover for token details.</span>
 								</div>
 								<div class="settings-segmented">
 									<button type="button" :class="{ on: appSettings.showStats === 'always' }" @click="appSettings.showStats = 'always'">Always</button>

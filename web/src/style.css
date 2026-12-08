@@ -269,6 +269,18 @@ svg {
 	font-size: 12px;
 }
 
+.running-list {
+	display: flex;
+	flex: 0 0 auto;
+	flex-direction: column;
+	gap: 1px;
+	padding: 2px 8px 0;
+}
+
+.running-list + .section-label {
+	padding-top: 10px;
+}
+
 .session-list {
 	flex: 1;
 	overflow-y: auto;

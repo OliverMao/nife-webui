@@ -292,7 +292,10 @@ From the browser:
   Rows are grouped under foldable project headers; the active/most recent project is expanded and
   marked with a dot, other groups follow by latest activity and are collapsed. The first group's
   rows load immediately; expanding any other group fetches just that project's sessions, so a large
-  old session tree does not delay the first paint.
+  old session tree does not delay the first paint. Every running turn is also copied into a
+  **Running** section above Recents, whatever project or device owns it, so switching back never
+  means opening a folded group first. The copies disappear when the turn settles; the original rows
+  stay where they were.
 - **background sessions**: opening a conversation attaches it, it does not replace the terminal's
   runtime. The terminal's own session runs in place; every other conversation the page opens gets
   its own in-process `AgentSession` (`POST /api/attach`), so switching the page away from a running
@@ -329,8 +332,8 @@ From the browser:
   `DENY`; a failed review falls back to the user. `严格审批` asks for every tool call. Changing the
   mode applies to the next tool call, even while a turn is running, and the choice is stored with
   the page settings.
-- **usage stats**: the composer shows context and `in`/`out`; hovering it reveals messages, tools,
-  cache and cost.
+- **usage stats**: the composer shows context, cache hit rate and cost; hovering it reveals
+  messages, tools, `in`/`out` tokens, cache reads and the full price.
 - the mode selector switches workspace but keeps the current project directory: it opens that
   project's last session in the target workspace, or an empty New Work / New Chat for it. Each
   workspace has its own Recents, pins and search; the page queue belongs to the conversation, so it
@@ -705,10 +708,13 @@ No build step for the extension itself: plain `node:http` + SSE, no runtime depe
   session file (`webui/work`, `webui/chat`, or a legacy `webui-chat/`). `before_agent_start` keeps
   Chat sessions tool-free and supplies the chat prompt. Because the extension API has no
   `setChatMode`, the workspace uses those public hooks instead.
-- `GET /api/search?q=` scans the `allMessagesText` of the current workspace's sessions across all
-  projects, opens only the sessions that can hit, and returns up to 40 groups with up to 6 snippets
-  each. A snippet carries its `entryId`, so the page can reveal that message after switching
-  sessions. The other workspace is not searched until the selector switches to it.
+- `GET /api/search?q=` scans the current workspace's sessions across all projects, opens only the
+  sessions that can hit, and returns up to 40 groups with up to 6 snippets each. A snippet carries
+  its `entryId`, so the page can reveal that message after switching sessions. Ripgrep streams the
+  raw JSONL for candidate paths, so no workspace-sized text index is held in memory; parsed prose
+  rows are cached on disk under `~/.nife/webui/search-cache`, validated by path, mtime and size.
+  A parsed session serves later queries without reopening the source file, and an aborted query
+  stops scanning. The other workspace is not searched until the selector switches to it.
 - There is no login: the URL carries the token, so treat a published URL as a credential. The port
   itself still binds `127.0.0.1`; the only public path is the nifetun tunnel (`/tunnel down` closes
   it). For anything else use an SSH tunnel or Tailscale rather than a reverse proxy.

@@ -10,7 +10,7 @@
  */
 
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, rmSync, type Dirent } from "node:fs";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
@@ -133,6 +133,9 @@ const WEBUI_VERSION = (() => {
 const WEBUI_DATA_DIR = join(dirname(getAgentDir()), "webui");
 const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
+/** Parsed prose rows live here, never in the process heap; source mtime/size validates each file. */
+const SEARCH_CACHE_DIR = join(WEBUI_DATA_DIR, "search-cache");
+const SEARCH_CACHE_VERSION = 1;
 /** Old Chat sessions lived under each project's nife session directory. Keep reading them. */
 const LEGACY_CHAT_DIR = "webui-chat";
 /** New sessions start here unless the page picks another project directory. */
@@ -179,8 +182,19 @@ interface SessionRef {
 	/** The ssh device this session ran on, when it is not this machine. */
 	device?: string;
 	modified: Date;
+	/** File size at header-scan time; paired with mtime to invalidate cached search text. */
+	size: number;
 	/** A header-only New Work / New Chat placeholder is not a Recents row. */
 	hasMessage: boolean;
+}
+
+/** Compact search rows for one session, built once and reused by later queries. */
+interface SearchDoc {
+	id: string;
+	name: string;
+	cwd: string;
+	firstMessage: string;
+	rows: { entryId: string; role: string; text: string }[];
 }
 
 interface ProjectGroupInfo {
@@ -1085,6 +1099,40 @@ function workerName(w: Worker): string {
 	return w.manager.getSessionName() || basename(w.cwd) || w.cwd;
 }
 
+/** Every turn in flight, whichever project owns it, so the page can pin a Running copy above Recents. */
+function runningSessionRows(b: Bridge): Record<string, unknown>[] {
+	const rows: Record<string, unknown>[] = [];
+	const seen = new Set<string>();
+	const host = hostFile(b);
+	if (host && (b.hostRunning ?? !b.ctx.isIdle())) {
+		seen.add(pathKey(host));
+		rows.push({
+			sid: "host",
+			path: host,
+			id: b.ctx.sessionManager.getSessionId(),
+			name: b.api.getSessionName(),
+			cwd: b.ctx.cwd,
+			running: true,
+			done: false,
+		});
+	}
+	for (const worker of [...b.workers.values()].sort((left, right) => right.lastUsed - left.lastUsed)) {
+		if (!worker.running || seen.has(pathKey(worker.path))) continue;
+		seen.add(pathKey(worker.path));
+		rows.push({
+			sid: worker.sid,
+			path: worker.path,
+			id: worker.manager.getSessionId(),
+			name: workerName(worker),
+			cwd: worker.cwd,
+			...(worker.device ? { device: worker.device } : {}),
+			running: true,
+			done: false,
+		});
+	}
+	return rows;
+}
+
 function targetOf(b: Bridge, raw: unknown): Target | undefined {
 	const sid = typeof raw === "string" && raw ? raw : "host";
 	if (sid === "host") return { kind: "host", sid: "host" };
@@ -1187,6 +1235,7 @@ function broadcastStatus(b: Bridge, worker: Worker): void {
 		path: worker.path,
 		cwd: worker.cwd,
 		name: workerName(worker),
+		...(worker.device ? { device: worker.device } : {}),
 		running: worker.running,
 		done: worker.done,
 	});
@@ -2574,6 +2623,8 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		// what the tunnel menu shows, already split and already without this page's own port
 		ports: portRows(b),
 		stats,
+		// A flat copy of every running turn: the sidebar pins these above the project groups.
+		runningSessions: runningSessionRows(b),
 		subagents: [...b.children.values()],
 		// the transcript reads `messages` and asks for older pages with `loadedFrom` as the cursor;
 		// the reasoning inside a collapsed row arrives when that row is opened
@@ -2730,6 +2781,7 @@ async function readSessionRef(path: string): Promise<SessionRef | null> {
 				cwd: typeof header.cwd === "string" ? header.cwd : "",
 				...(device ? { device } : {}),
 				modified: info.mtime,
+				size: info.size,
 				hasMessage,
 			};
 		} finally {
@@ -3114,23 +3166,225 @@ function searchableText(message: unknown): string {
 	return parts.join("\n");
 }
 
-/** One snippet per matching message, with a little context around the first hit. */
-function searchMatches(rows: { entryId: string; message: unknown }[], query: string) {
+/** One snippet per matching prose message, with a little context around the first hit. */
+function textMatches(rows: { entryId: string; role: string; text: string }[], query: string) {
 	const matches: { entryId: string; role: string; text: string }[] = [];
 	for (const row of rows) {
-		const role = (row.message as { role?: string } | undefined)?.role;
-		if (role !== "user" && role !== "assistant") continue;
-		const text = searchableText(row.message);
+		const text = row.text;
 		if (!text) continue;
 		const at = text.toLowerCase().indexOf(query);
 		if (at < 0) continue;
 		const start = Math.max(0, at - 60);
 		const end = Math.min(text.length, at + query.length + 120);
 		const snippet = `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
-		matches.push({ entryId: row.entryId, role, text: snippet });
+		matches.push({ entryId: row.entryId, role: row.role, text: snippet });
 		if (matches.length >= SEARCH_MATCH_MAX) break;
 	}
 	return matches;
+}
+
+/**
+ * A raw JSONL scan is a cheap prefilter: it skips the JSON parse and message projection for the
+ * many sessions that cannot match. Queries containing characters JSON escapes fall back to parsing
+ * everything, because their raw bytes may not contain the query even when the decoded text does.
+ */
+function rawSearchSafe(query: string): boolean {
+	return !/[\\"\u0000-\u001f]/.test(query);
+}
+
+/** One small disk file per session; the path is hashed so Windows' case rules do not matter. */
+function searchDocCacheFile(path: string): string {
+	return join(SEARCH_CACHE_DIR, `${createHash("sha1").update(pathKey(path)).digest("hex")}.json`);
+}
+
+async function readSearchDocCache(ref: SessionRef, modified: number, size: number): Promise<SearchDoc | null> {
+	try {
+		const payload = JSON.parse(await readFile(searchDocCacheFile(ref.path), "utf8")) as {
+			version?: unknown;
+			path?: unknown;
+			modified?: unknown;
+			size?: unknown;
+			doc?: unknown;
+		};
+		if (
+			payload.version !== SEARCH_CACHE_VERSION ||
+			typeof payload.path !== "string" ||
+			!samePath(payload.path, ref.path) ||
+			payload.modified !== modified ||
+			payload.size !== size ||
+			!payload.doc ||
+			typeof payload.doc !== "object"
+		) {
+			return null;
+		}
+		return payload.doc as SearchDoc;
+	} catch {
+		return null;
+	}
+}
+
+async function writeSearchDocCache(ref: SessionRef, modified: number, size: number, doc: SearchDoc): Promise<void> {
+	try {
+		await mkdir(SEARCH_CACHE_DIR, { recursive: true });
+		const target = searchDocCacheFile(ref.path);
+		const temp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}`;
+		await writeFile(
+			temp,
+			JSON.stringify({ version: SEARCH_CACHE_VERSION, path: ref.path, modified, size, doc }),
+			"utf8",
+		);
+		await rename(temp, target);
+	} catch {
+		// Search still works without a cache; a failed write only costs the next parse.
+	}
+}
+
+/** Search one cached/parsed session without keeping its rows in this process after the request. */
+async function searchDocFor(ref: SessionRef, query: string): Promise<unknown | null> {
+	let info;
+	try {
+		info = await stat(ref.path);
+	} catch {
+		return null;
+	}
+	const modified = info.mtime.getTime();
+	const cached = await readSearchDocCache(ref, modified, info.size);
+	const doc = cached ?? (await readSearchDoc(ref));
+	if (!doc) return null;
+	if (!cached) await writeSearchDocCache(ref, modified, info.size, doc);
+	return searchResultOf(ref, doc, query, modified);
+}
+
+/** Fallback prefilter when ripgrep is unavailable. Reads one file at a time, so no workspace-sized buffer. */
+async function rawFileContains(path: string, query: string): Promise<boolean> {
+	try {
+		return (await readFile(path, "utf8")).toLowerCase().includes(query);
+	} catch {
+		return false;
+	}
+}
+
+/** Directories to give ripgrep: only the ones that actually hold this workspace's refs. */
+function searchDirectories(refs: SessionRef[]): string[] {
+	return [...new Set(refs.map((ref) => dirname(ref.path)))];
+}
+
+type CandidateJob = { promise: Promise<Set<string> | null>; kill: () => void };
+
+/**
+ * Ask the managed ripgrep for candidate session files. Its native streaming avoids building an
+ * in-process text index, and `-F -i` matches the same lowercased fixed string the old scan did.
+ */
+function startRgCandidates(refs: SessionRef[], query: string): CandidateJob | null {
+	if (!rawSearchSafe(query)) return null;
+	const dirs = searchDirectories(refs);
+	if (dirs.length === 0) return null;
+	const binary = (() => {
+		const local = join(getAgentDir(), "bin", process.platform === "win32" ? "rg.exe" : "rg");
+		return existsSync(local) ? local : "rg";
+	})();
+	let child;
+	try {
+		child = spawn(
+			binary,
+			[
+				"--files-with-matches",
+				"--fixed-strings",
+				"--ignore-case",
+				"--no-messages",
+				"--no-heading",
+				"--no-ignore",
+				"--color=never",
+				"--glob",
+				"*.jsonl",
+				"--",
+				query,
+				...dirs,
+			],
+			{ windowsHide: true },
+		);
+	} catch {
+		return null;
+	}
+	const promise = new Promise<Set<string> | null>((done) => {
+		let output = "";
+		let settled = false;
+		const finish = (value: Set<string> | null) => {
+			if (settled) return;
+			settled = true;
+			done(value);
+		};
+		child.stdout?.on("data", (chunk) => {
+			output += chunk.toString();
+		});
+		child.on("error", () => finish(null));
+		child.on("close", (code) => {
+			if (code !== 0 && code !== 1) {
+				finish(null);
+				return;
+			}
+			const found = new Set<string>();
+			for (const line of output.split(/\r?\n/)) {
+				if (!line.trim()) continue;
+				found.add(pathKey(resolve(line)));
+			}
+			finish(found);
+		});
+	});
+	return {
+		promise,
+		kill: () => {
+			try {
+				child.kill();
+			} catch {
+				// already exited
+			}
+		},
+	};
+}
+
+/** Parse one session into prose rows; this is the expensive step, so its result is cached. */
+async function readSearchDoc(ref: SessionRef): Promise<SearchDoc | null> {
+	try {
+		const manager = SessionManager.open(ref.path);
+		if (!manager.getHeader()) return null;
+		const rows: { entryId: string; role: string; text: string }[] = [];
+		let firstMessage = "";
+		for (const entry of manager.getBranch()) {
+			if (entry.type !== "message") continue;
+			for (const message of sessionEntryToContextMessages(entry)) {
+				const role = (message as { role?: string }).role;
+				if (role !== "user" && role !== "assistant") continue;
+				const text = searchableText(message);
+				if (!text) continue;
+				rows.push({ entryId: entry.id, role, text });
+				if (!firstMessage && role === "user") firstMessage = text;
+			}
+		}
+		return {
+			id: manager.getSessionId(),
+			name: String(manager.getSessionName() ?? ""),
+			cwd: manager.getCwd(),
+			firstMessage: firstMessage.replace(/\s+/g, " ").trim().slice(0, SESSION_TITLE_MAX) || "(no messages)",
+			rows,
+		};
+	} catch {
+		return null;
+	}
+}
+
+function searchResultOf(ref: SessionRef, doc: SearchDoc, query: string, modified: number) {
+	const matches = textMatches(doc.rows, query);
+	if (matches.length === 0) return null;
+	return {
+		path: ref.path,
+		id: doc.id,
+		name: doc.name,
+		cwd: doc.cwd,
+		modified: new Date(modified),
+		firstMessage: doc.firstMessage,
+		matches,
+	};
 }
 
 /**
@@ -3528,9 +3782,9 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		);
 	}
 
-	// Full-text search across this project's conversations. `SessionManager.list` already read every
-	// file for the sidebar, so its allMessagesText filters the cheap way; only sessions that can hit
-	// are opened again for snippets and entry ids.
+	// Full-text search: ripgrep streams the raw JSONL to find candidate files, then only those
+	// sessions are parsed for prose snippets. Parsed rows are cached on disk, never as a process-wide
+	// text index; JSON-escaping queries skip the prefilter and fall back to parsing in recency order.
 	if (req.method === "GET" && path === "/api/search") {
 		const raw = (url.searchParams.get("q") ?? "").trim();
 		if (!raw) return send(res, 200, JSON.stringify({ results: [] }), "application/json");
@@ -3538,33 +3792,38 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const query = raw.toLowerCase();
 		const refs = await workspaceRefs(b, targetWorkspace(b, viewedTarget(b)));
 		const results: unknown[] = [];
-		for (const ref of refs) {
-			if (!ref.hasMessage) continue;
-			const session = await sessionInfoFromPath(ref.path);
-			if (!session || session.messageCount === 0 || !session.allMessagesText.toLowerCase().includes(query)) continue;
-			let manager: SessionManager;
-			try {
-				manager = SessionManager.open(session.path);
-			} catch {
-				continue;
+		const prefetch = rawSearchSafe(query);
+		const candidatesJob = prefetch ? startRgCandidates(refs, query) : null;
+		let closed = false;
+		res.on("close", () => {
+			closed = true;
+			candidatesJob?.kill();
+		});
+		// `null` means ripgrep is unavailable or failed: scan only as a fallback. An empty Set is a
+		// real answer (no raw file contains the query), so it must not trigger that fallback.
+		const candidates = candidatesJob ? await candidatesJob.promise : null;
+		const ordered = candidates ? refs.filter((ref) => candidates.has(pathKey(ref.path))) : refs;
+		// Preserve recency order and stop once enough sessions matched. A common word may hit many
+		// files; there is no reason to parse the rest of the workspace for rows the palette cannot show.
+		// With candidates from ripgrep this batch only reads small cached docs. Without it, the
+		// fallback reads whole session files, so one at a time keeps peak memory to a single file.
+		const batchSize = candidates ? 12 : 1;
+		for (let index = 0; index < ordered.length && results.length < SEARCH_RESULT_MAX && !closed; index += batchSize) {
+			const batch = ordered.slice(index, index + batchSize);
+			const found = await Promise.all(
+				batch.map(async (ref) => {
+					if (closed || !ref.hasMessage) return null;
+					if (!candidates && prefetch && !(await rawFileContains(ref.path, query))) return null;
+					return searchDocFor(ref, query);
+				}),
+			);
+			for (const result of found) {
+				if (!result) continue;
+				results.push(result);
+				if (results.length >= SEARCH_RESULT_MAX) break;
 			}
-			const rows: { entryId: string; message: unknown }[] = [];
-			for (const entry of manager.getBranch()) {
-				for (const message of sessionEntryToContextMessages(entry)) rows.push({ entryId: entry.id, message });
-			}
-			const matches = searchMatches(rows, query);
-			if (matches.length === 0) continue;
-			results.push({
-				path: session.path,
-				id: session.id,
-				name: session.name,
-				cwd: session.cwd,
-				modified: session.modified,
-				firstMessage: session.firstMessage.replace(/\s+/g, " ").trim().slice(0, SESSION_TITLE_MAX),
-				matches,
-			});
-			if (results.length >= SEARCH_RESULT_MAX) break;
 		}
+		if (closed) return;
 		return send(res, 200, JSON.stringify({ results }), "application/json");
 	}
 
