@@ -329,9 +329,10 @@ From the browser:
 - **approval**: the shield chip in the composer footer offers `完全权限` (default), `替我审批`,
   and `严格审批` in an upward popover. In `替我审批`, delete/edit/long-sleep shell commands and
   write/edit/subagent calls are sent to a separate one-shot model review that answers `ALLOW` or
-  `DENY`; a failed review falls back to the user. `严格审批` asks for every tool call. Changing the
-  mode applies to the next tool call, even while a turn is running, and the choice is stored with
-  the page settings.
+  `DENY`. The review uses the same model and registry as the session being approved, with a budget
+  large enough for reasoning models to finish the one-line verdict; a failed review falls back to
+  the user. `严格审批` asks for every tool call. Changing the mode applies to the next tool call,
+  even while a turn is running, and the choice is stored with the page settings.
 - **usage stats**: the composer shows context, cache hit rate and cost; hovering it reveals
   messages, tools, `in`/`out` tokens, cache reads and the full price.
 - the mode selector switches workspace but keeps the current project directory: it opens that
@@ -403,9 +404,9 @@ From the browser:
   the prompt you are editing first`), and a prompt in a session that is still running is refused
   with `stop the current turn first`. Under the hood the transcript rows carry `entryId`/`parentId`,
   and - because nife persists a prompt *after* emitting `message_end` - the bridge announces the id
-  in a follow-up `entry_id` event that the page stamps on the prompt it just received; without that,
-  the newest prompt only became editable after a reload. Only a user message on the current branch
-  can be edited.
+  in a follow-up `entry_id` event that the page stamps on the prompt it just received, retrying for
+  a few seconds on slow disks and again when the turn settles; without that, the newest prompt only
+  became editable after a reload. Only a user message on the current branch can be edited.
 - every answer carries two icons in its own bottom margin, right where the text ends (the DeepSeek
   row): **copy** takes the answer's text alone - never the reasoning, the tool output or the
   Markdown source of a code block - and **retry** regenerates that turn. Retry is offered only on

@@ -3238,9 +3238,13 @@ const movingBranch = ref(false);
 
 function openEdit(item) {
 	const message = item.message;
-	if (!message?.entryId) return;
 	if (streaming.value || compacting.value || draining.value || movingBranch.value) {
 		showNotice("stop the current turn first");
+		return;
+	}
+	if (!message?.entryId) {
+		// The bridge normally announces the id within a few seconds; a slow disk can still be behind.
+		showNotice("the prompt is still being saved; try again in a moment");
 		return;
 	}
 	menu.value = null;
