@@ -19,7 +19,7 @@ import type { AddressInfo } from "node:net";
 import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { getAgentDir, SessionManager, sessionEntryToContextMessages, type SessionInfo } from "nife-coding-agent";
+import { getAgentDir, SessionManager, sessionEntryToContextMessages, type SessionInfo, type AgentSession as AgentSessionLike } from "nife-coding-agent";
 import {
 	buildSessionProjection,
 	calculateContextTokens,
@@ -1328,10 +1328,30 @@ function evictable(b: Bridge): Worker | undefined {
 	return idle.sort((left, right) => left.lastUsed - right.lastUsed)[0];
 }
 
-/** How many conversations hold a live runtime (one being built counts, it is about to). */
+/**
+ * How many conversations hold a usable live runtime (one being built counts, it is about to).
+ *
+ * A disposed AgentSession keeps a stale event listener around. That detached object still answers
+ * `session.model`, so it used to be counted as a live slot; the pool then filled with ghosts after
+ * reading or switching sessions and sending said five conversations were already running. Probe the
+ * live session object instead: a disposed AgentSession throws on its public state.
+ */
+function usableWorkerRuntime(worker: Worker): boolean {
+	if (worker.opening) return true;
+	const session = worker.session as AgentSessionLike | undefined;
+	if (!session) return false;
+	try {
+		void session.state;
+		return true;
+	} catch {
+		closeRuntime(worker);
+		return false;
+	}
+}
+
 function runtimeCount(b: Bridge): number {
 	let count = 0;
-	for (const worker of b.workers.values()) if (worker.session || worker.opening) count += 1;
+	for (const worker of b.workers.values()) if (usableWorkerRuntime(worker)) count += 1;
 	return count;
 }
 
@@ -1347,6 +1367,17 @@ function evictRuntime(b: Bridge): Worker | undefined {
 	if (!victim) return undefined;
 	closeRuntime(victim);
 	return victim;
+}
+
+/** Close any dead runtimes before deciding that the pool is full. Returns false if still full. */
+function freeRuntimeSlot(b: Bridge): boolean {
+	for (const worker of [...b.workers.values()]) {
+		if (worker.session && !worker.running && !worker.opening && !usableWorkerRuntime(worker)) {
+			closeRuntime(worker);
+			return true;
+		}
+	}
+	return Boolean(evictRuntime(b));
 }
 
 /** Drop runtimes nobody is using: their session files are the history, the memory is not. */
@@ -1780,8 +1811,10 @@ function openWorkerSession(
 		try {
 			// A runtime slot is only needed to *run* something. Take back an idle one first, so a page
 			// with three conversations open in the background can still open a fourth to read it.
+			// Reading a session builds its runtime too, so abandoned runtimes can fill the pool even when
+			// no turn is running. Drop dead ones first, then genuinely idle ones.
 			while (runtimeCount(b) >= MAX_WORKERS) {
-				if (evictRuntime(b)) continue;
+				if (freeRuntimeSlot(b)) continue;
 				return {
 					ok: false as const,
 					message: `后台已经有 ${MAX_WORKERS} 个对话在运行，先停一个再在这个对话里发送`,
@@ -1833,7 +1866,29 @@ function openWorkerSession(
 				uiContext: workerUI(b, worker),
 				mode: "rpc",
 				abortHandler: () => void session.abort(),
+				onError: (error) => {
+					broadcast(b, {
+						type: "worker_error",
+						sid: worker.sid,
+						path: worker.path,
+						extensionPath: error.extensionPath,
+						event: error.event,
+						error: error.error,
+						stack: error.stack,
+					});
+				},
 			});
+			// A session restored from an older transcript may not have reselected its model yet.
+			// The sidebar knows the last model_change, so restore that exact model before the first prompt.
+			if (!session.model) {
+				const branch = worker.manager.getBranch() as { type?: string; provider?: string; modelId?: string }[];
+				let saved: AnyModel | undefined;
+				for (const entry of branch) {
+					if (entry.type !== "model_change" || !entry.provider || !entry.modelId) continue;
+					saved = b.ctx.modelRegistry.find(entry.provider, entry.modelId) as AnyModel | undefined;
+				}
+				if (saved) await session.setModel(saved as never);
+			}
 			worker.session = session;
 			worker.unsub = session.subscribe((event) => workerEvent(b, worker, event));
 			return { ok: true as const, session };
@@ -2640,7 +2695,7 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		streaming: targetRunning(b, target),
 		// Reading never needs a runtime, so a conversation opened while all the slots are busy is still
 		// fully viewable - the composer just cannot start a turn until one finishes.
-		runtime: target.kind === "host" ? true : Boolean(target.worker.session || target.worker.opening),
+		runtime: target.kind === "host" ? true : usableWorkerRuntime(target.worker),
 		slots: Math.max(0, MAX_WORKERS - runtimeCount(b)),
 		maxSlots: MAX_WORKERS,
 		// What a background conversation can actually do. A device session has fewer tools than a local

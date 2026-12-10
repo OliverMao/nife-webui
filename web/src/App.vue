@@ -44,8 +44,8 @@ const state = ref({ name: "", sessionId: "", cwd: "", model: null, thinkingLevel
  */
 const coldHint = computed(() => {
 	if (state.value.runtime !== false || (state.value.slots ?? 1) > 0) return "";
-	const slots = state.value.maxSlots ?? 3;
-	return `后台已有 ${slots} 个对话在运行，停一个后才能在这里发送（阅读不受影响）`;
+	const slots = Math.max(0, Number(state.value.maxSlots ?? 5) - Number(state.value.slots ?? 0));
+	return `后台已经有 ${slots} 个对话在运行，停一个后才能在这里发送（阅读不受影响）`;
 });
 const text = ref("");
 const dialog = ref(null);

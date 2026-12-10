@@ -385,6 +385,10 @@ From the browser:
 - `+` starts a fresh session (`/new`). A new conversation gets its file only when the first prompt is
   persisted; the bridge watches for that file and broadcasts `sessions_changed`, so the row appears
   in Recents immediately instead of after a manual refresh
+- a worker runtime is only counted while its AgentSession is still live; a disposed session is
+  probed, closed for real and frees its slot instead of filling the pool with ghosts. Background
+  runtime errors are forwarded as `worker_error` events, and a restored transcript without a model
+  gets its last `model_change` model back before the first prompt.
 - hovering a user prompt reveals two icons in the row's own bottom margin - copy, and edit (the
   DeepSeek row). Edit happens **in place**: the bubble is replaced by an editor card at the same
   spot (`web/src/MessageEdit.vue`) holding its attachments, its text and its own `Cancel` / `Send`,
