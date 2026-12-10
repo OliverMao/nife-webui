@@ -1114,12 +1114,17 @@ function workerName(w: Worker): string {
 	return w.manager.getSessionName() || basename(w.cwd) || w.cwd;
 }
 
-/** Every turn in flight, whichever project owns it, so the page can pin a Running copy above Recents. */
+/**
+ * Every turn in flight, plus the background turns that finished while another conversation was
+ * open. The finished copies stay visible until the reader clicks them, so a completed run does not
+ * disappear from the sidebar before it can be found.
+ */
 function runningSessionRows(b: Bridge): Record<string, unknown>[] {
 	const rows: Record<string, unknown>[] = [];
 	const seen = new Set<string>();
 	const host = hostFile(b);
-	if (host && (b.hostRunning ?? !b.ctx.isIdle())) {
+	const hostRunning = b.hostRunning ?? !b.ctx.isIdle();
+	if (host && (hostRunning || b.hostDone === true)) {
 		seen.add(pathKey(host));
 		rows.push({
 			sid: "host",
@@ -1127,12 +1132,12 @@ function runningSessionRows(b: Bridge): Record<string, unknown>[] {
 			id: b.ctx.sessionManager.getSessionId(),
 			name: b.api.getSessionName(),
 			cwd: b.ctx.cwd,
-			running: true,
-			done: false,
+			running: hostRunning,
+			done: !hostRunning && b.hostDone === true,
 		});
 	}
 	for (const worker of [...b.workers.values()].sort((left, right) => right.lastUsed - left.lastUsed)) {
-		if (!worker.running || seen.has(pathKey(worker.path))) continue;
+		if ((!worker.running && !worker.done) || seen.has(pathKey(worker.path))) continue;
 		seen.add(pathKey(worker.path));
 		rows.push({
 			sid: worker.sid,
@@ -1141,8 +1146,8 @@ function runningSessionRows(b: Bridge): Record<string, unknown>[] {
 			name: workerName(worker),
 			cwd: worker.cwd,
 			...(worker.device ? { device: worker.device } : {}),
-			running: true,
-			done: false,
+			running: worker.running,
+			done: !worker.running && worker.done,
 		});
 	}
 	return rows;

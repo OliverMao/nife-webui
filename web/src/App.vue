@@ -77,6 +77,8 @@ const groups = ref([]);
 const sessionsByProject = ref({});
 const sessions = computed(() => Object.values(sessionsByProject.value).flat());
 const runningRows = ref([]);
+const finishedRunning = reactive(new Map());
+const RUNNING_DONE_TTL_MS = 5 * 60 * 1000;
 const expandedProjects = ref([]);
 const loadingProjects = ref([]);
 const groupsMode = ref("");
@@ -1719,7 +1721,24 @@ let statusClock = 0;
 function rememberStatus(path, running, done) {
 	if (!path) return;
 	liveStatus.set(path, { running: Boolean(running), done: Boolean(done) });
+	if (!running && done) finishedRunning.set(path, Date.now());
+	else if (running) finishedRunning.delete(path);
 	statusClock += 1;
+}
+
+/** Drop finished copies after a while, so a stale green dot cannot live forever. */
+function sweepFinishedRunningRows() {
+	const now = Date.now();
+	let expired = 0;
+	for (const [path, started] of finishedRunning) {
+		if (now - started >= RUNNING_DONE_TTL_MS) {
+			finishedRunning.delete(path);
+			expired += 1;
+		}
+	}
+	if (!expired) return;
+	const kept = runningRows.value.filter((row) => row.running || !row.done || finishedRunning.has(row.path));
+	if (kept.length !== runningRows.value.length) runningRows.value = kept;
 }
 
 function withLiveStatus(rows, clock) {
@@ -1739,10 +1758,8 @@ function trackRunning(payload) {
 	if (payload.type !== "session_status" || !payload.path) return;
 	const path = payload.path;
 	const existing = runningRows.value.find((row) => row.path === path);
-	if (!payload.running) {
-		if (existing) runningRows.value = runningRows.value.filter((row) => row.path !== path);
-		return;
-	}
+	const running = Boolean(payload.running);
+	const done = !running && Boolean(payload.done);
 	const row = {
 		...(existing ?? {}),
 		sid: payload.sid ?? existing?.sid,
@@ -1750,9 +1767,21 @@ function trackRunning(payload) {
 		name: payload.name || existing?.name || projectName(payload.cwd) || "Running",
 		cwd: payload.cwd || existing?.cwd || "",
 		...(payload.device || existing?.device ? { device: payload.device || existing.device } : {}),
-		running: true,
-		done: false,
+		running,
+		done,
 	};
+	if (running) {
+		finishedRunning.delete(path);
+		row.finishedAt = undefined;
+	} else if (done) {
+		finishedRunning.set(path, existing?.finishedAt ?? Date.now());
+		row.finishedAt = finishedRunning.get(path);
+	} else {
+		finishedRunning.delete(path);
+		if (!existing) return;
+		runningRows.value = runningRows.value.filter((entry) => entry.path !== path);
+		return;
+	}
 	runningRows.value = existing
 		? runningRows.value.map((entry) => (entry.path === path ? row : entry))
 		: [row, ...runningRows.value];
@@ -1979,6 +2008,9 @@ async function loadState() {
 	// A status that arrived while the snapshot was in flight is newer than the snapshot's list.
 	if (statusClock === runningClock) {
 		runningRows.value = Array.isArray(loaded.runningSessions) ? loaded.runningSessions : [];
+		finishedRunning.clear();
+		for (const row of runningRows.value) if (row.done && !row.running) finishedRunning.set(row.path, row.finishedAt ?? Date.now());
+		sweepFinishedRunningRows();
 	}
 	syncTitle();
 	mode.value = loaded.mode === "chat" ? "chat" : "work";
@@ -2620,6 +2652,7 @@ const sessionGroups = computed(() => {
 });
 
 const orderedSessions = computed(() => sessionGroups.value.flatMap((group) => group.sessions));
+const hasRunningWork = computed(() => runningRows.value.some((row) => row.running || row.done));
 
 const selectedSessions = computed(() =>
 	orderedSessions.value.filter((session) => selectedPaths.value.includes(session.path)),
@@ -4615,7 +4648,7 @@ onBeforeUnmount(() => {
 				{{ isChat ? "New Chat" : "New Work" }}
 			</button>
 
-			<template v-if="!selecting && runningRows.length">
+			<template v-if="!selecting && hasRunningWork">
 				<div class="section-label">Running</div>
 				<div class="running-list" @mouseover="hoverScrollStart" @mouseout="hoverScrollEnd">
 					<div
@@ -4625,7 +4658,12 @@ onBeforeUnmount(() => {
 						:class="{ current: session.path === currentFile }"
 					>
 						<button type="button" class="session-main" @click="switchTo(session.path)">
-							<span class="session-state running" title="正在后台运行" aria-label="running"></span>
+							<span
+								class="session-state"
+								:class="session.running ? 'running' : 'done'"
+								:title="session.running ? '正在后台运行' : '后台运行已完成'"
+								:aria-label="session.running ? 'running' : 'done'"
+							></span>
 							<span class="session-clip">
 								<span class="session-scroll">
 									<span class="session-copy">

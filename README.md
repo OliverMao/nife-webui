@@ -294,8 +294,9 @@ From the browser:
   rows load immediately; expanding any other group fetches just that project's sessions, so a large
   old session tree does not delay the first paint. Every running turn is also copied into a
   **Running** section above Recents, whatever project or device owns it, so switching back never
-  means opening a folded group first. The copies disappear when the turn settles; the original rows
-  stay where they were.
+  means opening a folded group first. When the turn settles, its copy stays as a finished row with
+  a green dot and a completion toast for five minutes (or until the next click on that row), so the
+  reader can find what completed; the original rows stay where they were.
 - **background sessions**: opening a conversation attaches it, it does not replace the terminal's
   runtime. The terminal's own session runs in place; every other conversation the page opens gets
   its own in-process `AgentSession` (`POST /api/attach`), so switching the page away from a running
