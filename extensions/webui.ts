@@ -130,6 +130,21 @@ const WEBUI_VERSION = (() => {
 	}
 })();
 
+/** The git repository URL, used for update checks. */
+const WEBUI_REPO = (() => {
+	try {
+		const pkg = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "package.json"), "utf-8"));
+		const url = typeof pkg.repository === "string" ? pkg.repository : typeof pkg.repository?.url === "string" ? pkg.repository.url : "";
+		// "git+https://github.com/OliverMao/nife-webui.git" -> "https://github.com/OliverMao/nife-webui.git"
+		return url.replace(/^git\+/, "").trim();
+	} catch {
+		return "";
+	}
+})();
+
+/** The directory where this extension's source lives (for reading .git/HEAD). */
+const WEBUI_DIR = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
+
 const WEBUI_DATA_DIR = join(dirname(getAgentDir()), "webui");
 const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
@@ -373,6 +388,8 @@ interface Bridge {
 	remoteProfiles?: Map<string, HostProfile>;
 	/** Last connection attempt per device, so the list can say "connected, 276ms" or "failed". */
 	remoteStatus?: Map<string, { at: number; ms?: number; error?: string }>;
+	/** Commit hash this extension was installed at, and the latest from the remote. */
+	updateInfo?: { current: string; latest: string; outOfDate: boolean };
 }
 
 interface SwitchOutcome {
@@ -2722,6 +2739,7 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		// A flat copy of every running turn: the sidebar pins these above the project groups.
 		runningSessions: runningSessionRows(b),
 		subagents: [...b.children.values()],
+		update: b.updateInfo ?? null,
 		// the transcript reads `messages` and asks for older pages with `loadedFrom` as the cursor;
 		// the reasoning inside a collapsed row arrives when that row is opened
 		messages: metaOnly ? [] : page.messages.map(slimMessage),
@@ -3615,6 +3633,15 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!target) return send(res, 404, "unknown session");
 		// the header refresh runs on every event and only reads counts: no reason to ship the page
 		return send(res, 200, JSON.stringify(snapshot(b, target, url.searchParams.get("meta") === "1")), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/update") {
+		if (!b.updateInfo?.outOfDate) return send(res, 409, "already up to date");
+		const result = await performUpdate(b);
+		if (!result.ok) return send(res, 500, result.message);
+		// Re-read the commit after a successful install.
+		void checkForUpdates(b);
+		return send(res, 200, JSON.stringify({ ok: true, message: result.message }), "application/json");
 	}
 
 	// one page of older messages, ending right before `before`
@@ -5281,6 +5308,68 @@ async function tunnelTick(b: Bridge): Promise<void> {
 	scheduleTunnel(b, TUNNEL_POLL_MS);
 }
 
+/** Read the current commit hash from the installed extension's .git/HEAD. */
+function currentCommit(): string {
+	try {
+		const headFile = join(WEBUI_DIR, ".git", "HEAD");
+		const content = readFileSync(headFile, "utf-8").trim();
+		if (!content.startsWith("ref:")) return content; // detached HEAD
+		const refPath = content.slice(4).trim();
+		const refFile = join(WEBUI_DIR, ".git", refPath);
+		if (existsSync(refFile)) return readFileSync(refFile, "utf-8").trim();
+		// packed-refs
+		const packed = join(WEBUI_DIR, ".git", "packed-refs");
+		if (existsSync(packed)) {
+			for (const line of readFileSync(packed, "utf-8").split("\n")) {
+				const match = line.match(/^([a-f0-9]+)\s+(.*)/);
+				if (match && match[2] === refPath) return match[1];
+			}
+		}
+		return "";
+	} catch {
+		return "";
+	}
+}
+
+/** Check if the extension has a newer commit on the remote's main branch. */
+async function checkForUpdates(b: Bridge): Promise<void> {
+	if (!WEBUI_REPO) return;
+	const current = currentCommit();
+	if (!current) return;
+	try {
+		const { stdout } = await new Promise<{ stdout: string }>((resolve, reject) => {
+			execFile("git", ["ls-remote", WEBUI_REPO, "refs/heads/main"], { timeout: 8_000, encoding: "utf-8", windowsHide: true }, (error, stdout) => {
+				if (error) reject(error);
+				else resolve({ stdout: stdout as string });
+			});
+		});
+		const match = stdout.trim().match(/^([a-f0-9]+)/);
+		const latest = match ? match[1] : "";
+		b.updateInfo = {
+			current: current.slice(0, 7),
+			latest: latest.slice(0, 7),
+			outOfDate: Boolean(latest) && latest !== current,
+		};
+	} catch {
+		// network error, no git, timeout: silently skip the check
+		b.updateInfo = { current: current.slice(0, 7), latest: "", outOfDate: false };
+	}
+}
+
+/** Run the update. Returns true if the install command succeeded. */
+async function performUpdate(b: Bridge): Promise<{ ok: boolean; message: string }> {
+	if (!WEBUI_REPO) return { ok: false, message: "no repository URL" };
+	return new Promise((resolve) => {
+		execFile("nife", ["install", WEBUI_REPO], { timeout: 120_000, encoding: "utf-8", windowsHide: true }, (error, stdout, stderr) => {
+			if (error) {
+				resolve({ ok: false, message: (stderr || error.message).slice(0, 300) });
+			} else {
+				resolve({ ok: true, message: stdout.trim().slice(-200) || "updated" });
+			}
+		});
+	});
+}
+
 /** Hand the URL to the desktop. Failures are expected on headless machines: the URL is printed too. */
 function openBrowser(url: string): void {
 	const [command, ...prefix] =
@@ -5366,6 +5455,8 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 			b.port = (server.address() as AddressInfo).port;
 			store.__nifeWebui = b;
 			done(b);
+			// Check for updates in the background after the server is up.
+			void checkForUpdates(b);
 		});
 	});
 }

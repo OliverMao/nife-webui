@@ -397,6 +397,8 @@ function readStoredSettings() {
 const appSettings = reactive(readStoredSettings());
 const settingsOpen = ref(false);
 const settingsTab = ref("general");
+const updateBusy = ref(false);
+let updateNotified = false;
 const settingsQuery = ref("");
 const settingsContentEl = ref(null);
 const settingsSearchEl = ref(null);
@@ -2015,6 +2017,11 @@ async function loadState() {
 		sweepFinishedRunningRows();
 	}
 	syncTitle();
+	// Show an update notification once per page load when the extension is out of date.
+	if (loaded.update?.outOfDate && !updateNotified) {
+		updateNotified = true;
+		setTimeout(() => showNotice(`nife-webui 有新版本 (${loaded.update.latest})，在 Settings → About 更新`), 1500);
+	}
 	mode.value = loaded.mode === "chat" ? "chat" : "work";
 	subagents.value = loaded.subagents ?? [];
 	// rows are keyed by message index, so an open row means nothing after a session switch; the same
@@ -4333,6 +4340,25 @@ async function switchTo(path) {
 	await attachSession(path);
 }
 
+async function doUpdate() {
+	if (updateBusy.value) return;
+	updateBusy.value = true;
+	try {
+		const response = await fetch(api("update"), { method: "POST" });
+		const text = await response.text();
+		if (!response.ok) {
+			showNotice(text.slice(0, 200) || "update failed");
+			return;
+		}
+		showNotice("updated — restart nife and hard-refresh the page");
+		await loadState();
+	} catch (error) {
+		showNotice(error.message || "update failed");
+	} finally {
+		updateBusy.value = false;
+	}
+}
+
 /**
  * New Work / New Chat: start the empty session right away in the last project used, then let the
  * composer's directory chip move it elsewhere until the first prompt arrives.
@@ -6410,6 +6436,15 @@ onBeforeUnmount(() => {
 						</header>
 						<div class="settings-section" data-settings-label="Version">
 							<div class="settings-about-row"><span>Version</span><strong>{{ state.version || "dev" }}</strong></div>
+							<div class="settings-about-row" v-if="state.update?.current"><span>Commit</span><code>{{ state.update.current }}</code></div>
+							<div class="settings-about-row" v-if="state.update?.outOfDate">
+								<span>Update</span>
+								<strong>
+									<a href="#" @click.prevent="doUpdate" :class="{ 'update-busy': updateBusy }">
+										{{ updateBusy ? "Updating…" : `→ ${state.update.latest}` }}
+									</a>
+								</strong>
+							</div>
 							<div class="settings-about-row"><span>Machine</span><strong>{{ state.machine?.label || "unknown" }}</strong></div>
 							<div class="settings-about-row"><span>Host</span><strong>{{ state.machine?.host || "unknown" }}</strong></div>
 						</div>

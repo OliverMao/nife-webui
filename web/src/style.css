@@ -6211,6 +6211,18 @@ html[data-theme="light"] .approval-command {
 	font-size: 10.5px;
 	color: var(--muted);
 }
+.settings-about-row a {
+	color: var(--accent);
+	text-decoration: none;
+	cursor: pointer;
+}
+.settings-about-row a:hover {
+	text-decoration: underline;
+}
+.settings-about-row a.update-busy {
+	opacity: 0.5;
+	pointer-events: none;
+}
 
 .settings-flash {
 	animation: settings-flash 1.2s ease-out;

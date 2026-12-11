@@ -291,6 +291,9 @@ From the browser:
 - left sidebar lists sessions for the current workspace across **all projects**, click to switch. A
   project header's three-dot menu creates a new conversation under that device/directory or deletes
   the project's conversations; the directory and its files stay.
+- the extension checks for updates at startup by comparing its local commit with the remote's
+  `main` branch. If the remote has a newer commit, the About page shows the update link and the
+  page shows a toast. Clicking the link runs `nife install <repo>` and tells the user to restart.
   Rows are grouped under foldable project headers; the active/most recent project is expanded and
   marked with a dot, other groups follow by latest activity and are collapsed. The first group's
   rows load immediately; expanding any other group fetches just that project's sessions, so a large
