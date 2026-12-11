@@ -2891,7 +2891,9 @@ function askDeleteSelected() {
 async function newSessionInGroup(group) {
 	if (selecting.value || newBusy.value) return;
 	groupMenu.value = null;
-	await startNewSession(group.cwd, { host: group.device || "" });
+	// Device groups aggregate by machine, not by directory — their cwd is empty by design.
+	// Fall back to ~ so the remote side picks a sensible default.
+	await startNewSession(group.cwd || "~", { host: group.device || "" });
 }
 
 /** A project header deletes its conversations; the project directory and its files stay. */
