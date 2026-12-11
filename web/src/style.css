@@ -390,44 +390,56 @@ svg {
 	text-align: left;
 }
 
-/* The project's trash affordance is a hover action: the row reads as a name until you aim at it.
-   It keeps its width while hidden, so revealing it never shifts the count or the chevron. */
-.session-group-delete {
+/* The project's three-dot affordance is a hover action: the row reads as a name until you aim at
+   it. It keeps its width while hidden, so revealing it never shifts the count or the chevron. */
+.session-group-more {
 	display: grid;
 	flex: 0 0 auto;
 	place-items: center;
 	width: 22px;
 	height: 22px;
 	margin-right: 2px;
+	padding: 0;
+	border: 0;
 	border-radius: 5px;
+	background: none;
 	color: var(--dim);
 	opacity: 0;
 	pointer-events: none;
-	transition: opacity 120ms ease;
+	cursor: pointer;
+	transition: opacity 120ms ease, color 120ms ease, background 120ms ease;
 }
 
-.session-group-head:hover .session-group-delete,
-.session-group-head:focus-within .session-group-delete {
+.session-group-head:hover .session-group-more,
+.session-group-head:focus-within .session-group-more,
+.session-group-more:focus-visible,
+.session-group-more.open {
 	opacity: 1;
 	pointer-events: auto;
 }
 
-.session-group-delete:hover {
-	background: rgb(240 104 104 / 12%);
-	color: var(--error);
+.session-group-more:hover,
+.session-group-more.open {
+	background: rgb(255 255 255 / 10%);
+	color: var(--text);
 }
 
 /* No pointer to hover with: keep the button reachable on touch screens. */
 @media (hover: none) {
-	.session-group-delete {
+	.session-group-more {
 		opacity: 1;
 		pointer-events: auto;
 	}
 }
 
-.session-group-delete svg {
-	width: 12px;
-	height: 12px;
+.session-group-more svg {
+	width: 14px;
+	height: 14px;
+}
+
+.session-group-more svg circle {
+	fill: currentColor;
+	stroke: none;
 }
 
 .session-group-head.disabled {

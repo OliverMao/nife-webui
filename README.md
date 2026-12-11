@@ -288,7 +288,9 @@ From the browser:
   level of subdirectories without leaving the server. Picking another directory moves the
   still-empty session there, the last choice is remembered in `localStorage`, and once the first
   message is sent the chip disappears: nife fixes a session's `cwd` at that point
-- left sidebar lists sessions for the current workspace across **all projects**, click to switch.
+- left sidebar lists sessions for the current workspace across **all projects**, click to switch. A
+  project header's three-dot menu creates a new conversation under that device/directory or deletes
+  the project's conversations; the directory and its files stay.
   Rows are grouped under foldable project headers; the active/most recent project is expanded and
   marked with a dot, other groups follow by latest activity and are collapsed. The first group's
   rows load immediately; expanding any other group fetches just that project's sessions, so a large

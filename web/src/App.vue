@@ -280,6 +280,8 @@ async function finishTunnelDisconnect() {
 }
 // Session row with its three-dot menu open: { session, top, left }.
 const sessionMenu = ref(null);
+// Project header with its three-dot menu open: { group, top, left }.
+const groupMenu = ref(null);
 // New session: the project choice lives in the composer instead of a modal, because it is part of
 // the prompt the user is about to type. `freshSession` marks the empty session the page just made,
 // so the chip disappears with the first message - nife fixes a session's cwd at that point.
@@ -2780,9 +2782,26 @@ function toggleSessionMenu(event, session) {
 	}
 	const rect = event.currentTarget.getBoundingClientRect();
 	const width = 160;
+	groupMenu.value = null;
 	sessionMenu.value = {
 		session,
 		top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 150)),
+		left: Math.max(8, Math.min(rect.left - 4, window.innerWidth - width - 8)),
+	};
+}
+
+/** Place the project menu next to its button; group actions do not need a confirmation modal first. */
+function toggleGroupMenu(event, group) {
+	if (groupMenu.value?.group.key === group.key) {
+		groupMenu.value = null;
+		return;
+	}
+	const rect = event.currentTarget.getBoundingClientRect();
+	const width = 176;
+	sessionMenu.value = null;
+	groupMenu.value = {
+		group,
+		top: Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 112)),
 		left: Math.max(8, Math.min(rect.left - 4, window.innerWidth - width - 8)),
 	};
 }
@@ -2868,9 +2887,17 @@ function askDeleteSelected() {
 	deleteQueue.value = [...selectedSessions.value];
 }
 
+/** New a conversation under this project/device, without opening the composer directory picker. */
+async function newSessionInGroup(group) {
+	if (selecting.value || newBusy.value) return;
+	groupMenu.value = null;
+	await startNewSession(group.cwd, { host: group.device || "" });
+}
+
 /** A project header deletes its conversations; the project directory and its files stay. */
 async function askDeleteProject(group) {
 	if (selecting.value) return;
+	groupMenu.value = null;
 	if (!group.loaded) await ensureGroup(group.key);
 	const sessions = sessionsByProject.value[group.key] ?? [];
 	if (!sessions.length) {
@@ -4460,6 +4487,7 @@ onMounted(async () => {
 	window.addEventListener("click", () => {
 		menu.value = null;
 		tunnelMenu.value = false;
+		groupMenu.value = null;
 		sessionMenu.value = null;
 		modeMenu.value = false;
 		workspaceMenu.value = false;
@@ -4489,6 +4517,7 @@ onMounted(async () => {
 		if (event.key !== "Escape") return;
 		menu.value = null;
 		tunnelMenu.value = false;
+		groupMenu.value = null;
 		sessionMenu.value = null;
 		if (modeMenu.value) {
 			modeMenu.value = false;
@@ -4733,13 +4762,16 @@ onBeforeUnmount(() => {
 						<button
 							v-if="!selecting && !group.pinned"
 							type="button"
-							class="session-group-delete"
-							title="删除工作区会话"
-							aria-label="删除工作区会话"
-							@click.stop="askDeleteProject(group)"
+							class="session-group-more"
+							:class="{ open: groupMenu?.group.key === group.key }"
+							title="项目操作"
+							aria-label="项目操作"
+							@click.stop="toggleGroupMenu($event, group)"
 						>
 							<svg viewBox="0 0 16 16" aria-hidden="true">
-								<path d="M3 4.5h10M6.5 4.5V2.5h3v2M4.8 4.5l.6 9h5.2l.6-9" />
+								<circle cx="3.5" cy="8" r="1.2" />
+								<circle cx="8" cy="8" r="1.2" />
+								<circle cx="12.5" cy="8" r="1.2" />
 							</svg>
 						</button>
 					</div>
@@ -4953,6 +4985,28 @@ onBeforeUnmount(() => {
 				</div>
 			</div>
 		</nav>
+
+		<!-- Project actions: fixed, so the sidebar scroll box cannot clip the menu. -->
+		<Teleport to="body">
+			<div
+				v-if="groupMenu"
+				class="session-menu group-menu"
+				:style="{ top: `${groupMenu.top}px`, left: `${groupMenu.left}px` }"
+				@click.stop
+			>
+				<button type="button" class="session-menu-item" @click="newSessionInGroup(groupMenu.group)">
+					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+					<span>新建会话</span>
+				</button>
+				<div class="session-menu-sep"></div>
+				<button type="button" class="session-menu-item danger" @click="askDeleteProject(groupMenu.group)">
+					<svg viewBox="0 0 16 16" aria-hidden="true">
+						<path d="M3 4.5h10M6.5 4.5V2.5h3v2M4.8 4.5l.6 9h5.2l.6-9" />
+					</svg>
+					<span>删除项目</span>
+				</button>
+			</div>
+		</Teleport>
 
 		<!-- Session actions: fixed, so the list's scroll box cannot clip the menu. -->
 		<Teleport to="body">
