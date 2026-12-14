@@ -398,6 +398,7 @@ const appSettings = reactive(readStoredSettings());
 const settingsOpen = ref(false);
 const settingsTab = ref("general");
 const updateBusy = ref(false);
+const codemodeBusy = ref(false);
 let updateNotified = false;
 const settingsQuery = ref("");
 const settingsContentEl = ref(null);
@@ -4359,6 +4360,26 @@ async function doUpdate() {
 	}
 }
 
+async function toggleCodemode() {
+	if (codemodeBusy.value) return;
+	codemodeBusy.value = true;
+	const current = state.value.tools?.codemode ?? false;
+	try {
+		const response = await fetch(api("codemode"), { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: !current }) });
+		if (!response.ok) {
+			const text = await response.text();
+			showNotice(text.slice(0, 200) || "codemode switch failed");
+			return;
+		}
+		await loadState();
+		showNotice(!current ? "codemode on" : "codemode off");
+	} catch (error) {
+		showNotice(error.message || "codemode switch failed");
+	} finally {
+		codemodeBusy.value = false;
+	}
+}
+
 /**
  * New Work / New Chat: start the empty session right away in the last project used, then let the
  * composer's directory chip move it elsewhere until the first prompt arrives.
@@ -6334,6 +6355,26 @@ onBeforeUnmount(() => {
 								</button>
 							</div>
 						</div>
+
+					<div class="settings-section" data-settings-label="Codemode" v-if="state.tools?.codemodeAvailable">
+						<div class="settings-row">
+							<div class="settings-row-copy">
+								<span class="settings-row-label">Codemode</span>
+								<span class="settings-row-desc">The model writes JavaScript that calls other tools in parallel; only the script output reaches the model.</span>
+							</div>
+							<button
+								type="button"
+								class="settings-switch"
+								:class="{ on: state.tools?.codemode }"
+								:disabled="codemodeBusy"
+								role="switch"
+								:aria-checked="state.tools?.codemode"
+								@click="toggleCodemode"
+							>
+								<span></span>
+							</button>
+						</div>
+					</div>
 					</section>
 
 					<section v-else-if="settingsTab === 'devices'" class="settings-panel">

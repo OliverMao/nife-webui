@@ -24,6 +24,7 @@ import {
 	buildSessionProjection,
 	calculateContextTokens,
 	createAgentSession,
+	createCodemodeExtension,
 	DefaultResourceLoader,
 	estimateTokens,
 	ModelRuntime,
@@ -367,6 +368,13 @@ interface Bridge {
 	viewSid: string;
 	/** Page-wide approval mode for background tool calls. Optional: /reload may reuse an older bridge. */
 	approvalMode?: ApprovalMode;
+	/**
+	 * Page-wide codemode preference. `undefined` means "leave nife's own default alone"; true/false is
+	 * applied to the host session, every background runtime, and every runtime this process builds
+	 * later, so a new conversation started from the page keeps the choice. Lives in memory only:
+	 * nife's settings.json stays the terminal's source of truth, and a restart restores that.
+	 */
+	codemode?: boolean;
 	/** Partial assistant text of the host session, so re-attaching mid-turn renders what is streaming. */
 	hostLive: { text: string; thinking: string } | null;
 	/** The terminal session's run state, so its sidebar row shows the same dot as a background one. */
@@ -1851,12 +1859,17 @@ function openWorkerSession(
 			const profile = remoteHost ? await deviceProfile(b, remoteHost) : undefined;
 			const remoteExtension = remote && remoteHost ? remoteExtensionFor(remoteHost.alias, remote.path, profile) : undefined;
 			const settingsManager = SettingsManager.create(worker.cwd, agentDir);
+			// A background runtime is a full nife session, so it draws from the same built-in extensions as
+			// the terminal one. Only codemode is added here: the page can switch it on, and it has to exist
+			// in the worker before `setActiveToolsByName` can activate it. MCP and tool-search stay out of
+			// background runs - their servers and their reach are the terminal's business.
+			const codemodeBuiltin = worker.workspace === "chat" ? [] : [{ name: "codemode", factory: createCodemodeExtension(), replaceable: true, builtin: true as const }];
 			const extensionFactories =
 				worker.workspace === "chat"
 					? [CHAT_EXTENSION]
 					: remoteExtension
-						? [workerExtensionFor(b, worker), remoteExtension]
-						: [workerExtensionFor(b, worker)];
+						? [workerExtensionFor(b, worker), remoteExtension, ...codemodeBuiltin]
+						: [workerExtensionFor(b, worker), ...codemodeBuiltin];
 			const loader = new DefaultResourceLoader({
 				cwd: worker.cwd,
 				agentDir,
@@ -1912,6 +1925,9 @@ function openWorkerSession(
 				if (saved) await session.setModel(saved as never);
 			}
 			worker.session = session;
+			// The page owns codemode for every runtime it drives: a conversation started while the switch
+			// was on must come up with the same tools, not nife's bare default.
+			if (b.codemode !== undefined && worker.workspace !== "chat") applyCodemodeToWorker(worker, b.codemode);
 			worker.unsub = session.subscribe((event) => workerEvent(b, worker, event));
 			return { ok: true as const, session };
 		} catch (error) {
@@ -2681,6 +2697,59 @@ function modelEntryFromForm(id: string, patch: ModelPatch): Record<string, any> 
 	};
 }
 
+/** Active tool names and whether codemode is among them, for both host and worker. */
+function toolSnapshot(b: Bridge, target: Target): { active: string[]; codemode: boolean; codemodeAvailable: boolean } {
+	const isHost = target.kind === "host";
+	const all = isHost ? b.api.getAllTools() : (target.worker.session?.getAllTools() ?? []);
+	const active = isHost ? b.api.getActiveTools() : (target.worker.session?.getActiveToolNames() ?? []);
+	// A runtime that is still being built has no tool list yet. Report the page's choice so the
+	// switch does not flap between on and off while the composer waits for the runtime.
+	if (!isHost && !target.worker.session) return { active: [], codemode: b.codemode === true, codemodeAvailable: true };
+	const codemodeAvailable = hasCodemode(all);
+	const codemode = codemodeAvailable ? active.includes("codemode") : (b.codemode === true && !all.length);
+	return { active, codemode, codemodeAvailable };
+}
+
+/** Whether this tool list carries codemode as a registered, non-hidden tool. */
+function hasCodemode(all: readonly { name: string; exposure: string }[]): boolean {
+	return all.some((tool) => tool.name === "codemode" && tool.exposure !== "hidden");
+}
+
+/**
+ * Add or remove codemode from a running session, keeping every other active tool. `setActiveTools`
+ * exists on the extension API (the host) while a background runtime has its own method, so the two
+ * paths stay explicit instead of one cast that hides which runtime was changed.
+ */
+function applyCodemodeToHost(b: Bridge, enabled: boolean): boolean {
+	if (!hasCodemode(b.api.getAllTools())) return false;
+	const active = new Set(b.api.getActiveTools());
+	if (enabled) active.add("codemode");
+	else active.delete("codemode");
+	b.api.setActiveTools([...active]);
+	return true;
+}
+
+function applyCodemodeToWorker(worker: Worker, enabled: boolean): boolean {
+	const session = worker.session;
+	if (!session) return false;
+	if (!hasCodemode(session.getAllTools())) return false;
+	const active = new Set(session.getActiveToolNames());
+	if (enabled) active.add("codemode");
+	else active.delete("codemode");
+	session.setActiveToolsByName([...active]);
+	return true;
+}
+
+/** Apply the page's codemode preference to every runtime it owns, skipping chat (no tools by design). */
+function applyCodemodePreference(b: Bridge): void {
+	if (b.codemode === undefined) return;
+	if (currentWorkspace(b) !== "chat") applyCodemodeToHost(b, b.codemode);
+	for (const worker of b.workers.values()) {
+		if (worker.workspace === "chat") continue;
+		applyCodemodeToWorker(worker, b.codemode);
+	}
+}
+
 function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 	const manager = targetManager(b, target);
 	const messages = contextMessages(manager);
@@ -2722,7 +2791,7 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		maxSlots: MAX_WORKERS,
 		// What a background conversation can actually do. A device session has fewer tools than a local
 		// one, and saying so is cheaper than letting the model discover it by failing.
-		tools: target.kind === "worker" ? (target.worker.session?.getActiveToolNames() ?? []) : null,
+		tools: toolSnapshot(b, target),
 		// what the assistant has streamed so far, so switching back mid-turn is not a blank bubble
 		live: target.kind === "host" ? b.hostLive : target.worker.live,
 		usage: targetUsage(b, target),
@@ -3994,6 +4063,20 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!mode) return send(res, 400, "mode must be full, auto or strict");
 		b.approvalMode = mode;
 		return send(res, 200, JSON.stringify({ mode }), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/codemode") {
+		const body = await readJson(req, 1024).catch(() => ({}) as Record<string, unknown>);
+		const enabled = body.enabled === true;
+		const target = requestTarget(b, body.sid ?? url.searchParams.get("sid"));
+		if (!target) return send(res, 404, "unknown session");
+		// A built runtime can say whether codemode exists at all; one that is still being built
+		// accepts the preference and picks it up when it appears (openWorkerSession applies it).
+		const allTools = target.kind === "host" ? b.api.getAllTools() : (target.worker.session?.getAllTools() ?? []);
+		if (allTools.length && !hasCodemode(allTools)) return send(res, 409, "codemode tool is not registered");
+		b.codemode = enabled;
+		applyCodemodePreference(b);
+		return send(res, 200, JSON.stringify({ enabled }), "application/json");
 	}
 
 	if (req.method === "POST" && path === "/api/prompt") {
@@ -5631,6 +5714,9 @@ export default function webui(api: ExtensionAPI) {
 		// Chat workspace sessions never declare tools. Work sessions get nife's defaults from the
 		// fresh runtime created by switchSession/newSession.
 		if (workspace === "chat") b.api.setActiveTools([]);
+		// A page-level codemode choice survives /new, /resume and /fork: the fresh host runtime is
+		// built from settings.json, so the page's preference is restored here when it differs.
+		else if (b.codemode !== undefined) applyCodemodeToHost(b, b.codemode);
 		broadcast(b, { type: "session_start", reason: event.reason, sid: "host", path: file ?? undefined });
 		broadcast(b, { type: "mode_changed", mode: workspace, sid: "host" });
 	});

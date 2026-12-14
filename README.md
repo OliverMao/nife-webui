@@ -460,8 +460,12 @@ From the browser:
   `System`), accent colour, density (`Comfortable`/`Compact`) and a reduce-motion switch. The light palette is a full token remap, not an inverted page: the sidebar, composer,
   menus, transcript, code blocks and model manager all read the same `--surface`/`--text` variables.
   **Chat** changes the send shortcut (`Enter` or `Ctrl/Cmd+Enter`), whether usage stats are always
-  shown, shown when the turn settles, or hidden, whether a live reply auto-scrolls, and whether
-  background runs explain each tool call before executing it (off by default). **About**
+  shown, shown when the turn settles, or hidden, whether a live reply auto-scrolls, whether
+  background runs explain each tool call before executing it (off by default), and a **Codemode**
+  switch that appears only when the tool is registered. The switch adds `codemode` to the active
+  tools of the terminal session and of every background runtime; the choice is kept for the rest of
+  the nife process, so a conversation started while it was on comes up with the same tools, while
+  `settings.json` stays the terminal's own source of truth across restarts. **About**
   shows the extension version, machine identity and the agent/models/session paths from the snapshot.
 - the **Models** tab is the editor for `~/.nife/agent/models.json` (the path sits under the title and
   in the search index). A provider rail on the left, alphabetical with row counts, filters the
