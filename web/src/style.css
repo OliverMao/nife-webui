@@ -1213,6 +1213,44 @@ svg {
 	border-radius: 8px;
 }
 
+/*
+ * Pictures carried inside the transcript itself: an MCP image generator hands its output back as
+ * ImageContent blocks in the tool result, and an answer can carry image blocks of its own. Both
+ * read as thumbnails in place; the click opens the shared overlay (image-viewer.js) at full size.
+ */
+.result-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.result-image {
+	padding: 0;
+	border: 0;
+	background: none;
+	cursor: zoom-in;
+	display: block;
+}
+
+.result-image img {
+	display: block;
+	width: 140px;
+	height: 140px;
+	max-width: none;
+	object-fit: cover;
+	border-radius: 10px;
+	border: 1px solid var(--line);
+}
+
+.answer-image {
+	padding: 0;
+	border: 0;
+	background: none;
+	cursor: zoom-in;
+	display: block;
+	margin: 4px 0;
+}
+
 .msg.assistant .text {
 	color: #dcdcdc;
 }

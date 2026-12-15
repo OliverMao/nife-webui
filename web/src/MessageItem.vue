@@ -3,6 +3,7 @@ import { computed, ref } from "vue";
 import BlockItem from "./BlockItem.vue";
 import FileIcon from "./FileIcon.vue";
 import { splitAttachments } from "./files.js";
+import { openViewer } from "./image-viewer.js";
 import { blocksOf, dataUrl, imagesOf, textOf } from "./message-utils.js";
 import { failedTool, groupBlocks, stepLabel } from "./transcript.js";
 
@@ -53,8 +54,8 @@ const answerActions = computed(
 // Dropped files travel as `[attached] <path>` lines; show chips instead of temp paths.
 const userContent = computed(() => splitAttachments(textOf(props.item.message.content)));
 const images = computed(() => imagesOf(props.item.message.content));
-/** Thumbnails are cropped squares, so a click opens the picture whole. */
-const viewer = ref(null);
+// An orphan result (its call never made it into a row) can carry pictures too: same thumbnail strip.
+const resultImages = computed(() => (props.item.kind === "result" ? imagesOf(props.item.message?.content) : []));
 
 // Thinking and tool calls collapse into one row per run, so a message reads as answer-first.
 const segments = computed(() => {
@@ -102,7 +103,7 @@ const noticeText = (message) => {
 				type="button"
 				class="bubble-image"
 				:aria-label="`Show image ${i + 1}`"
-				@click="viewer = image"
+				@click="openViewer(image)"
 			>
 				<img :src="dataUrl(image)" alt="" />
 			</button>
@@ -147,11 +148,6 @@ const noticeText = (message) => {
 				</svg>
 			</button>
 		</div>
-		<Teleport to="body">
-			<div v-if="viewer" class="image-viewer" @click="viewer = null">
-				<img :src="dataUrl(viewer)" alt="" />
-			</div>
-		</Teleport>
 	</div>
 
 	<div v-else-if="item.kind === 'assistant'" class="msg assistant">
@@ -225,7 +221,19 @@ const noticeText = (message) => {
 				<span class="tool-verb">{{ item.message.toolName }}</span>
 			</summary>
 			<div class="tool-body">
-				<div class="text">{{ textOf(item.message.content) }}</div>
+				<div v-if="textOf(item.message.content)" class="text">{{ textOf(item.message.content) }}</div>
+				<div v-if="resultImages.length > 0" class="result-images">
+					<button
+						v-for="(image, i) in resultImages"
+						:key="i"
+						type="button"
+						class="result-image"
+						:aria-label="`Show image ${i + 1}`"
+						@click="openViewer(image)"
+					>
+						<img :src="dataUrl(image)" alt="" />
+					</button>
+				</div>
 			</div>
 		</details>
 	</div>

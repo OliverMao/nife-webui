@@ -33,6 +33,7 @@ web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
 web/src/LiveMessage.vue  the streaming turn: `Working` row (LiveThinking.vue) + answer
 web/src/transcript.js  collapses thinking/tool runs into one row
 web/src/images.js     pasted image -> canvas resize -> base64 ImageContent
+web/src/image-viewer.js  one full-size overlay for every picture in the transcript
 web/src/paste.js      text-paste markers + image mime/size rules
 web/src/files.js      dropped-file marker lines, names, sizes, type icons
 web/src/inline.js     Chat attachments: text/PDF extraction, size caps
@@ -436,7 +437,11 @@ From the browser:
   end of its body (`web/src/LiveMessage.vue`, `web/src/LiveThinking.vue`), with the answer below the
   fold, so committing the turn only swaps the live body for its block and does not move the page.
   Inside the row, tool steps stay flat one-liners (`Ran npm test`), expand for arguments and output,
-  failed rows are marked in amber. Before any of that arrives there is a gap - the prompt is
+  failed rows are marked in amber. A tool that hands pictures back - an MCP image generator, or
+  `read` on an image file - shows them as a thumbnail strip under its output
+  (`web/src/BlockItem.vue`); one click opens the full picture in the shared overlay
+  (`web/src/image-viewer.js`), the same one prompt attachments use, and a click or Escape closes
+  it. An answer block that carries an image of its own opens the same overlay. Before any of that arrives there is a gap - the prompt is
   uploaded, the agent starts, the model prefills (vLLM pads, a provider queues the request) - which
   used to look like the page had ignored the send: `waitingForModel` holds a `Working` line in the
   exact spot the run's summary will occupy (same margin, padding, type and spinner, with a spacer

@@ -10,7 +10,8 @@ import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
 import { formatBytes } from "./files.js";
 import { INLINE_MAX_CHARS, INLINE_TOTAL_CHARS, inlineTextOf } from "./inline.js";
-import { blocksOf } from "./message-utils.js";
+import { blocksOf, dataUrl } from "./message-utils.js";
+import { closeViewer, viewerImage } from "./image-viewer.js";
 import {
 	IMAGE_MAX_COUNT,
 	asImageFile,
@@ -4564,6 +4565,10 @@ onMounted(async () => {
 			return;
 		}
 		if (event.key !== "Escape") return;
+		if (viewerImage.value) {
+			closeViewer();
+			return;
+		}
 		menu.value = null;
 		tunnelMenu.value = false;
 		groupMenu.value = null;
@@ -6923,6 +6928,13 @@ onBeforeUnmount(() => {
 			</main>
 		</div>
 	</div>
+	</Teleport>
+	<!-- One overlay for every picture in the transcript: prompt attachments, answer blocks and tool
+	     results (an MCP image generator) all hand their block to image-viewer.js. -->
+	<Teleport to="body">
+		<div v-if="viewerImage" class="image-viewer" @click="closeViewer()">
+			<img :src="dataUrl(viewerImage)" alt="" />
+		</div>
 	</Teleport>
 	</div>
 </template>

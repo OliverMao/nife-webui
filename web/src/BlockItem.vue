@@ -1,29 +1,52 @@
 <script setup>
-import { dataUrl, mdOf, textOf, toolArg, toolLabel } from "./message-utils.js";
+import { computed } from "vue";
+import { openViewer } from "./image-viewer.js";
+import { dataUrl, imagesOf, mdOf, textOf, toolArg, toolLabel } from "./message-utils.js";
 
 // One content block of an assistant message. Split out so a run of thinking/tool blocks can be
 // collapsed as a group without duplicating the markup.
-defineProps({
+const props = defineProps({
 	block: { type: Object, required: true },
 	results: { type: Object, required: true },
 });
+
+// A tool can hand pictures back - an MCP image generator is the loud case - inside its result
+// content. The text stays the headline; the pictures become a thumbnail strip beneath it, and the
+// click hands the block to the shared overlay (App.vue) to draw at full size.
+const result = computed(() => props.results?.[props.block.id]);
+const resultText = computed(() => textOf(result.value?.content));
+const resultImages = computed(() => imagesOf(result.value?.content));
 </script>
 
 <template>
 	<div v-if="block.type === 'text'" class="md" v-html="mdOf(block)"></div>
-	<img v-else-if="block.type === 'image'" :src="dataUrl(block)" alt="" />
+	<button v-else-if="block.type === 'image'" type="button" class="answer-image" aria-label="Show image" @click="openViewer(block)">
+		<img :src="dataUrl(block)" alt="" />
+	</button>
 	<!-- One click opens the row; the reasoning must not need a second one, so it is plain text here. -->
 	<div v-else-if="block.type === 'thinking'" class="think-body">{{ block.thinking }}</div>
-	<details v-else-if="block.type === 'toolCall'" class="tool" :class="{ failed: results[block.id]?.isError }">
+	<details v-else-if="block.type === 'toolCall'" class="tool" :class="{ failed: result?.isError }">
 		<summary>
 			<span class="chev"></span>
 			<span class="tool-verb">{{ toolLabel(block) }}</span>
 			<span class="tool-arg ellipsis">{{ toolArg(block) }}</span>
-			<span v-if="!results[block.id]" class="tool-state running">running</span>
+			<span v-if="!result" class="tool-state running">running</span>
 		</summary>
 		<div class="tool-body">
 			<pre class="code">{{ JSON.stringify(block.arguments ?? {}, null, 2) }}</pre>
-			<div v-if="results[block.id]" class="text">{{ textOf(results[block.id].content) }}</div>
+			<div v-if="resultText" class="text">{{ resultText }}</div>
+			<div v-if="resultImages.length > 0" class="result-images">
+				<button
+					v-for="(image, i) in resultImages"
+					:key="i"
+					type="button"
+					class="result-image"
+					:aria-label="`Show image ${i + 1}`"
+					@click="openViewer(image)"
+				>
+					<img :src="dataUrl(image)" alt="" />
+				</button>
+			</div>
 		</div>
 	</details>
 </template>
