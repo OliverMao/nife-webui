@@ -37,6 +37,7 @@ const VERBS = {
 	ls: "Listed",
 	web_search: "Searched web",
 	web_fetch: "Fetched",
+	image_gen: "Generated",
 	subagent: "Delegated",
 };
 const ARG_KEYS = ["command", "file_path", "path", "pattern", "query", "url", "prompt"];

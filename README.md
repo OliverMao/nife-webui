@@ -27,6 +27,7 @@ WEBUI_TARGET=http://127.0.0.1:PORT npm run dev
 
 ```
 extensions/webui.ts   server: HTTP + SSE, ctx.ui interception, event forwarding
+extensions/nife-image-gen.ts  the image_gen tool: OpenAI-compatible image API -> .gen/image
 web/src/App.vue       transcript, composer, dialog modal
 web/src/MessageItem.vue  one transcript row; BlockItem.vue one content block
 web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
@@ -650,6 +651,29 @@ A project or session name wider than the sidebar is not lost: the row's content 
 end at ~150px/s and stays there; leaving returns it to the start in 0.22s. `--shift` is measured on
 hover, so rows that fit never move, and there is no motion under `prefers-reduced-motion`. At rest the clip fades its last 14px, which says "there is
 more" without an ellipsis cutting a glyph in half.
+
+## Image generation (nife-image-gen)
+
+`extensions/nife-image-gen.ts` is a second extension shipped in the same package: it is discovered
+like `webui.ts` (a direct `.ts` file under `extensions/`), so terminal sessions, the page's host
+conversation and background conversations all get the `image_gen` tool. Chat sessions declare no
+tools and device sessions keep their tool whitelist, so neither sees it.
+
+One call, one result. The model passes a `prompt` (plus optional `endpoint`, `apiKey`, `model` and
+`size`); the tool calls an OpenAI-compatible `POST {endpoint}/images/generations` with a Bearer key,
+accepts both `b64_json` and `url` responses (a URL is downloaded), sniffs the real image type from
+the bytes, and saves the picture to `.gen/image/<timestamp>-<slug>.<ext>` under the session's
+project directory. Nothing about the call is streamed or narrated in between: the result is the
+image block plus one line with the saved path, which the transcript shows as a thumbnail below the
+tool output - the click-to-zoom overlay is the same one prompt attachments use. The request is
+capped at 300s and tied to the turn's abort signal.
+
+Configuration is conversational, as specified: a call that finds no endpoint or key answers with
+what to ask the user for, and the values the user then types in chat travel back as tool parameters -
+the same call that carries them already generates the image. Parameters are merged into
+`image-gen.json` in the agent directory (written `0600`, never inside a project, so a key cannot be
+committed by accident) and every later call reads them from there; parameters always win over the
+saved file. Keys are never echoed back in a result.
 
 ## UI
 
