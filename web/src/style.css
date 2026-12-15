@@ -1454,6 +1454,34 @@ svg {
 	margin: 6px auto;
 }
 
+/* Pictures a process row produced, shown below the row while the row stays folded: a generated
+   image is the answer, and the answer should not need two unfolds to be seen. */
+.promoted-images {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 10px;
+	width: 100%;
+	max-width: 860px;
+	margin: 0 auto 12px;
+}
+
+.promoted-image {
+	padding: 0;
+	border: 0;
+	background: none;
+	cursor: zoom-in;
+	display: block;
+	line-height: 0;
+}
+
+.promoted-image img {
+	display: block;
+	max-width: 340px;
+	max-height: 340px;
+	border-radius: 10px;
+	border: 1px solid var(--line);
+}
+
 .process > summary {
 	display: flex;
 	align-items: center;

@@ -10,8 +10,8 @@ import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
 import { formatBytes } from "./files.js";
 import { INLINE_MAX_CHARS, INLINE_TOTAL_CHARS, inlineTextOf } from "./inline.js";
-import { blocksOf, dataUrl } from "./message-utils.js";
-import { closeViewer, viewerImage } from "./image-viewer.js";
+import { blocksOf, dataUrl, imagesOf } from "./message-utils.js";
+import { closeViewer, openViewer, viewerImage } from "./image-viewer.js";
 import {
 	IMAGE_MAX_COUNT,
 	asImageFile,
@@ -1012,6 +1012,22 @@ const rowWorking = (row) => {
 	const key = rowKey(row);
 	return key === workingRowKey.value || key === liveRowKey.value;
 };
+
+/**
+ * The pictures a process row carried, in step order. A generated image is the answer, not the
+ * working out: the strip below the row shows them while the row stays folded, and the click opens
+ * the shared overlay. Slimmed tool results keep their image blocks (see the bridge), so this works
+ * right after a load, not only after the row was expanded once.
+ */
+function promotedImages(row) {
+	if (row.kind !== "process") return [];
+	const out = [];
+	for (const step of row.steps) {
+		if (step.kind === "result") out.push(...imagesOf(step.message?.content));
+		else for (const result of Object.values(step.results ?? {})) out.push(...imagesOf(result?.content));
+	}
+	return out;
+}
 
 const messageOfRow = (index) => {
 	const row = rows.value[index];
@@ -5299,8 +5315,22 @@ onBeforeUnmount(() => {
 								</template>
 							</div>
 						</details>
+						<!-- A picture the row produced belongs to the answer, not to the fold: it shows
+						     here, below the row, while the row stays collapsed. -->
+						<div v-if="row.kind === 'process' && promotedImages(row).length > 0" class="promoted-images">
+							<button
+								v-for="(image, i) in promotedImages(row)"
+								:key="i"
+								type="button"
+								class="promoted-image"
+								:aria-label="`Show image ${i + 1}`"
+								@click="openViewer(image)"
+							>
+								<img :src="dataUrl(image)" alt="" />
+							</button>
+						</div>
 						<MessageEdit
-							v-else-if="editing && editing.entryId === row.message?.entryId"
+							v-if="row.kind !== 'process' && editing && editing.entryId === row.message?.entryId"
 							:item="row"
 							:data-row="runStart + index"
 							:busy="editing.busy"
@@ -5312,7 +5342,7 @@ onBeforeUnmount(() => {
 							@notice="showNotice"
 						/>
 						<MessageItem
-							v-else
+							v-if="row.kind !== 'process' && !(editing && editing.entryId === row.message?.entryId)"
 							:item="row"
 							:data-row="runStart + index"
 							:retryable="row.index === lastAnswerIndex"

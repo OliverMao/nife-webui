@@ -916,7 +916,12 @@ function slimMessage(message: TranscriptMessage): TranscriptMessage {
 	if (message.role === "toolResult") {
 		const empty = !message.content || (Array.isArray(message.content) && message.content.length === 0);
 		if (empty) return message;
-		return { role: message.role, toolCallId: message.toolCallId, isError: message.isError, trimmed: true };
+		const images = Array.isArray(message.content) ? message.content.filter((block) => block?.type === "image") : [];
+		if (images.length === 0) return { role: message.role, toolCallId: message.toolCallId, isError: message.isError, trimmed: true };
+		// Pictures ride along so a row can show what its tools produced without being unfolded - the
+		// transcript promotes them below the row. The text stays lazy; `trimmed` still marks the
+		// payload, so opening the row fetches the rest.
+		return { role: message.role, toolCallId: message.toolCallId, isError: message.isError, content: images, trimmed: true };
 	}
 	if (!Array.isArray(message.content)) return message;
 	let changed = false;

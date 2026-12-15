@@ -442,7 +442,10 @@ From the browser:
   `read` on an image file - shows them as a thumbnail strip under its output
   (`web/src/BlockItem.vue`); one click opens the full picture in the shared overlay
   (`web/src/image-viewer.js`), the same one prompt attachments use, and a click or Escape closes
-  it. An answer block that carries an image of its own opens the same overlay. Before any of that arrives there is a gap - the prompt is
+  it. An answer block that carries an image of its own opens the same overlay. A row whose tool
+  results carry pictures shows them below the row as well (`promotedImages` in `web/src/App.vue`;
+  slimmed tool results keep their image blocks): a generated image is the answer, and the answer is
+  visible without unfolding anything. Before any of that arrives there is a gap - the prompt is
   uploaded, the agent starts, the model prefills (vLLM pads, a provider queues the request) - which
   used to look like the page had ignored the send: `waitingForModel` holds a `Working` line in the
   exact spot the run's summary will occupy (same margin, padding, type and spinner, with a spacer
@@ -668,8 +671,9 @@ field gets one retry without it (4xx only; a 5xx is never retried, a slow genera
 doubled), and a `url` response is still downloaded as a fallback. The tool sniffs the real image
 type from the bytes and saves the picture to `.gen/image/<timestamp>-<slug>.<ext>` under the
 session's project directory. Nothing about the call is streamed or narrated in between: the result
-is the image block plus one line with the saved path, which the transcript shows as a thumbnail
-below the tool output - the click-to-zoom overlay is the same one prompt attachments use. The
+is the image block plus one line with the saved path. The transcript shows the picture inside the
+tool output and promotes it below the `Worked` row, so it is visible without unfolding anything -
+the click-to-zoom overlay is the same one prompt attachments use. The
 request is capped at 300s and tied to the turn's abort signal.
 
 Configuration is conversational, as specified: a call that finds no endpoint or key answers with
