@@ -2,11 +2,15 @@
  * nife-image-gen: image generation as a first-party nife tool.
  *
  * One tool, `image_gen`, calls an OpenAI-compatible image API
- * (`POST {endpoint}/images/generations`; base64 or URL responses both handled) and saves the
- * picture under `.gen/image` in the project directory. The transcript sees a single clean step:
- * the result is the image itself - nife-webui renders image blocks of tool results as thumbnails
- * that open full size on a click - plus the saved path. Nothing about the call is streamed or
- * narrated in between.
+ * (`POST {endpoint}/images/generations`) and saves the picture under `.gen/image` in the project
+ * directory. The request asks for inline base64 (`response_format: "b64_json"`) by default:
+ * backends behind a proxy frequently answer with a download URL whose host the proxy never
+ * exposes (the API path works, the link 404s), so the reliable shape is the picture carried in
+ * the JSON itself. A provider that rejects the field gets one retry without it, and a `url`
+ * response is still downloaded as a fallback. The transcript sees a single clean step: the result
+ * is the image itself - nife-webui renders image blocks of tool results as thumbnails that open
+ * full size on a click - plus the saved path. Nothing about the call is streamed or narrated in
+ * between.
  *
  * Configuration is conversational. The endpoint and the key may arrive as tool parameters, and
  * are then persisted to `image-gen.json` in the agent directory, so every later call needs
@@ -120,28 +124,43 @@ export default function imageGen(api: ExtensionAPI): void {
 			const settingsSaved =
 				Object.keys(provided).length === 0 || (await saveConfig(config).then(() => true).catch(() => false));
 			if (!config.endpoint || !config.apiKey) return failure(NOT_CONFIGURED);
+			// captured as plain consts: the narrowing does not survive into the send() closure
+			const endpoint = config.endpoint;
+			const apiKey = config.apiKey;
 
-			const body: Record<string, unknown> = { prompt: params.prompt, n: 1 };
+			const body: Record<string, unknown> = { prompt: params.prompt, n: 1, response_format: "b64_json" };
 			if (config.model) body.model = config.model;
 			if (config.size) body.size = config.size;
 			const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 			const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-			let response: Response;
-			try {
-				response = await fetch(generationsUrl(config.endpoint), {
+			const send = () =>
+				fetch(generationsUrl(endpoint), {
 					method: "POST",
-					headers: { "content-type": "application/json", authorization: `Bearer ${config.apiKey}` },
+					headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
 					body: JSON.stringify(body),
 					signal: combined,
 				});
+			let response: Response;
+			let detail = "";
+			try {
+				response = await send();
+				if (!response.ok) {
+					detail = (await response.text().catch(() => "")).slice(0, 400);
+					// A download URL is often unreachable from here - a proxy exposes the API path
+					// but not the backend's link host - which is why the request asks for inline
+					// base64. A provider that does not know the field (its message may not even
+					// name it) gets one retry without it; the URL branch below covers that shape.
+					if (response.status < 500 && "response_format" in body) {
+						delete body.response_format;
+						response = await send();
+						if (!response.ok) detail = (await response.text().catch(() => "")).slice(0, 400);
+					}
+				}
 			} catch (error) {
 				const reason = combined.aborted && !signal?.aborted ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : errorMessage(error);
 				return failure(`The image API could not be reached: ${reason}`);
 			}
-			if (!response.ok) {
-				const detail = (await response.text().catch(() => "")).slice(0, 400);
-				return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
-			}
+			if (!response.ok) return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
 			let json: { data?: { b64_json?: string; url?: string }[]; error?: { message?: string } };
 			try {
 				json = (await response.json()) as typeof json;
@@ -157,7 +176,10 @@ export default function imageGen(api: ExtensionAPI): void {
 			} else if (item?.url) {
 				try {
 					const download = await fetch(item.url, { signal: combined });
-					if (!download.ok) return failure(`The generated image URL answered ${download.status}.`);
+					if (!download.ok)
+						return failure(
+							`The generated image URL answered ${download.status} - download links are often not exposed through a proxy, and the request already asked for inline base64; this provider returned a link anyway.`,
+						);
 					bytes = Buffer.from(await download.arrayBuffer());
 					mimeType = sniffMime(bytes) ?? download.headers.get("content-type")?.split(";")[0]?.trim() ?? "image/png";
 				} catch (error) {

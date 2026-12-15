@@ -661,12 +661,16 @@ tools and device sessions keep their tool whitelist, so neither sees it.
 
 One call, one result. The model passes a `prompt` (plus optional `endpoint`, `apiKey`, `model` and
 `size`); the tool calls an OpenAI-compatible `POST {endpoint}/images/generations` with a Bearer key,
-accepts both `b64_json` and `url` responses (a URL is downloaded), sniffs the real image type from
-the bytes, and saves the picture to `.gen/image/<timestamp>-<slug>.<ext>` under the session's
-project directory. Nothing about the call is streamed or narrated in between: the result is the
-image block plus one line with the saved path, which the transcript shows as a thumbnail below the
-tool output - the click-to-zoom overlay is the same one prompt attachments use. The request is
-capped at 300s and tied to the turn's abort signal.
+asking for inline base64 (`response_format: "b64_json"`) by default: a backend behind a proxy often
+answers with a download URL whose host the proxy never exposes - the API path works while the link
+404s - so the picture carried inside the JSON is the reliable shape. A provider that rejects the
+field gets one retry without it (4xx only; a 5xx is never retried, a slow generation is not
+doubled), and a `url` response is still downloaded as a fallback. The tool sniffs the real image
+type from the bytes and saves the picture to `.gen/image/<timestamp>-<slug>.<ext>` under the
+session's project directory. Nothing about the call is streamed or narrated in between: the result
+is the image block plus one line with the saved path, which the transcript shows as a thumbnail
+below the tool output - the click-to-zoom overlay is the same one prompt attachments use. The
+request is capped at 300s and tied to the turn's abort signal.
 
 Configuration is conversational, as specified: a call that finds no endpoint or key answers with
 what to ask the user for, and the values the user then types in chat travel back as tool parameters -
