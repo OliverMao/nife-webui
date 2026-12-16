@@ -27,7 +27,8 @@ WEBUI_TARGET=http://127.0.0.1:PORT npm run dev
 
 ```
 extensions/webui.ts   server: HTTP + SSE, ctx.ui interception, event forwarding
-extensions/nife-image-gen.ts  the image_gen tool: OpenAI-compatible image API -> .gen/image
+extensions/nife-image-gen.ts  the image_gen tool: generate / edit / reference pictures -> .gen/image
+extensions/cache-policy.ts   temp policy: TMPDIR/TEMP/TMP -> ~/.nife/cache/tmp, start sweep, prompt line
 web/src/App.vue       transcript, composer, dialog modal
 web/src/MessageItem.vue  one transcript row; BlockItem.vue one content block
 web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
@@ -161,8 +162,9 @@ tooltip).
 Authentication is a key when there is one and a password when there is not. Keys need nothing:
 `BatchMode=yes` is set so a missing key fails fast instead of waiting on a prompt nobody can answer.
 A password has to reach `ssh` without a terminal, so the form's password field is turned into an
-`SSH_ASKPASS` script plus a `0600` file in a private temp directory for the life of the connection
-(removed on close, and anything left behind by a crash is swept an hour later), with
+`SSH_ASKPASS` script plus a `0600` file in a private directory under `~/.nife/cache/tmp/` for the
+life of the connection (removed on close, and dirs a dead process left behind are swept the next
+time a password is used), with
 `NumberOfPasswordPrompts=1` so a wrong password fails once instead of looping.
 
 That password is stored **in clear** in `webui-hosts.json`, which is written `0600` - there is no
@@ -602,8 +604,8 @@ From the browser:
   `[attached] {"name":"<label>","path":"<file>"}` line each, which is what a terminal drop means
   for nife: the agent reads `path` with its own tools. Both the composer chips and the transcript
   hide the temp path (the message row shows the label; hover for the path).
-  Files are deleted when the nife process exits, and abandoned directories from crashed runs are
-  swept on the next start (a live pid keeps its own files)
+  Files live under `~/.nife/cache/tmp/`, are deleted when the nife process exits, and dirs a
+  crashed run abandoned are swept on the next start (a live pid keeps its own files)
 - running subagents show as pills in the top bar (`explorer`, `explorer ×3`) while the `subagent`
   tool call is in flight, and as `Delegated explorer · task` rows in the transcript
 - multi-agent on/off is still `/subagent` (or ctrl+y) in the terminal: the extension API exposes
@@ -676,12 +678,38 @@ tool output and promotes it below the `Worked` row, so it is visible without unf
 the click-to-zoom overlay is the same one prompt attachments use. The
 request is capped at 300s and tied to the turn's abort signal.
 
+Input pictures extend the same call: `images` (file paths or `data:` URLs, at most 10) plus a
+`mode` - `edit` (修改) follows the prompt as an instruction over the picture, `reference` (参考)
+draws a new one from it. The OpenAI-compatible generations endpoint carries no picture at all, so
+conditioned calls go to the backend's native surface instead: `{root}/api/inference/images/generate`
+with `init_image`, `reference_images` and `workflow` - the root being the configured endpoint minus
+`/v1`, as Unsloth Studio serves it - with the saved `size` applied as `width`/`height`; a backend
+without that route (404/405) falls back to the OpenAI-standard `POST /images/edits`. Pictures pasted
+into the chat never reach a tool as bytes, so the extension also hooks `before_agent_start`: every
+attachment of a prompt is banked under `~/.nife/cache/image-inbox/` - outside every project, and
+anything older than a week is swept on the next write - and a hidden note - a `display: false`
+custom message, invisible in the transcript but
+riding along to the model - lists the paths and how to use them, so "edit the picture I just
+pasted" works end to end. Text-to-image is unchanged.
+
 Configuration is conversational, as specified: a call that finds no endpoint or key answers with
 what to ask the user for, and the values the user then types in chat travel back as tool parameters -
 the same call that carries them already generates the image. Parameters are merged into
 `image-gen.json` in the agent directory (written `0600`, never inside a project, so a key cannot be
 committed by accident) and every later call reads them from there; parameters always win over the
 saved file. Keys are never echoed back in a result.
+
+## Cache and temporary files (cache-policy)
+
+Everything temporary nife generates lives under `~/.nife/cache`: pasted pictures in
+`cache/image-inbox/`, drop uploads and ssh askpass scripts in `cache/tmp/`. `cache-policy.ts`
+makes that the rule rather than the exception - when the extension loads it points `TMPDIR`,
+`TEMP` and `TMP` at `cache/tmp/`, so `os.tmpdir()` and every child process nife spawns follow
+from then on - and puts one line in every turn's system prompt: scratch (test scripts, probes,
+intermediate data) is created under that directory and deleted when done, because the redirect
+cannot catch a hard-coded `/tmp/...`. The cache tmp is swept at every session start: dirs a dead
+run left go at once, a live pid keeps its files, and ownerless strays go once they are a day old,
+so a concurrent nife's fresh temp is never taken out from under it.
 
 ## UI
 
@@ -707,7 +735,7 @@ page reloads the transcript of the newly active session. That is why the bridge 
 - Sending: `pi.sendUserMessage()`. While the session is busy the endpoint answers `409 busy` and
   the page keeps the item in its own strip - nothing is delivered as `steer`, so nife's mid-turn
   queue never holds anything the browser is still showing as pending.
-- Drops: `POST /api/upload` writes the bytes to the OS temp dir and returns the path, which the page
+- Drops: `POST /api/upload` writes the bytes under `~/.nife/cache/tmp/` and returns the path, which the page
   inserts as text. The same token and `Origin` checks guard it, and cleanup is described above.
 - Dialogs: all extensions in a session share one mutable `ctx.ui` object, so the bridge wraps
   `confirm` / `select` / `input` / `editor`. With no browser attached, calls fall through to the

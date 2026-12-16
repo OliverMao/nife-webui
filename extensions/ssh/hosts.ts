@@ -15,10 +15,9 @@ import {
 	readFileSync,
 	readdirSync,
 	rmSync,
-	statSync,
 	writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "nife-coding-agent";
 import type { HostProfile } from "./transport.ts";
@@ -140,25 +139,43 @@ export const knownHostsFile = (): string => join(getAgentDir(), "ssh_known_hosts
 /** Quote an `-o` value that would otherwise be split by ssh's own config parser. */
 const quoteOption = (value: string): string => (/\s/.test(value) ? `"${value}"` : value);
 
+/** Every temporary file and script nife writes lives under the cache, in one place a start can sweep. */
+const cacheTmpDir = (): string => join(dirname(getAgentDir()), "cache", "tmp");
+
+function pidAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
- * A password file that outlived its process is a secret on disk. Anything older than an hour is
- * from a run that crashed rather than one that finished (cleanup removes its own directory), so it
- * is deleted the next time a password is used. Best effort: a busy tmpdir is not an error.
+ * A password file that outlived its process is a secret on disk, so a dir whose pid is dead goes
+ * the next time a password is used. A live pid keeps its dir however old: the connection may
+ * still ask, and cleanup removes its own directory when the connection closes anyway. Best
+ * effort: a missing cache dir is not an error.
  */
 function sweepAskpass(): void {
 	try {
-		const base = tmpdir();
+		const base = cacheTmpDir();
 		for (const name of readdirSync(base)) {
-			if (!name.startsWith("nife-askpass-")) continue;
+			if (!name.startsWith("askpass-")) continue;
+			const pid = Number(name.split("-")[1]);
+			if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
+				// a live connection keeps its dir, however old: the password may still be asked
+				continue;
+			}
 			const path = join(base, name);
 			try {
-				if (Date.now() - statSync(path).mtimeMs > 3_600_000) rmSync(path, { recursive: true, force: true });
+				rmSync(path, { recursive: true, force: true });
 			} catch {
 				// vanished between listing and stat
 			}
 		}
 	} catch {
-		// no tmpdir to sweep
+		// no cache dir to sweep
 	}
 }
 
@@ -167,8 +184,8 @@ function sweepAskpass(): void {
  *
  * `ssh` never takes a password on stdin; it asks a program named by `SSH_ASKPASS` (with
  * `SSH_ASKPASS_REQUIRE=force`, which is what makes it work when there *is* a terminal). The
- * password goes in its own 0600 file next to the script, and both live in a temporary directory
- * that is removed when the connection closes.
+ * password goes in its own 0600 file next to the script, and both live in a directory under
+ * `~/.nife/cache/tmp` that is removed when the connection closes.
  */
 export interface Askpass {
 	env: Record<string, string>;
@@ -177,7 +194,9 @@ export interface Askpass {
 
 export function writeAskpass(password: string): Askpass {
 	sweepAskpass();
-	const dir = mkdtempSync(join(tmpdir(), "nife-askpass-"));
+	const base = cacheTmpDir();
+	mkdirSync(base, { recursive: true });
+	const dir = mkdtempSync(join(base, `askpass-${process.pid}-`));
 	const secret = join(dir, "password");
 	writeFileSync(secret, `${password}\n`, { encoding: "utf8", mode: 0o600 });
 	const windows = process.platform === "win32";

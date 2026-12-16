@@ -97,12 +97,12 @@ type TextBlock = { type: "text"; text: string };
 /**
  * Dropped non-image files. A browser drop never reveals the local path, so the page uploads the
  * bytes and gets one back: the prompt then carries the path and the agent reads it with a tool,
- * exactly like a terminal drop. Files live in the OS temp dir and are removed when this process
- * exits (plus a sweep of abandoned directories from crashed runs).
+ * exactly like a terminal drop. Files live under the nife cache (`~/.nife/cache/tmp`, shared with
+ * the ssh askpass scripts) and are removed when this process exits; the sweep at bridge start
+ * deletes whatever dead runs left behind.
  */
-const UPLOAD_ROOT = join(tmpdir(), "nife-webui");
+const UPLOAD_ROOT = join(dirname(getAgentDir()), "cache", "tmp");
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-const UPLOAD_STALE_MS = 12 * 60 * 60 * 1000;
 
 /** Recents renders a title, not a transcript: a pasted log must not ride along in the payload. */
 const SESSION_TITLE_MAX = 100;
@@ -243,16 +243,39 @@ function pidAlive(pid: number): boolean {
 	}
 }
 
-/** Remove upload dirs from earlier runs; a live pid keeps its files even when they are old. */
-async function sweepUploads(): Promise<void> {
+/** A stray with no pid to ask: give it a day before a start may delete it. */
+const STRAY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+/** Real process ids stay below this; a date-like name (`20261216-...`) is a stray, not an owner. */
+const MAX_PLAUSIBLE_PID = 4_194_304;
+
+/** The pid whose run owns a cache-tmp entry, or undefined when the name carries none. */
+function ownerPid(name: string): number | undefined {
+	const head = name.startsWith("askpass-") ? name.split("-")[1] : name.split("-")[0];
+	const pid = Number(head);
+	return Number.isInteger(pid) && pid > 0 && pid <= MAX_PLAUSIBLE_PID ? pid : undefined;
+}
+
+/**
+ * Empty the cache tmp of what dead runs left: `<pid>-<token>` upload dirs and
+ * `askpass-<pid>-<random>` dirs go at once when their pid is dead. Everything else - stray temp
+ * now that TMPDIR points here - goes only once it is a day old, so a concurrent nife's fresh
+ * files survive.
+ */
+async function sweepCacheTmp(): Promise<void> {
 	const entries = await readdir(UPLOAD_ROOT).catch(() => [] as string[]);
-	const cutoff = Date.now() - UPLOAD_STALE_MS;
+	const cutoff = Date.now() - STRAY_MAX_AGE_MS;
 	for (const name of entries) {
-		const pid = Number(name.split("-")[0]);
-		if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) continue;
+		const pid = ownerPid(name);
+		if (pid !== undefined && pidAlive(pid)) continue;
 		const path = join(UPLOAD_ROOT, name);
+		if (pid === undefined) {
+			const mtime = await stat(path)
+				.then((s) => s.mtimeMs)
+				.catch(() => Date.now());
+			if (Date.now() - mtime < STRAY_MAX_AGE_MS) continue; // a fresh stray may be in use
+		}
 		try {
-			if ((await stat(path)).mtimeMs < cutoff) await rm(path, { recursive: true, force: true });
+			await rm(path, { recursive: true, force: true });
 		} catch {
 			// another process may have removed it first
 		}
@@ -5477,8 +5500,8 @@ function openBrowser(url: string): void {
 }
 
 async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> {
-	// Abandoned upload dirs from crashed runs would otherwise accumulate in the temp dir.
-	await sweepUploads();
+	// Whatever crashed runs left under the cache tmp goes at every start.
+	await sweepCacheTmp();
 	const token = randomBytes(16).toString("hex");
 	const server = createServer();
 	const sessionFile = ctx.sessionManager.getSessionFile();
