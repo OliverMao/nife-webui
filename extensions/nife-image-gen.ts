@@ -12,13 +12,26 @@
  * full size on a click - plus the saved path. Nothing about the call is streamed or narrated in
  * between.
  *
+ * Input pictures extend the same call: `images` (file paths or data: URLs) plus a `mode` -
+ * "edit" (修改) follows the prompt as an instruction over the picture, "reference" (参考) draws
+ * a new one from it. The OpenAI-compatible generations endpoint carries no picture at all, so
+ * conditioned calls go to the backend's native surface instead - `{root}/api/inference/images/generate`
+ * with `init_image`, `reference_images` and `workflow`, the root being the endpoint minus `/v1`,
+ * which is how Unsloth Studio serves it - and a backend without that route (404/405) falls back
+ * to the OpenAI-standard `POST /images/edits`. Pictures the user attaches in chat never reach a
+ * tool as bytes, so the extension also banks every attachment of a prompt under
+ * `~/.nife/cache/image-inbox` - outside every project, swept after a week - and hands the model
+ * the paths in a hidden note: a `display: false` custom message stays out of the transcript while
+ * still riding along to the model. That is what makes "edit the picture I just pasted" work end
+ * to end.
+ *
  * Configuration is conversational. The endpoint and the key may arrive as tool parameters, and
  * are then persisted to `image-gen.json` in the agent directory, so every later call needs
  * neither. A call that finds no configuration answers with what to ask the user for, and the
  * same call that carries the configuration already generates the image.
  */
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "nife-coding-agent";
 import { Type } from "typebox";
 
@@ -26,6 +39,17 @@ const TOOL_NAME = "image_gen";
 const CONFIG_FILE = join(getAgentDir(), "image-gen.json");
 /** Image generation is slow but bounded; a hung relay must not hold the turn open forever. */
 const REQUEST_TIMEOUT_MS = 300_000;
+/** The model families bound condition pictures (qwen-image-2.1: 10 including the source); refuse extras, never truncate. */
+const MAX_INPUT_IMAGES = 10;
+/** The same ceiling the web UI puts on dropped files; a data URL rides along inside the JSON body. */
+const MAX_INPUT_BYTES = 25 * 1024 * 1024;
+/** The inbox is a landing pad, not storage: anything older than a week is swept on the next write. */
+const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * Attached pictures are banked next to everything else nife keeps about the user, never inside a
+ * project: the cache directory beside the agent directory (`~/.nife/cache/image-inbox`).
+ */
+const INBOX_DIR = join(dirname(getAgentDir()), "cache", "image-inbox");
 
 interface ImageGenConfig {
 	endpoint?: string;
@@ -58,6 +82,57 @@ function generationsUrl(endpoint: string): string {
 	return /\/images\/generations$/.test(base) ? base : `${base}/images/generations`;
 }
 
+/** The OpenAI edits endpoint: the base URL as given, with an image-edit path in place of any generations one. */
+function editsUrl(endpoint: string): string {
+	const base = endpoint.trim().replace(/\/+$/, "").replace(/\/images\/(generations|edits)$/, "");
+	return `${base}/images/edits`;
+}
+
+/**
+ * Unsloth Studio serves the native picture-conditioned API beside the OpenAI surface:
+ * `{root}/api/inference/...` for a `{root}/v1` endpoint, whatever path prefix the app sits behind.
+ */
+function nativeRoot(endpoint: string): string {
+	return endpoint
+		.trim()
+		.replace(/\/+$/, "")
+		.replace(/\/images\/generations$/, "")
+		.replace(/\/v1$/, "");
+}
+
+/**
+ * Gallery links come back app-relative (`/api/...`) and the app may sit behind a path prefix, so
+ * they are joined by hand: `new URL()` would resolve them against the origin and drop the prefix.
+ */
+function galleryUrl(root: string, url: string): string {
+	if (/^https?:\/\//i.test(url)) return url;
+	return `${root.replace(/\/+$/, "")}${url.startsWith("/") ? url : `/${url}`}`;
+}
+
+/** FastAPI phrases failures as `{"detail": ...}`, the OpenAI surface as `{"error": {"message": ...}}`; show either. */
+function errorDetail(text: string): string {
+	const trimmed = text.trim();
+	if (!trimmed) return "";
+	try {
+		const json = JSON.parse(trimmed) as { detail?: unknown; error?: { message?: string } };
+		if (typeof json.detail === "string") return json.detail.slice(0, 300);
+		if (json.detail != null) return JSON.stringify(json.detail).slice(0, 300);
+		if (json.error?.message) return json.error.message.slice(0, 300);
+	} catch {
+		// not JSON: the raw text is all there is
+	}
+	return trimmed.slice(0, 300);
+}
+
+/** `"1152x2048"` -> `{ width, height }`, the shape the native API wants; anything else is left to the backend. */
+function parseSize(size: string | undefined): { width: number; height: number } | undefined {
+	const match = /^(\d+)x(\d+)$/.exec(size?.trim() ?? "");
+	if (!match) return undefined;
+	const width = Number(match[1]);
+	const height = Number(match[2]);
+	return width > 0 && height > 0 ? { width, height } : undefined;
+}
+
 function stamp(): string {
 	const now = new Date();
 	const part = (value: number) => String(value).padStart(2, "0");
@@ -85,6 +160,48 @@ function sniffMime(bytes: Buffer): string | undefined {
 
 const EXTENSIONS: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp", "image/gif": "gif" };
 
+/** One `images` entry -> the data URL the native API accepts: a file is read and sniffed, a data URL passes through. */
+async function toDataUrl(entry: string, cwd: string, index: number): Promise<string> {
+	const text = entry.trim();
+	if (/^data:/i.test(text)) {
+		if (!/^data:image\/[a-z0-9.+-]+;base64,/i.test(text)) throw new Error(`images[${index}] is not an image data URL`);
+		return text;
+	}
+	const file = isAbsolute(text) ? text : join(cwd, text);
+	let bytes: Buffer;
+	try {
+		bytes = await readFile(file);
+	} catch {
+		throw new Error(`images[${index}] could not be read: ${file}`);
+	}
+	if (bytes.length === 0) throw new Error(`images[${index}] is empty: ${file}`);
+	if (bytes.length > MAX_INPUT_BYTES) throw new Error(`images[${index}] is larger than ${MAX_INPUT_BYTES / 1024 / 1024}MB: ${file}`);
+	const mimeType = sniffMime(bytes);
+	if (!mimeType) throw new Error(`images[${index}] is not a png/jpeg/webp/gif picture: ${file}`);
+	return `data:${mimeType};base64,${bytes.toString("base64")}`;
+}
+
+/** The OpenAI edits fallback sends real files, not data URLs. */
+function dataUrlBlob(dataUrl: string): Blob {
+	const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(dataUrl.trim());
+	if (!match) throw new Error("image entry is not a data URL");
+	return new Blob([Buffer.from(match[2], "base64")], { type: match[1] });
+}
+
+/** Sweep the inbox of anything older than a week; best effort, a failed sweep changes nothing. */
+async function pruneInbox(directory: string): Promise<void> {
+	const cutoff = Date.now() - INBOX_MAX_AGE_MS;
+	const names = await readdir(directory).catch(() => [] as string[]);
+	for (const name of names) {
+		const file = join(directory, name);
+		try {
+			if ((await stat(file)).mtimeMs < cutoff) await rm(file, { force: true });
+		} catch {
+			// gone or unreadable: nothing to sweep
+		}
+	}
+}
+
 function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -95,18 +212,70 @@ function failure(text: string) {
 }
 
 export default function imageGen(api: ExtensionAPI): void {
+	/**
+	 * Pictures attached to a prompt never reach a tool as bytes, so bank them on disk first and
+	 * hand the model the paths in a hidden note. `display: false` keeps the note out of the
+	 * transcript (the web UI hides such rows) while the message still rides along to the model.
+	 */
+	api.on("before_agent_start", async (event) => {
+		const attached = event.images;
+		if (!attached || attached.length === 0) return;
+		try {
+			await mkdir(INBOX_DIR, { recursive: true });
+			await pruneInbox(INBOX_DIR);
+			const prefix = stamp();
+			const paths: string[] = [];
+			for (let index = 0; index < attached.length; index += 1) {
+				const bytes = Buffer.from(attached[index].data, "base64");
+				if (bytes.length === 0) continue;
+				const mimeType = sniffMime(bytes) ?? attached[index].mimeType;
+				const name = `${prefix}-${index + 1}.${EXTENSIONS[mimeType] ?? "png"}`;
+				await writeFile(join(INBOX_DIR, name), bytes);
+				paths.push(join(INBOX_DIR, name));
+			}
+			if (paths.length === 0) return;
+			return {
+				message: {
+					customType: "image-inbox",
+					content: `The user attached ${paths.length} image(s) to this message; they were saved to ${paths.join(", ")}. Pass those paths in image_gen's images parameter: mode "edit" treats the prompt as an instruction over the picture (修改), mode "reference" draws a new picture from it (参考). Refer to the inputs as Image 1, Image 2 in the prompt.`,
+					display: false,
+				},
+			};
+		} catch {
+			return; // the inbox is a convenience: a failed write must never break the turn
+		}
+	});
+
 	api.registerTool({
 		name: TOOL_NAME,
 		label: TOOL_NAME,
 		description:
-			"Generate an image from a text prompt with an OpenAI-compatible image API. The picture is saved under .gen/image in the project and returned as an image. The endpoint and apiKey can be passed as parameters - they are then saved and every later call works without them. If the tool reports it is not configured, ask the user for the endpoint and the key and call it again with those parameters.",
-		promptSnippet: "Generate an image from a text prompt (saved under .gen/image in the project)",
+			"Generate an image from a text prompt with an OpenAI-compatible image API, or edit/reference input pictures. The picture is saved under .gen/image in the project and returned as an image. Pass images (local file paths or data: URLs) with mode \"edit\" to change a picture per the prompt, or mode \"reference\" to draw a new picture from them - pictures the user attaches in chat are banked under ~/.nife/cache/image-inbox and their paths are listed in a note. The endpoint and apiKey can be passed as parameters - they are then saved and every later call works without them. If the tool reports it is not configured, ask the user for the endpoint and the key and call it again with those parameters.",
+		promptSnippet: "Generate an image from a prompt, or edit/reference input pictures (saved under .gen/image in the project)",
 		promptGuidelines: [
 			"When the user asks to draw, generate or create an image or picture, call image_gen with their description as the prompt.",
+			"When the user asks to modify a picture - one they attached, one generated earlier under .gen/image, or a file they name - pass its path in images with mode \"edit\" and the requested change as the prompt.",
+			"When the user supplies pictures as references for a new image, pass them in images with mode \"reference\"; refer to the inputs as Image 1, Image 2 in the prompt.",
+			"Pictures attached to the user's message are banked under ~/.nife/cache/image-inbox automatically and listed in a note - use those paths in the images parameter.",
 			"If image_gen reports that it is not configured, ask the user for the API endpoint and the key, then call image_gen again with the endpoint and apiKey parameters - they are saved for later calls.",
 		],
 		parameters: Type.Object({
-			prompt: Type.String({ description: "The image to generate, described in natural language." }),
+			prompt: Type.String({
+				description:
+					"The image to generate, described in natural language; with images this is the edit instruction or the description of the new picture, referring to the inputs as Image 1, Image 2.",
+			}),
+			images: Type.Optional(
+				Type.Array(Type.String(), {
+					description:
+						"Input pictures: local file paths (project-relative or absolute) or data: URLs. The first is the picture the prompt works on; further ones are extra references (at most 10 in total).",
+				}),
+			),
+			mode: Type.Optional(
+				Type.Union([Type.Literal("edit"), Type.Literal("reference")], {
+					description:
+						"How to use the pictures: \"edit\" (修改) follows the prompt as an instruction over them; \"reference\" (参考) draws a new picture from them. Omitted: the backend chooses.",
+				}),
+			),
 			endpoint: Type.Optional(Type.String({ description: "Base URL of an OpenAI-compatible image API, for example https://api.openai.com/v1. Saved as the default when given." })),
 			apiKey: Type.Optional(Type.String({ description: "API key for the image endpoint. Saved as the default when given." })),
 			model: Type.Optional(Type.String({ description: "Image model name, for example dall-e-3 or gpt-image-1. Saved as the default when given." })),
@@ -128,39 +297,197 @@ export default function imageGen(api: ExtensionAPI): void {
 			const endpoint = config.endpoint;
 			const apiKey = config.apiKey;
 
-			const body: Record<string, unknown> = { prompt: params.prompt, n: 1, response_format: "b64_json" };
-			if (config.model) body.model = config.model;
-			if (config.size) body.size = config.size;
 			const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 			const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-			const send = () =>
-				fetch(generationsUrl(endpoint), {
-					method: "POST",
-					headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-					body: JSON.stringify(body),
-					signal: combined,
-				});
-			let response: Response;
-			let detail = "";
-			try {
-				response = await send();
-				if (!response.ok) {
-					detail = (await response.text().catch(() => "")).slice(0, 400);
-					// A download URL is often unreachable from here - a proxy exposes the API path
-					// but not the backend's link host - which is why the request asks for inline
-					// base64. A provider that does not know the field (its message may not even
-					// name it) gets one retry without it; the URL branch below covers that shape.
-					if (response.status < 500 && "response_format" in body) {
-						delete body.response_format;
-						response = await send();
-						if (!response.ok) detail = (await response.text().catch(() => "")).slice(0, 400);
-					}
-				}
-			} catch (error) {
+			const savedNote = settingsSaved && Object.keys(provided).length > 0 ? " The endpoint and key are saved for later calls." : "";
+			/** One sentence for every network failure, timeouts included. */
+			const unreachable = (error: unknown) => {
 				const reason = combined.aborted && !signal?.aborted ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : errorMessage(error);
 				return failure(`The image API could not be reached: ${reason}`);
+			};
+			/** Save the picture and shape the one result shape every path returns. */
+			const finish = async (bytes: Buffer, mimeType: string, lead: string, extra?: Record<string, unknown>) => {
+				const name = `${stamp()}-${slugify(params.prompt)}.${EXTENSIONS[mimeType] ?? "png"}`;
+				const directory = join(ctx.cwd, ".gen", "image");
+				await mkdir(directory, { recursive: true });
+				const file = join(directory, name);
+				await writeFile(file, bytes);
+				return {
+					content: [
+						{ type: "text" as const, text: `${lead} saved to .gen/image/${name}.${savedNote}` },
+						{ type: "image" as const, data: bytes.toString("base64"), mimeType },
+					],
+					details: { path: file, model: config.model, size: config.size, bytes: bytes.length, ...extra },
+				};
+			};
+
+			const rawImages: unknown = params.images;
+			const imageList = (Array.isArray(rawImages) ? rawImages : rawImages == null ? [] : [rawImages]).filter(
+				(entry): entry is string => typeof entry === "string" && entry.trim().length > 0,
+			);
+			if (params.mode !== undefined && params.mode !== "edit" && params.mode !== "reference") {
+				return failure(`mode must be "edit" or "reference" (got ${JSON.stringify(params.mode)}), or omit it and let the backend choose.`);
 			}
-			if (!response.ok) return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
+			const mode = params.mode === "edit" || params.mode === "reference" ? params.mode : undefined;
+			if (mode !== undefined && imageList.length === 0) {
+				return failure(`mode "${mode}" needs at least one picture in the images parameter; drop the mode to generate from text alone.`);
+			}
+			if (imageList.length > MAX_INPUT_IMAGES) {
+				return failure(`at most ${MAX_INPUT_IMAGES} input images are supported, got ${imageList.length}.`);
+			}
+
+			if (imageList.length === 0) {
+				// ---- text to image: the OpenAI-compatible path, unchanged ----
+				const body: Record<string, unknown> = { prompt: params.prompt, n: 1, response_format: "b64_json" };
+				if (config.model) body.model = config.model;
+				if (config.size) body.size = config.size;
+				const send = () =>
+					fetch(generationsUrl(endpoint), {
+						method: "POST",
+						headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+						body: JSON.stringify(body),
+						signal: combined,
+					});
+				let response: Response;
+				let detail = "";
+				try {
+					response = await send();
+					if (!response.ok) {
+						detail = (await response.text().catch(() => "")).slice(0, 400);
+						// A download URL is often unreachable from here - a proxy exposes the API path
+						// but not the backend's link host - which is why the request asks for inline
+						// base64. A provider that does not know the field (its message may not even
+						// name it) gets one retry without it; the URL branch below covers that shape.
+						if (response.status < 500 && "response_format" in body) {
+							delete body.response_format;
+							response = await send();
+							if (!response.ok) detail = (await response.text().catch(() => "")).slice(0, 400);
+						}
+					}
+				} catch (error) {
+					return unreachable(error);
+				}
+				if (!response.ok) return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
+				let json: { data?: { b64_json?: string; url?: string }[]; error?: { message?: string } };
+				try {
+					json = (await response.json()) as typeof json;
+				} catch {
+					return failure("The image API answered with a body that is not JSON.");
+				}
+				const item = json?.data?.[0];
+				let bytes: Buffer | undefined;
+				let mimeType = "";
+				if (item?.b64_json) {
+					bytes = Buffer.from(item.b64_json, "base64");
+					mimeType = sniffMime(bytes) ?? "image/png";
+				} else if (item?.url) {
+					try {
+						const download = await fetch(item.url, { signal: combined });
+						if (!download.ok)
+							return failure(
+								`The generated image URL answered ${download.status} - download links are often not exposed through a proxy, and the request already asked for inline base64; this provider returned a link anyway.`,
+							);
+						bytes = Buffer.from(await download.arrayBuffer());
+						mimeType = sniffMime(bytes) ?? download.headers.get("content-type")?.split(";")[0]?.trim() ?? "image/png";
+					} catch (error) {
+						return failure(`The generated image URL could not be downloaded: ${errorMessage(error)}`);
+					}
+				}
+				if (!bytes || bytes.length === 0) {
+					const reason = json?.error?.message ?? "the response carried no image";
+					return failure(`The image API returned no picture: ${reason}`);
+				}
+				return finish(bytes, mimeType, "Generated image");
+			}
+
+			// ---- image-conditioned: edit (修改) or reference (参考) ----
+			const dataUrls: string[] = [];
+			for (let index = 0; index < imageList.length; index += 1) {
+				try {
+					dataUrls.push(await toDataUrl(imageList[index], ctx.cwd, index));
+				} catch (error) {
+					return failure(errorMessage(error));
+				}
+			}
+
+			// The native surface first: it is the one that actually accepts pictures. A backend
+			// without the route answers 404/405 and the OpenAI-standard edits endpoint takes over.
+			const root = nativeRoot(endpoint);
+			const nativeBody: Record<string, unknown> = { prompt: params.prompt, init_image: dataUrls[0] };
+			if (dataUrls.length > 1) nativeBody.reference_images = dataUrls.slice(1);
+			if (mode) nativeBody.workflow = mode;
+			Object.assign(nativeBody, parseSize(config.size) ?? {});
+			let response: Response;
+			try {
+				response = await fetch(`${root}/api/inference/images/generate`, {
+					method: "POST",
+					headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
+					body: JSON.stringify(nativeBody),
+					signal: combined,
+				});
+			} catch (error) {
+				return unreachable(error);
+			}
+			if (response.status !== 404 && response.status !== 405) {
+				if (!response.ok) {
+					const detail = errorDetail(await response.text().catch(() => ""));
+					return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
+				}
+				let json: { images?: { url?: string; workflow?: string }[]; detail?: unknown };
+				try {
+					json = (await response.json()) as typeof json;
+				} catch {
+					return failure("The image API answered with a body that is not JSON.");
+				}
+				const record = json?.images?.[0];
+				if (!record?.url) return failure("The image API returned no picture.");
+				let bytes: Buffer;
+				let mimeType: string;
+				try {
+					const download = await fetch(galleryUrl(root, record.url), {
+						headers: { authorization: `Bearer ${apiKey}` },
+						signal: combined,
+					});
+					if (!download.ok) return failure(`The generated image could not be downloaded: the gallery answered ${download.status}.`);
+					bytes = Buffer.from(await download.arrayBuffer());
+					mimeType = sniffMime(bytes) ?? "image/png";
+				} catch (error) {
+					return failure(`The generated image could not be downloaded: ${errorMessage(error)}`);
+				}
+				if (bytes.length === 0) return failure("The image API returned no picture.");
+				const workflow = record.workflow ?? mode;
+				return finish(bytes, mimeType, workflow === "edit" ? "Edited image" : "Generated image", {
+					workflow,
+					inputImages: dataUrls.length,
+				});
+			}
+
+			// No native surface: the OpenAI-standard edits endpoint, best effort - one field per
+			// picture, `image` for a single one and `image[]` for a set, the shape OpenAI documents.
+			const form = new FormData();
+			form.append("prompt", params.prompt);
+			if (config.model) form.append("model", config.model);
+			form.append("n", "1");
+			try {
+				if (dataUrls.length === 1) form.append("image", dataUrlBlob(dataUrls[0]), "image.png");
+				else for (const dataUrl of dataUrls) form.append("image[]", dataUrlBlob(dataUrl), "image.png");
+			} catch (error) {
+				return failure(errorMessage(error));
+			}
+			try {
+				response = await fetch(editsUrl(endpoint), {
+					method: "POST",
+					headers: { authorization: `Bearer ${apiKey}` },
+					body: form,
+					signal: combined,
+				});
+			} catch (error) {
+				return unreachable(error);
+			}
+			if (!response.ok) {
+				const detail = errorDetail(await response.text().catch(() => ""));
+				return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
+			}
 			let json: { data?: { b64_json?: string; url?: string }[]; error?: { message?: string } };
 			try {
 				json = (await response.json()) as typeof json;
@@ -176,10 +503,7 @@ export default function imageGen(api: ExtensionAPI): void {
 			} else if (item?.url) {
 				try {
 					const download = await fetch(item.url, { signal: combined });
-					if (!download.ok)
-						return failure(
-							`The generated image URL answered ${download.status} - download links are often not exposed through a proxy, and the request already asked for inline base64; this provider returned a link anyway.`,
-						);
+					if (!download.ok) return failure(`The generated image URL answered ${download.status}.`);
 					bytes = Buffer.from(await download.arrayBuffer());
 					mimeType = sniffMime(bytes) ?? download.headers.get("content-type")?.split(";")[0]?.trim() ?? "image/png";
 				} catch (error) {
@@ -190,20 +514,10 @@ export default function imageGen(api: ExtensionAPI): void {
 				const reason = json?.error?.message ?? "the response carried no image";
 				return failure(`The image API returned no picture: ${reason}`);
 			}
-
-			const name = `${stamp()}-${slugify(params.prompt)}.${EXTENSIONS[mimeType] ?? "png"}`;
-			const directory = join(ctx.cwd, ".gen", "image");
-			await mkdir(directory, { recursive: true });
-			const file = join(directory, name);
-			await writeFile(file, bytes);
-			const savedNote = settingsSaved && Object.keys(provided).length > 0 ? " The endpoint and key are saved for later calls." : "";
-			return {
-				content: [
-					{ type: "text", text: `Generated image saved to .gen/image/${name}.${savedNote}` },
-					{ type: "image", data: bytes.toString("base64"), mimeType },
-				],
-				details: { path: file, model: config.model, size: config.size, bytes: bytes.length },
-			};
+			return finish(bytes, mimeType, mode === "reference" ? "Generated image" : "Edited image", {
+				workflow: mode ?? "edit",
+				inputImages: dataUrls.length,
+			});
 		},
 	});
 }
