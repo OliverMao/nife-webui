@@ -940,11 +940,12 @@ function slimMessage(message: TranscriptMessage): TranscriptMessage {
 		const empty = !message.content || (Array.isArray(message.content) && message.content.length === 0);
 		if (empty) return message;
 		const images = Array.isArray(message.content) ? message.content.filter((block) => block?.type === "image") : [];
-		if (images.length === 0) return { role: message.role, toolCallId: message.toolCallId, isError: message.isError, trimmed: true };
+		if (images.length === 0) return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, trimmed: true };
 		// Pictures ride along so a row can show what its tools produced without being unfolded - the
 		// transcript promotes them below the row. The text stays lazy; `trimmed` still marks the
-		// payload, so opening the row fetches the rest.
-		return { role: message.role, toolCallId: message.toolCallId, isError: message.isError, content: images, trimmed: true };
+		// payload, so opening the row fetches the rest. `toolName` rides along too: the page sorts
+		// generated pictures (image_gen, inline) from intermediate ones (read, into the material drawer).
+		return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, content: images, trimmed: true };
 	}
 	if (!Array.isArray(message.content)) return message;
 	let changed = false;
@@ -1042,6 +1043,8 @@ interface TranscriptMessage {
 	/** set when the payload dropped the reasoning / output the collapsed row keeps hidden */
 	trimmed?: boolean;
 	toolCallId?: string;
+	/** Which tool produced a toolResult, so the page can tell a generated picture from an intermediate one. */
+	toolName?: string;
 	isError?: boolean;
 	summary?: string;
 	tokensBefore?: number;

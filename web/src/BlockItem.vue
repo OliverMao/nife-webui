@@ -10,12 +10,13 @@ const props = defineProps({
 	results: { type: Object, required: true },
 });
 
-// A tool can hand pictures back - an MCP image generator is the loud case - inside its result
-// content. The text stays the headline; the pictures become a thumbnail strip beneath it, and the
-// click hands the block to the shared overlay (App.vue) to draw at full size.
+// A tool can hand pictures back inside its result content. Only the pictures that ARE the answer
+// (image_gen) show inline here; the intermediate ones a tool picked up along the way (read, and any
+// other non-generating tool) are collected by the material drawer instead, so the transcript stays
+// clean. The text stays the headline either way.
 const result = computed(() => props.results?.[props.block.id]);
 const resultText = computed(() => textOf(result.value?.content));
-const resultImages = computed(() => imagesOf(result.value?.content));
+const resultImages = computed(() => (props.block.name === "image_gen" ? imagesOf(result.value?.content) : []));
 </script>
 
 <template>

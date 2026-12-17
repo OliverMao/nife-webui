@@ -54,8 +54,11 @@ const answerActions = computed(
 // Dropped files travel as `[attached] <path>` lines; show chips instead of temp paths.
 const userContent = computed(() => splitAttachments(textOf(props.item.message.content)));
 const images = computed(() => imagesOf(props.item.message.content));
-// An orphan result (its call never made it into a row) can carry pictures too: same thumbnail strip.
-const resultImages = computed(() => (props.item.kind === "result" ? imagesOf(props.item.message?.content) : []));
+// An orphan result (its call never made it into a row) can carry pictures too: same thumbnail strip,
+// but only for a generating tool - intermediate pictures belong to the material drawer.
+const resultImages = computed(() =>
+	props.item.kind === "result" && props.item.message?.toolName === "image_gen" ? imagesOf(props.item.message?.content) : [],
+);
 
 // Thinking and tool calls collapse into one row per run, so a message reads as answer-first.
 const segments = computed(() => {

@@ -1482,6 +1482,135 @@ svg {
 	border: 1px solid var(--line);
 }
 
+/*
+ * The material drawer: intermediate pictures (a `read` of a render, a texture, a screenshot...) are
+ * gathered here instead of scattering thumbnails down the transcript. The trigger is an icon button
+ * in the topbar (left of settings) with a count badge; the panel is a thumbnail grid whose click
+ * opens the shared full-size overlay. It hangs below the topbar so it never covers the trigger,
+ * settings or status dot, and sits under every modal (search 40, viewer 70, settings 90).
+ */
+.top-material {
+	position: relative;
+}
+
+.top-material.active {
+	background: var(--active);
+	color: var(--accent);
+}
+
+.material-badge {
+	position: absolute;
+	top: -3px;
+	right: -4px;
+	min-width: 15px;
+	height: 15px;
+	padding: 0 3px;
+	border-radius: 8px;
+	background: var(--accent);
+	color: #fff;
+	font-size: 9.5px;
+	font-weight: 600;
+	line-height: 15px;
+	text-align: center;
+	pointer-events: none;
+}
+
+.material-drawer {
+	position: fixed;
+	right: 0;
+	top: 44px;
+	bottom: 0;
+	width: min(360px, 86vw);
+	z-index: 20;
+	display: flex;
+	flex-direction: column;
+	background: var(--sidebar);
+	border-left: 1px solid var(--line);
+	box-shadow: -8px 0 24px rgb(0 0 0 / 35%);
+}
+
+.material-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 14px 16px 10px;
+	border-bottom: 1px solid var(--line);
+}
+
+.material-title {
+	font-size: 13px;
+	font-weight: 600;
+	color: var(--text);
+}
+
+.material-close {
+	border: 0;
+	background: none;
+	color: var(--muted);
+	font-size: 20px;
+	line-height: 1;
+	padding: 0 5px;
+	border-radius: 6px;
+	cursor: pointer;
+}
+
+.material-close:hover {
+	background: var(--hover);
+	color: var(--text);
+}
+
+.material-count {
+	margin-left: 7px;
+	font-size: 12px;
+	font-weight: 500;
+	color: var(--dim);
+}
+
+.material-grid {
+	flex: 1;
+	min-height: 0;
+	overflow-y: auto;
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	gap: 8px;
+	padding: 12px 16px 16px;
+	align-content: start;
+}
+
+.material-item {
+	padding: 0;
+	border: 1px solid var(--line);
+	background: none;
+	border-radius: 8px;
+	overflow: hidden;
+	cursor: zoom-in;
+	display: block;
+	line-height: 0;
+	aspect-ratio: 1;
+}
+
+.material-item:hover {
+	border-color: var(--accent);
+}
+
+.material-item img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+	display: block;
+}
+
+.material-slide-enter-active,
+.material-slide-leave-active {
+	transition: transform 0.18s ease;
+}
+
+.material-slide-enter-from,
+.material-slide-leave-to {
+	transform: translateX(100%);
+}
+
 .process > summary {
 	display: flex;
 	align-items: center;

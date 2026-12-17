@@ -5,6 +5,7 @@ import LiveMessage from "./LiveMessage.vue";
 import LiveThinking from "./LiveThinking.vue";
 import MessageEdit from "./MessageEdit.vue";
 import MessageItem from "./MessageItem.vue";
+import MaterialDrawer from "./MaterialDrawer.vue";
 import { api, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
 import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
@@ -1016,18 +1017,40 @@ const rowWorking = (row) => {
 /**
  * The pictures a process row carried, in step order. A generated image is the answer, not the
  * working out: the strip below the row shows them while the row stays folded, and the click opens
- * the shared overlay. Slimmed tool results keep their image blocks (see the bridge), so this works
- * right after a load, not only after the row was expanded once.
+ * the shared overlay. Only image_gen pictures are promoted - the intermediate ones a tool picked up
+ * along the way (read, and friends) are collected by the material drawer instead, so a session full
+ * of inspection renders does not scatter thumbnails down the transcript. Slimmed tool results keep
+ * their image blocks and `toolName` (see the bridge), so this works right after a load.
  */
 function promotedImages(row) {
 	if (row.kind !== "process") return [];
 	const out = [];
 	for (const step of row.steps) {
-		if (step.kind === "result") out.push(...imagesOf(step.message?.content));
-		else for (const result of Object.values(step.results ?? {})) out.push(...imagesOf(result?.content));
+		if (step.kind === "result") {
+			if (step.message?.toolName === "image_gen") out.push(...imagesOf(step.message?.content));
+		} else {
+			for (const result of Object.values(step.results ?? {})) {
+				if (result?.toolName === "image_gen") out.push(...imagesOf(result?.content));
+			}
+		}
 	}
 	return out;
 }
+
+/**
+ * Every intermediate picture in the loaded conversation - tool results that are not image_gen (a
+ * `read` of a render, a texture, a screenshot...). These stay out of the transcript and gather in
+ * the material drawer on the right, where they are still one click from the full-size overlay.
+ */
+const materialImages = computed(() => {
+	const out = [];
+	for (const message of messages.value) {
+		if (message.role === "toolResult" && message.toolName !== "image_gen") out.push(...imagesOf(message.content));
+	}
+	return out;
+});
+// whether the material drawer is open; the trigger button lives in the topbar beside settings
+const materialOpen = ref(false);
 
 const messageOfRow = (index) => {
 	const row = rows.value[index];
@@ -5208,6 +5231,23 @@ onBeforeUnmount(() => {
 						<span class="agent-dot"></span>
 						{{ child.agent || "agent" }}<template v-if="child.count > 1"> ×{{ child.count }}</template>
 					</span>
+					<button
+						v-if="materialImages.length > 0"
+						type="button"
+						class="iconbtn top-material"
+						:class="{ active: materialOpen }"
+						:title="`素材 · ${materialImages.length} 张`"
+						:aria-label="`素材，${materialImages.length} 张`"
+						:aria-expanded="materialOpen"
+						@click.stop="materialOpen = !materialOpen"
+					>
+						<svg viewBox="0 0 16 16" aria-hidden="true">
+							<rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.8" />
+							<circle cx="5.4" cy="6.2" r="1.1" />
+							<path d="M2.6 11.6l3.1-3.2 2.2 2.1 2.5-3 3 4.1" />
+						</svg>
+						<span class="material-badge">{{ materialImages.length > 99 ? "99+" : materialImages.length }}</span>
+					</button>
 					<button type="button" class="iconbtn top-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
 							<path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
@@ -6959,6 +6999,9 @@ onBeforeUnmount(() => {
 		</div>
 	</div>
 	</Teleport>
+	<!-- The material folder folds out from the right edge and gathers the intermediate pictures.
+	     It teleports to body itself, so it sits here beside the viewer overlay. -->
+	<MaterialDrawer :images="materialImages" :open="materialOpen" @close="materialOpen = false" />
 	<!-- One overlay for every picture in the transcript: prompt attachments, answer blocks and tool
 	     results (an MCP image generator) all hand their block to image-viewer.js. -->
 	<Teleport to="body">
