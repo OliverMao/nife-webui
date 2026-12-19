@@ -50,6 +50,24 @@ import {
 } from "./ssh/hosts.ts";
 import { RemoteHost, type HostProfile } from "./ssh/transport.ts";
 import { remotePrompt, remoteToolDefinitions, remoteToolNames, shellQuote } from "./ssh/tools.ts";
+import { installAgentTurns } from "./voice/agent-turn.ts";
+import {
+	createAsrSession,
+	loadAsrConfig,
+	publicAsrConfig,
+	resolveAsrConfig,
+	saveAsrConfig,
+	testAsrConfig,
+	type AsrSession,
+} from "./voice/asr.ts";
+import {
+	loadTtsConfig,
+	publicTtsConfig,
+	resolveTtsConfig,
+	saveTtsConfig,
+	synthesizeTts,
+	uploadTtsReference,
+} from "./voice/tts.ts";
 
 /** Whatever ctx.model is; the package does not export the model type itself. */
 type AnyModel = NonNullable<ExtensionContext["model"]>;
@@ -149,9 +167,14 @@ const WEBUI_DIR = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
 const WEBUI_DATA_DIR = join(dirname(getAgentDir()), "webui");
 const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
+const AGENT_SESSION_DIR = join(WEBUI_DATA_DIR, "agent");
 /** Parsed prose rows live here, never in the process heap; source mtime/size validates each file. */
 const SEARCH_CACHE_DIR = join(WEBUI_DATA_DIR, "search-cache");
 const PINS_FILE = join(WEBUI_DATA_DIR, "pins.json");
+/** Voice input (ASR) endpoint config lives beside pins.json, not in browser localStorage. */
+const ASR_CONFIG_FILE = join(WEBUI_DATA_DIR, "asr.json");
+/** TTS endpoint config (OpenAI-compatible /v1/audio/speech). */
+const TTS_CONFIG_FILE = join(WEBUI_DATA_DIR, "tts.json");
 const SEARCH_CACHE_VERSION = 1;
 /** Old Chat sessions lived under each project's nife session directory. Keep reading them. */
 const LEGACY_CHAT_DIR = "webui-chat";
@@ -190,7 +213,11 @@ const TEMP_ROOTS = tempRoots();
 const TEMP_SEGMENTS = new Set(["tmp", "temp"]);
 /** Session file format written by nife 0.4.x. SessionManager.open migrates older versions. */
 const SESSION_VERSION = 3;
-type Workspace = "work" | "chat";
+type Workspace = "work" | "chat" | "agent";
+
+function parseWorkspace(value: unknown): Workspace | undefined {
+	return value === "work" || value === "chat" || value === "agent" ? value : undefined;
+}
 
 /** A project's session files, discovered from headers only. Full transcripts stay lazy. */
 interface SessionRef {
@@ -421,6 +448,8 @@ interface Bridge {
 	remoteStatus?: Map<string, { at: number; ms?: number; error?: string }>;
 	/** Commit hash this extension was installed at, and the latest from the remote. */
 	updateInfo?: { current: string; latest: string; outOfDate: boolean };
+	/** Live voice-input sessions: browser audio in, normalized transcript events out. */
+	asrSessions?: Map<string, AsrSession>;
 }
 
 interface SwitchOutcome {
@@ -474,6 +503,8 @@ function currentWorkspace(b: Bridge): Workspace {
 	const file = b.ctx.sessionManager.getSessionFile();
 	if (!file) return "work";
 	const path = resolve(file);
+	const agent = resolve(AGENT_SESSION_DIR);
+	if (path === agent || path.startsWith(agent + sep)) return "agent";
 	const chat = resolve(CHAT_SESSION_DIR);
 	if (path === chat || path.startsWith(chat + sep)) return "chat";
 	// Old Chat sessions sit under <project session dir>/webui-chat.
@@ -481,7 +512,9 @@ function currentWorkspace(b: Bridge): Workspace {
 }
 
 function workspaceDir(b: Bridge, workspace: Workspace): string {
-	return workspace === "chat" ? CHAT_SESSION_DIR : WORK_SESSION_DIR;
+	if (workspace === "chat") return CHAT_SESSION_DIR;
+	if (workspace === "agent") return AGENT_SESSION_DIR;
+	return WORK_SESSION_DIR;
 }
 
 /** Remember the live session before a switch, so an empty New Work is not lost. */
@@ -1140,6 +1173,12 @@ interface Worker {
 	/** ssh device alias, when this conversation runs on another machine. */
 	device?: string;
 	workspace: Workspace;
+	/**
+	 * 隐私对话: the conversation lives only in this process's memory. Nothing is ever written to
+	 * disk - no session file, no listing, no search - so closing it, or ending this process, leaves
+	 * no record behind. `path` is a synthetic label (`private:<session id>`), never a real file.
+	 */
+	private?: boolean;
 	manager: SessionManager;
 	/** Session file. A worker is always created from a real file (a new one gets its header first). */
 	path: string;
@@ -1202,6 +1241,7 @@ function runningSessionRows(b: Bridge): Record<string, unknown>[] {
 			name: workerName(worker),
 			cwd: worker.cwd,
 			...(worker.device ? { device: worker.device } : {}),
+			...(worker.private ? { private: true } : {}),
 			running: worker.running,
 			done: !worker.running && worker.done,
 		});
@@ -1312,6 +1352,7 @@ function broadcastStatus(b: Bridge, worker: Worker): void {
 		cwd: worker.cwd,
 		name: workerName(worker),
 		...(worker.device ? { device: worker.device } : {}),
+		...(worker.private ? { private: true } : {}),
 		running: worker.running,
 		done: worker.done,
 	});
@@ -1374,7 +1415,8 @@ function closeRuntime(worker: Worker): void {
 
 function disposeWorker(b: Bridge, worker: Worker): void {
 	b.workers.delete(worker.sid);
-	if (b.workersByPath.get(pathKey(worker.path)) === worker.sid) b.workersByPath.delete(pathKey(worker.path));
+	// a private conversation was never in the path index: its `path` is a label, not a file
+	if (!worker.private && b.workersByPath.get(pathKey(worker.path)) === worker.sid) b.workersByPath.delete(pathKey(worker.path));
 	closeRuntime(worker);
 	if (b.viewSid === worker.sid) focusSession(b, "host");
 	// after the removal above, so the worker itself is not counted as still using the device
@@ -1535,6 +1577,8 @@ function attachSession(b: Bridge, rawPath: string): AttachOutcome {
 /** Work or Chat, read from where the session file lives (the layout the sidebar already uses). */
 function workspaceOfFile(path: string): Workspace {
 	const clean = resolve(path);
+	const agent = resolve(AGENT_SESSION_DIR);
+	if (clean === agent || clean.startsWith(agent + sep)) return "agent";
 	const chat = resolve(CHAT_SESSION_DIR);
 	if (clean === chat || clean.startsWith(chat + sep)) return "chat";
 	return basename(dirname(clean)).toLowerCase() === LEGACY_CHAT_DIR ? "chat" : "work";
@@ -1552,6 +1596,49 @@ async function createAttachedSession(
 	if (!outcome.ok) return outcome;
 	b.workspaceFiles[workspaceKey(workspace, cwd, device)] = path;
 	return { ...outcome, path, cwd, workspace };
+}
+
+/**
+ * 隐私对话 (private conversation): the same background runtime as any new Work session, but the
+ * session manager keeps everything in memory. No session file is ever written, so the conversation
+ * cannot be listed, resumed, renamed, searched or restored - when the page closes it, walks away
+ * from it, or this process ends, no record remains anywhere. The synthetic path is a row key for
+ * the sidebar and the event stream, not a file.
+ */
+function createPrivateSession(b: Bridge, cwd: string): AttachOutcome & { path?: string; cwd?: string; workspace?: Workspace } {
+	// Reading and running share the same pool: a private conversation is a conversation.
+	if (b.workers.size >= MAX_ATTACHED) {
+		const victim = evictable(b);
+		if (!victim) return { ok: false, message: `已经打开了 ${MAX_ATTACHED} 个对话，先关掉一些` };
+		disposeWorker(b, victim);
+	}
+	let manager: SessionManager;
+	try {
+		manager = SessionManager.inMemory(cwd);
+	} catch (error) {
+		return { ok: false, message: error instanceof Error ? error.message : "could not start a private session" };
+	}
+	const worker: Worker = {
+		sid: randomUUID(),
+		cwd,
+		workspace: "work",
+		manager,
+		path: `private:${manager.getSessionId()}`,
+		private: true,
+		running: false,
+		explainCommands: false,
+		done: false,
+		live: null,
+		lastUsed: Date.now(),
+		titleTried: false,
+	};
+	b.workers.set(worker.sid, worker);
+	focusSession(b, worker.sid);
+	// Same as attachSession: the runtime is built in the background, the first prompt waits for it.
+	void ensureWorkerSession(b, worker).then((opened) => {
+		if (opened.ok) broadcast(b, { type: "state_changed", sid: worker.sid });
+	});
+	return { ok: true, sid: worker.sid, path: worker.path, cwd, workspace: "work" };
 }
 
 /**
@@ -1846,11 +1933,12 @@ function workerExtensionFor(b: Bridge, worker: Worker) {
 	return {
 		name: "webui-worker",
 		factory: (api: ExtensionAPI) => {
+			const agentBlock = installAgentTurns(api, () => worker.workspace === "agent");
 			api.on("before_agent_start", (event) => {
-				if (!worker.explainCommands) return;
-				return { systemPrompt: `${event.systemPrompt}\n\n${WORKER_COMMAND_PROMPT}` };
+				if (worker.workspace !== "work" || !worker.explainCommands) return;
+				return { systemPrompt: event.systemPrompt + "\n\n" + WORKER_COMMAND_PROMPT };
 			});
-			api.on("tool_call", async (event, ctx) => await approvalGate(b, worker, event, ctx));
+			api.on("tool_call", async (event, ctx) => agentBlock() ?? await approvalGate(b, worker, event, ctx));
 		},
 	};
 }
@@ -1980,7 +2068,7 @@ async function ensureWorkerSession(
 
 /** Forward a background runtime's events to the page, tagged with the session they belong to. */
 function workerEvent(b: Bridge, worker: Worker, event: { type: string } & Record<string, unknown>): void {
-	const base = { sid: worker.sid, path: worker.path };
+	const base = { sid: worker.sid, path: worker.path, ...(worker.private ? { private: true } : {}) };
 	const push = (payload: Record<string, unknown>) => broadcast(b, { ...base, ...payload });
 	switch (event.type) {
 		case "message_start": {
@@ -2800,6 +2888,8 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		},
 		sessionId: manager.getSessionId(),
 		sessionFile: manager.getSessionFile(),
+		// 隐私对话: the page shows the badge and offers to close it for good
+		private: target.kind === "worker" && target.worker.private === true,
 		name: target.kind === "host" ? b.api.getSessionName() : workerName(target.worker),
 		cwd: targetCwd(b, target),
 		// The page shows the device chip and the tab names the machine the conversation runs on; the
@@ -3044,6 +3134,9 @@ async function workspaceRefs(b: Bridge, workspace: Workspace): Promise<SessionRe
 		if (b.legacyWorkDir) add(b.legacyWorkDir);
 		if (targetWorkspace(b, viewedTarget(b)) === "work" && currentDir) add(currentDir);
 		for (const dir of await nifeSessionDirs()) add(dir);
+	} else if (workspace === "agent") {
+		add(AGENT_SESSION_DIR);
+		if (targetWorkspace(b, viewedTarget(b)) === "agent" && currentDir) add(currentDir);
 	} else {
 		add(CHAT_SESSION_DIR);
 		if (b.legacyWorkDir) add(join(b.legacyWorkDir, LEGACY_CHAT_DIR));
@@ -3215,8 +3308,12 @@ async function projectSessionsForCwd(b: Bridge, workspace: Workspace, cwd: strin
 
 /** Every known session path; delete/rename validation should not parse transcripts. */
 async function allSessionPaths(b: Bridge): Promise<Set<string>> {
-	const [work, chat] = await Promise.all([workspaceRefs(b, "work"), workspaceRefs(b, "chat")]);
-	return new Set([...work, ...chat].map((ref) => ref.path));
+	const [work, chat, agent] = await Promise.all([
+		workspaceRefs(b, "work"),
+		workspaceRefs(b, "chat"),
+		workspaceRefs(b, "agent"),
+	]);
+	return new Set([...work, ...chat, ...agent].map((ref) => ref.path));
 }
 
 /** `~` is the user's home; relative names are resolved from the current project, not this process. */
@@ -3286,8 +3383,12 @@ async function listProjects(b: Bridge) {
 	}
 	if (b.ctx.cwd && !isTempPath(b.ctx.cwd)) add(b.ctx.cwd, "current");
 	try {
-		const [work, chat] = await Promise.all([workspaceRefs(b, "work"), workspaceRefs(b, "chat")]);
-		const recent = [...work, ...chat].sort((left, right) => right.modified.getTime() - left.modified.getTime());
+		const [work, chat, agent] = await Promise.all([
+			workspaceRefs(b, "work"),
+			workspaceRefs(b, "chat"),
+			workspaceRefs(b, "agent"),
+		]);
+		const recent = [...work, ...chat, ...agent].sort((left, right) => right.modified.getTime() - left.modified.getTime());
 		for (const ref of recent) if (ref.cwd && ref.hasMessage) add(ref.cwd, "recent");
 	} catch {
 		// the picker still works with the default path and the current project
@@ -3993,7 +4094,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	// the pinned section across restarts and across browsers on the same machine.
 	if (req.method === "GET" && path === "/api/pins") {
 		const store = await loadPinnedStore();
-		const wanted = url.searchParams.get("mode") === "chat" ? "chat" : "work";
+		const wanted = parseWorkspace(url.searchParams.get("mode")) ?? "work";
 		return send(res, 200, JSON.stringify({ mode: wanted, paths: store[wanted] }), "application/json");
 	}
 	if (req.method === "POST" && path === "/api/pins") {
@@ -4003,7 +4104,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		} catch {
 			return send(res, 400, "bad JSON");
 		}
-		const mode = body.mode === "chat" ? "chat" : "work";
+		const mode = parseWorkspace(body.mode);
+		if (!mode) return send(res, 400, "mode must be work, chat or agent");
 		const paths = normalizePinnedPaths(body.paths);
 		if (!paths.ok) return send(res, 400, paths.error);
 		const store = await loadPinnedStore();
@@ -4150,6 +4252,174 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, 409, error instanceof Error ? error.message : "send failed");
 		}
 		return send(res, 200, "ok");
+	}
+
+	// Voice input (ASR). The bridge owns the endpoint config; the page only handles the microphone
+	// and the transcript events. Audio chunks are raw PCM16 mono at the sample rate /api/asr/start
+	// returned, and events arrive over SSE on /api/asr/events.
+	if (req.method === "GET" && path === "/api/asr/config") {
+		const stored = await loadAsrConfig(ASR_CONFIG_FILE);
+		return send(res, 200, JSON.stringify(publicAsrConfig(stored)), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/asr/config") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 16 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad body";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		try {
+			const saved = await saveAsrConfig(ASR_CONFIG_FILE, body);
+			return send(res, 200, JSON.stringify(publicAsrConfig(saved)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not save ASR settings");
+		}
+	}
+
+	if (req.method === "POST" && path === "/api/asr/test") {
+		const stored = await loadAsrConfig(ASR_CONFIG_FILE);
+		const result = await testAsrConfig(resolveAsrConfig(stored));
+		return send(res, result.ok ? 200 : 502, JSON.stringify(result), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/asr/start") {
+		let body: Record<string, unknown> = {};
+		try {
+			body = await readJson(req, 4096);
+		} catch {
+			// no options is fine
+		}
+		const stored = await loadAsrConfig(ASR_CONFIG_FILE);
+		const config = resolveAsrConfig(stored);
+		if (!config.url) return send(res, 409, "ASR endpoint is not configured (Settings → Voice)");
+		const language = typeof body.language === "string" ? body.language.trim() : "";
+		try {
+			const session = await createAsrSession(config, {
+				language: language || undefined,
+				sampleRate: typeof body.sampleRate === "number" ? body.sampleRate : undefined,
+			});
+			const sessions = (b.asrSessions ??= new Map());
+			// A reloaded module may have left sessions from an older map; keep only what is still open.
+			for (const [id, existing] of sessions) if (existing.closed) sessions.delete(id);
+			sessions.set(session.id, session);
+			session.onDispose = () => sessions.delete(session.id);
+			return send(
+				res,
+				200,
+				JSON.stringify({ id: session.id, sampleRate: session.sampleRate, protocol: config.protocol }),
+				"application/json",
+			);
+		} catch (error) {
+			return send(res, 502, error instanceof Error ? error.message : "could not start ASR");
+		}
+	}
+
+	if (req.method === "GET" && path === "/api/asr/events") {
+		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
+		if (!session) return send(res, 404, "unknown ASR session");
+		session.attach(res);
+		return;
+	}
+
+	if (req.method === "POST" && path === "/api/asr/audio") {
+		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
+		if (!session) return send(res, 404, "unknown ASR session");
+		let bytes: Buffer;
+		try {
+			bytes = await readBody(req, 1024 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad audio";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		session.feed(bytes);
+		return send(res, 200, "ok");
+	}
+
+	if (req.method === "POST" && path === "/api/asr/stop") {
+		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
+		if (!session) return send(res, 404, "unknown ASR session");
+		await session.stop();
+		return send(res, 200, JSON.stringify({ ok: true }), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/asr/cancel") {
+		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
+		if (session) session.cancel();
+		return send(res, 200, JSON.stringify({ ok: true }), "application/json");
+	}
+
+	// Text-to-speech: standard OpenAI-compatible /v1/audio/speech proxy. The bridge keeps the key
+	// and returns raw audio bytes for the page to play.
+	if (req.method === "GET" && path === "/api/tts/config") {
+		const stored = await loadTtsConfig(TTS_CONFIG_FILE);
+		return send(res, 200, JSON.stringify(publicTtsConfig(stored)), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/tts/config") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 16 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad body";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		try {
+			const saved = await saveTtsConfig(TTS_CONFIG_FILE, body);
+			return send(res, 200, JSON.stringify(publicTtsConfig(saved)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not save TTS settings");
+		}
+	}
+
+	if (req.method === "POST" && path === "/api/tts") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 16 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad body";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		const input = typeof body.text === "string" ? body.text : "";
+		if (!input.trim()) return send(res, 400, "text is empty");
+		let stored = await loadTtsConfig(TTS_CONFIG_FILE);
+		let config = resolveTtsConfig(stored);
+		if (!config.url) return send(res, 409, "TTS endpoint is not configured (Settings → Voice)");
+		try {
+			// Voice cloning: upload the reference audio once and cache the returned input_id in tts.json.
+			if (config.referenceAudio && !config.referenceInputId) {
+				const uploaded = await uploadTtsReference(config);
+				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
+				if (config.referenceAudio === stored.referenceAudio) {
+					stored = await saveTtsConfig(TTS_CONFIG_FILE, {
+						referenceInputId: uploaded.id,
+						referenceExpiresAt: uploaded.expiresAt,
+					}).catch(() => stored);
+				}
+			}
+			let result;
+			try {
+				result = await synthesizeTts(config, input);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "TTS failed";
+				// A cached reference can expire or be dropped by the server; re-upload once and retry.
+				const expiredReference = Boolean(config.referenceInputId) && /reference|input|expired|not found|404|410/i.test(message);
+				if (!expiredReference || !config.referenceAudio) throw error;
+				const uploaded = await uploadTtsReference(config);
+				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
+				if (config.referenceAudio === stored.referenceAudio) {
+					stored = await saveTtsConfig(TTS_CONFIG_FILE, {
+						referenceInputId: uploaded.id,
+						referenceExpiresAt: uploaded.expiresAt,
+					}).catch(() => stored);
+				}
+				result = await synthesizeTts(config, input);
+			}
+			return send(res, 200, result.audio, result.contentType);
+		} catch (error) {
+			return send(res, 502, error instanceof Error ? error.message : "TTS failed");
+		}
 	}
 
 	if (req.method === "POST" && path === "/api/upload") {
@@ -4545,17 +4815,18 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 
 	if (req.method === "POST" && path === "/api/mode") {
 		const body = await readJson(req, 1024);
-		if (body.mode !== "work" && body.mode !== "chat") return send(res, 400, "mode must be work or chat");
+		const mode = parseWorkspace(body.mode);
+		if (!mode) return send(res, 400, "mode must be work, chat or agent");
 		// The workspace belongs to the conversation, not to the process: open the other workspace's
 		// session for this project instead of switching the terminal's runtime.
 		const viewed = viewedTarget(b);
 		const cwd = targetCwd(b, viewed);
-		const sessionPath = await workspaceSessionPath(b, body.mode, cwd);
+		const sessionPath = await workspaceSessionPath(b, mode, cwd);
 		const outcome = attachSession(b, sessionPath);
 		if (!outcome.ok) return send(res, 409, outcome.message);
-		b.workspaceFiles[workspaceKey(body.mode, cwd)] = sessionPath;
+		b.workspaceFiles[workspaceKey(mode, cwd)] = sessionPath;
 		broadcast(b, { type: "session_switch", sid: outcome.sid });
-		return send(res, 200, JSON.stringify({ mode: body.mode, sid: outcome.sid, path: sessionPath }), "application/json");
+		return send(res, 200, JSON.stringify({ mode, sid: outcome.sid, path: sessionPath }), "application/json");
 	}
 
 	/**
@@ -4570,6 +4841,26 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			body = {};
 		}
 		const sessionPath = typeof body.path === "string" ? body.path : "";
+		const wantedSid = typeof body.sid === "string" ? body.sid : "";
+		// A private conversation has no file to attach by: the page names the runtime that holds it,
+		// and the runtime is the conversation - there is nothing to reopen it from afterwards.
+		if (wantedSid && wantedSid !== "host") {
+			const worker = b.workers.get(wantedSid);
+			if (!worker) return send(res, 404, "session gone");
+			focusSession(b, worker.sid);
+			broadcast(b, { type: "session_switch", sid: worker.sid });
+			return send(
+				res,
+				200,
+				JSON.stringify({
+					sid: worker.sid,
+					path: worker.path,
+					mode: worker.workspace,
+					...(worker.private ? { private: true } : {}),
+				}),
+				"application/json",
+			);
+		}
 		if (!sessionPath) return send(res, 400, "missing path");
 		const outcome = attachSession(b, sessionPath);
 		if (!outcome.ok) return send(res, 409, outcome.message);
@@ -4635,6 +4926,30 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		return send(res, 200, JSON.stringify({ methods }));
 	}
 
+	/**
+	 * Close a private conversation for good. The runtime goes away with everything it held, and
+	 * because nothing of it was ever written to disk, no record remains. Only a private session can
+	 * be closed this way - an ordinary conversation is deleted from the sidebar, not closed here -
+	 * and a running turn is stopped first, exactly like a delete.
+	 */
+	if (req.method === "POST" && path === "/api/close") {
+		const body = await readJson(req);
+		const sid = typeof body.sid === "string" ? body.sid : "";
+		const worker = sid && sid !== "host" ? b.workers.get(sid) : undefined;
+		if (!worker || !worker.private) return send(res, 404, "unknown private session");
+		if (worker.running) {
+			try {
+				await worker.session?.abort();
+			} catch {
+				// the close below reports whatever is left
+			}
+		}
+		disposeWorker(b, worker);
+		// every tab watching this conversation lands somewhere real again
+		broadcast(b, { type: "session_switch", sid: "host" });
+		return send(res, 200, "ok");
+	}
+
 	if (req.method === "POST" && path === "/api/rename") {
 		const body = await readJson(req);
 		const target = typeof body.path === "string" ? body.path : "";
@@ -4666,11 +4981,17 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	if (req.method === "POST" && path === "/api/new") {
 		const body = await readJson(req, 16 * 1024);
 		const viewed = viewedTarget(b);
-		const mode: Workspace = body.mode === "chat" ? "chat" : body.mode === "work" ? "work" : targetWorkspace(b, viewed);
+		const mode: Workspace = parseWorkspace(body.mode) ?? targetWorkspace(b, viewed);
 		const device = typeof body.host === "string" ? body.host.trim() : "";
+		// 隐私模式: a Work conversation that is never written to disk. Chat, Agent and device
+		// conversations keep their usual recorded behaviour, so the request says so instead of
+		// silently downgrading to a session that would be saved.
+		const wantsPrivate = body.private === true;
+		if (wantsPrivate && mode !== "work") return send(res, 400, "隐私模式仅支持 Work 模式");
+		if (wantsPrivate && device) return send(res, 400, "隐私模式暂不支持设备上的对话");
 		let cwd: string;
 		let remoteDevice: string | undefined;
-		if (device && mode === "work") {
+		if (device && mode !== "chat") {
 			// On a device: the directory is checked there, not here, and the recorded cwd is the URL
 			// that keeps the session remote when it is opened again.
 			let host: RemoteHost;
@@ -4694,6 +5015,17 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			} catch (error) {
 				return send(res, 400, `could not use ${cwd}: ${error instanceof Error ? error.message : "not a directory"}`);
 			}
+		}
+		if (wantsPrivate) {
+			// Nothing lands on disk: the runtime holds the whole conversation in memory.
+			const outcome = createPrivateSession(b, cwd);
+			if (!outcome.ok) return send(res, 409, outcome.message);
+			return send(
+				res,
+				200,
+				JSON.stringify({ path: outcome.path, cwd, mode, device: remoteDevice, sid: outcome.sid, private: true }),
+				"application/json",
+			);
 		}
 		// A new conversation runs in the page as its own runtime: the terminal keeps whatever it has.
 		const outcome = await createAttachedSession(b, mode, cwd, remoteDevice);
@@ -4798,7 +5130,7 @@ async function savePrefs(prefs: Prefs): Promise<void> {
 	await writeFile(prefsPath(), `${JSON.stringify(prefs, null, 2)}\n`, "utf8");
 }
 
-type PinnedStore = { work: string[]; chat: string[] };
+type PinnedStore = { work: string[]; chat: string[]; agent: string[] };
 type NormalizedPinnedPaths = { ok: true; value: string[] } | { ok: false; error: string };
 
 function normalizePinnedPaths(value: unknown): NormalizedPinnedPaths {
@@ -4816,13 +5148,15 @@ function normalizePinnedPaths(value: unknown): NormalizedPinnedPaths {
 }
 
 async function loadPinnedStore(): Promise<PinnedStore> {
-	const empty = (): PinnedStore => ({ work: [], chat: [] });
+	const empty = (): PinnedStore => ({ work: [], chat: [], agent: [] });
 	try {
-		const raw = JSON.parse(await readFile(PINS_FILE, "utf8")) as Partial<Record<"work" | "chat", unknown>>;
+		const raw = JSON.parse(await readFile(PINS_FILE, "utf8")) as Partial<Record<Workspace, unknown>>;
 		const work = normalizePinnedPaths(raw.work);
 		const chat = normalizePinnedPaths(raw.chat);
-		if (!work.ok || !chat.ok) return empty();
-		return { work: work.value, chat: chat.value };
+		// Older pins.json files predate agent mode; a missing list is an empty one, not a corrupt file.
+		const agent = normalizePinnedPaths(raw.agent ?? []);
+		if (!work.ok || !chat.ok || !agent.ok) return empty();
+		return { work: work.value, chat: chat.value, agent: agent.value };
 	} catch {
 		return empty();
 	}
@@ -5545,6 +5879,7 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 		remotes: new Map(),
 		remoteProfiles: new Map(),
 		remoteStatus: new Map(),
+		asrSessions: new Map(),
 		// `b` is only read when a request arrives, after the literal is assigned
 		handle: (req, res) => handle(b, req, res),
 	};
@@ -5585,6 +5920,10 @@ function stop(): void {
 	b.pending.clear();
 	for (const client of b.clients) client.end();
 	b.clients.clear();
+	if (b.asrSessions) {
+		for (const session of [...b.asrSessions.values()]) session.cancel();
+		b.asrSessions.clear();
+	}
 	b.server.close();
 	b.server.closeAllConnections();
 }
@@ -5752,11 +6091,15 @@ export default function webui(api: ExtensionAPI) {
 		broadcast(b, { type: "mode_changed", mode: workspace, sid: "host" });
 	});
 
-	// The page's approval mode also covers the terminal's own session: both screens share one bridge.
+	// The terminal and each background runtime have separate, per-turn tool decisions.
+	const agentBlock = installAgentTurns(api, () => {
+		const b = store.__nifeWebui;
+		return !!b && currentWorkspace(b) === "agent";
+	});
 	api.on("tool_call", async (event, ctx) => {
 		const b = store.__nifeWebui;
 		if (!b) return;
-		return await approvalGate(
+		return agentBlock() ?? await approvalGate(
 			b,
 			{
 				sid: "host",
@@ -5769,12 +6112,16 @@ export default function webui(api: ExtensionAPI) {
 		);
 	});
 
-	api.on("before_agent_start", () => {
+	api.on("before_agent_start", (event) => {
 		const b = store.__nifeWebui;
-		if (!b || currentWorkspace(b) !== "chat") return;
-		// A terminal /chat toggle or reload must not put tools back into the chat workspace.
-		if (b.api.getActiveTools().length > 0) b.api.setActiveTools([]);
-		return { systemPrompt: CHAT_SYSTEM_PROMPT };
+		if (!b) return;
+		const workspace = currentWorkspace(b);
+		if (workspace === "chat") {
+			// A terminal /chat toggle or reload must not put tools back into the chat workspace.
+			if (b.api.getActiveTools().length > 0) b.api.setActiveTools([]);
+			return { systemPrompt: CHAT_SYSTEM_PROMPT };
+		}
+		return undefined;
 	});
 
 	// Do not stop on session_shutdown: the bridge outlives /new, /resume and /fork.

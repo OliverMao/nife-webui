@@ -84,6 +84,10 @@ svg {
 	color: var(--text);
 }
 
+.iconbtn:disabled {
+	opacity: 0.5;
+}
+
 .iconbtn svg {
 	width: 15px;
 	height: 15px;
@@ -261,6 +265,33 @@ svg {
 	width: 15px;
 	height: 15px;
 	color: var(--muted);
+}
+
+/* The 隐私对话 switch beside the settings icon: off is a bare icon, on says so in words - the
+   state of the next conversation must never be a colour alone. */
+.private-toggle {
+	flex: none;
+}
+
+.private-toggle.active {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+	width: auto;
+	padding: 0 9px;
+	border-radius: 999px;
+	background: var(--accent-soft);
+	color: var(--accent);
+}
+
+.private-toggle.active svg {
+	color: var(--accent);
+}
+
+.private-toggle-label {
+	font-size: 12px;
+	line-height: 1;
+	white-space: nowrap;
 }
 
 .section-label {
@@ -506,6 +537,18 @@ svg {
 	fill: none;
 	stroke: var(--dim);
 	stroke-width: 1.4;
+	stroke-linecap: round;
+	stroke-linejoin: round;
+}
+
+/* Struck-through eye: this conversation is not being written down. */
+.session-private {
+	flex: 0 0 auto;
+	width: 13px;
+	height: 13px;
+	fill: none;
+	stroke: var(--dim);
+	stroke-width: 1.3;
 	stroke-linecap: round;
 	stroke-linejoin: round;
 }
@@ -1002,6 +1045,7 @@ svg {
 	align-items: center;
 	gap: 10px;
 }
+
 
 .dot {
 	width: 7px;
@@ -7050,4 +7094,229 @@ html[data-theme="light"] .md :not(pre) > code {
 }
 html[data-theme="light"] .md a {
 	color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ voice input */
+
+.voice-bar {
+	display: flex;
+	align-items: center;
+	gap: 9px;
+	margin: 6px 0 2px;
+	padding: 5px 7px 5px 12px;
+	border: 1px solid color-mix(in oklab, var(--accent) 24%, transparent);
+	border-radius: 999px;
+	background: color-mix(in oklab, var(--accent) 8%, var(--hover));
+	color: var(--muted);
+	font-size: 11.5px;
+	line-height: 1.4;
+	user-select: none;
+}
+.voice-pulse {
+	flex: 0 0 auto;
+	width: 7px;
+	height: 7px;
+	border-radius: 50%;
+	background: var(--accent);
+	animation: voice-pulse 1.4s ease-out infinite;
+}
+.voice-bar.starting .voice-pulse,
+.voice-bar.stopping .voice-pulse {
+	background: var(--muted);
+	animation-duration: 2.2s;
+}
+.voice-bar.thinking {
+	border-color: color-mix(in oklab, var(--accent) 26%, transparent);
+	background: color-mix(in oklab, var(--accent) 9%, var(--hover));
+}
+.voice-bar.speaking {
+	border-color: color-mix(in oklab, var(--accent) 38%, transparent);
+	background: color-mix(in oklab, var(--accent) 12%, var(--hover));
+}
+.voice-bar.speaking .voice-pulse {
+	background: var(--accent);
+	animation-duration: 1.1s;
+}
+.voice-label {
+	color: var(--text);
+	font-weight: 500;
+}
+.voice-time {
+	color: var(--dim);
+	font-variant-numeric: tabular-nums;
+}
+.voice-cancel {
+	margin-left: auto;
+	height: 24px;
+	padding: 0 10px;
+	border-radius: 999px;
+	color: var(--muted);
+	font-size: 11px;
+}
+.voice-cancel:hover {
+	background: var(--hover);
+	color: var(--text);
+}
+.voice-bar .voice-cancel + .voice-cancel {
+	margin-left: 0;
+}
+@keyframes voice-pulse {
+	0% {
+		box-shadow: 0 0 0 0 color-mix(in oklab, var(--accent) 45%, transparent);
+	}
+	70% {
+		box-shadow: 0 0 0 6px transparent;
+	}
+	100% {
+		box-shadow: 0 0 0 0 transparent;
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.voice-pulse {
+		animation: none;
+	}
+}
+.voice-mic.recording {
+	color: var(--accent);
+	background: color-mix(in oklab, var(--accent) 16%, transparent);
+}
+.voice-mic.recording:hover {
+	background: color-mix(in oklab, var(--accent) 24%, transparent);
+}
+.voice-mic.busy {
+	opacity: 0.55;
+}
+.voice-mic:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+
+/* Voice settings: selects share the text-input look of the settings forms. */
+.settings-field select {
+	width: 100%;
+	height: var(--control-h);
+	padding: 0 8px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--well);
+	color: var(--text);
+	font: inherit;
+	font-size: 12.5px;
+	outline: none;
+}
+.settings-field select:focus {
+	border-color: color-mix(in oklab, var(--accent) 55%, var(--line));
+}
+#app .settings-field > span em,
+.settings-panel .settings-field > span em {
+	color: var(--dim);
+	font-style: normal;
+	margin-left: 4px;
+}
+.voice-help {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 12px 14px;
+	border: 1px solid var(--line-soft);
+	border-radius: 12px;
+	background: var(--surface-2);
+	color: var(--muted);
+	font-size: 11.5px;
+	line-height: 1.55;
+}
+.voice-help p {
+	margin: 0;
+}
+.voice-help strong {
+	color: var(--text);
+	font-weight: 600;
+}
+.voice-help em {
+	font-style: normal;
+	color: var(--text);
+}
+.voice-help code {
+	padding: 1px 5px;
+	border-radius: 5px;
+	background: var(--hover);
+	color: var(--text);
+	font-family: var(--mono);
+	font-size: 11px;
+	overflow-wrap: anywhere;
+}
+html[data-theme="light"] .settings-field select {
+	background-color: var(--well);
+	color: var(--text);
+	border-color: var(--line);
+}
+
+.tts-form {
+	margin-top: 6px;
+}
+.settings-form + .settings-form,
+.settings-form + .settings-section {
+	margin-top: 18px;
+}
+.settings-switch:disabled {
+	opacity: 0.65;
+	cursor: default;
+}
+.settings-field textarea {
+	width: 100%;
+	min-height: 58px;
+	padding: 7px 10px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	background: var(--well);
+	color: var(--text);
+	font: inherit;
+	font-size: 12.5px;
+	line-height: 1.5;
+	resize: vertical;
+	outline: none;
+}
+.settings-field textarea:focus {
+	border-color: color-mix(in oklab, var(--accent) 55%, var(--line));
+}
+.tts-switch-row {
+	margin-top: 10px;
+	padding-top: 8px;
+	border-top: 1px solid var(--line-soft);
+}
+.tts-switch-row code {
+	font-family: var(--mono);
+	font-size: 11px;
+}
+html[data-theme="light"] .settings-field textarea {
+	background-color: var(--well);
+	color: var(--text);
+	border-color: var(--line);
+}
+html[data-theme="light"] .voice-bar {
+	background: color-mix(in oklab, var(--accent) 7%, #fff);
+}
+html[data-theme="light"] .voice-bar.speaking {
+	background: color-mix(in oklab, var(--accent) 11%, #fff);
+}
+
+/* Use the workspace palette and shared navigation in both Agent views. */
+.app.agent {
+	height: 100dvh;
+	--agent-control: var(--bubble);
+	--agent-hover: var(--hover);
+	--agent-edge: var(--line);
+}
+
+.app.agent .titles strong { display: block; }
+.app.agent .composer { padding-bottom: max(12px, env(safe-area-inset-bottom)); }
+.app.agent .composer textarea { max-height: 22dvh; }
+.app.agent .approval-wrap { flex-shrink: 0; }
+.app.agent .approval-chip { max-width: none; }
+.app.agent .approval-chip .ellipsis { display: inline; }
+.app.agent .tools-requested { color: var(--accent); border-color: currentColor; }
+.agent-tool-hint { margin: 0 8px 8px; font-size: 13px; line-height: 1.65; color: var(--muted); }
+.app.agent .approval-menu { max-height: min(340px, 55dvh); overflow-y: auto; }
+@media (max-width: 600px) {
+	.app.agent .agent-chip { display: none; }
 }

@@ -27,6 +27,8 @@ WEBUI_TARGET=http://127.0.0.1:PORT npm run dev
 
 ```
 extensions/webui.ts   server: HTTP + SSE, ctx.ui interception, event forwarding
+extensions/voice/asr.ts  voice input: streaming ASR clients (ws / realtime / whisper-http) + SSE events
+extensions/voice/tts.ts  text-to-speech proxy: POST /v1/audio/speech, reference upload + cloning
 extensions/nife-image-gen.ts  the image_gen tool: generate / edit / reference pictures -> .gen/image
 extensions/cache-policy.ts   temp policy: TMPDIR/TEMP/TMP -> ~/.nife/cache/tmp, start sweep, prompt line
 web/src/App.vue       transcript, composer, dialog modal
@@ -34,6 +36,7 @@ web/src/MessageItem.vue  one transcript row; BlockItem.vue one content block
 web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
 web/src/LiveMessage.vue  the streaming turn: `Working` row (LiveThinking.vue) + answer
 web/src/transcript.js  collapses thinking/tool runs into one row
+web/src/voice.js     microphone capture (AudioWorklet), PCM16 resample, ASR upload + SSE client
 web/src/images.js     pasted image -> canvas resize -> base64 ImageContent
 web/src/image-viewer.js  one full-size overlay for every picture in the transcript
 web/src/paste.js      text-paste markers + image mime/size rules
@@ -89,6 +92,110 @@ three ways: `/webui auto off` (persisted in `~/.nife/agent/webui.json`, honors
 
 Each running CLI process gets its own port and its own token, so several sessions can be open in
 several tabs at once.
+
+## Private conversations (隐私对话)
+
+Work mode carries a privacy switch beside the settings icon in the top bar. It controls the
+conversation you are in *now*: switching it on starts a private conversation in the current
+project right away - no New Work press needed - the button then says 隐私对话 in words, and
+switching it off asks before throwing the conversation away. The bridge runs a private conversation
+as a background runtime - same tools, same model, same event stream - but its session is an
+in-memory `SessionManager`: no `.jsonl` file is ever created, the conversation never appears in
+Recents or in search, and there is nothing to resume, rename or restore. The one switch is the
+whole story: it reads 隐私对话 while a private conversation is open and asks before closing it -
+no separate badge or ✕ says the same thing twice. Walk away until the idle sweeper disposes the
+runtime, or end the nife process, and no record remains anywhere - there was never a file to
+delete. While one is open, conversations newly created from the page (New Work, the directory
+picker, the project menu) are private too, like an incognito window; its row in the Running list
+carries a struck-through eye, and switching away and back works like any other conversation while
+the runtime lives - after that the page says the conversation has ended and was not saved.
+
+Chat, Agent and device conversations are always recorded, and the bridge rejects a `private`
+request for them instead of quietly saving it. A bridge started before this feature existed
+answers `/api/new` without the private flag; the page then says so instead of pretending.
+
+## Voice input (ASR)
+
+The microphone button in the composer footer (`Settings → Voice`) records until clicked again, or
+until `Esc` / `取消`. Audio is captured as mono 16 kHz PCM16 (24 kHz for OpenAI Realtime), streamed
+to the bridge while speaking, and transcribed text is written at the caret in the composer: interim
+`partial` text replaces itself in place, `final` utterances are committed with CJK-aware spacing.
+Sending while listening keeps whatever text is visible and stops the microphone first.
+
+The endpoint is stored on the bridge in `~/.nife/webui/asr.json` (key included, never in browser
+`localStorage`); env vars override it: `NIFE_WEBUI_ASR_URL`, `NIFE_WEBUI_ASR_PROTOCOL` (`auto`,
+`ws`, `realtime`, `whisper`), `NIFE_WEBUI_ASR_KEY` (or `NIFE_WEBUI_ASR_API_KEY`),
+`NIFE_WEBUI_ASR_MODEL`, `NIFE_WEBUI_ASR_LANGUAGE`. Three streaming shapes are supported:
+
+- **`realtime` — OpenAI Realtime transcription schema.** Works with OpenAI (`gpt-4o-transcribe`,
+  `wss://api.openai.com/v1/realtime?intent=transcription`) and with **llama.cpp**'s WebSocket
+  `/v1/realtime`, which transcribes GGUF models that have a streaming audio encoder (Voxtral
+  Realtime, LFM3-Audio live ASR). Launch llama.cpp with `llama-server -m model.gguf --mmproj
+  mmproj.gguf --port 8081`, then set the endpoint to
+  `ws://127.0.0.1:8081/v1/realtime?intent=transcription`. The bridge sends `session.update`, streams
+  `input_audio_buffer.append` chunks and commits on stop.
+- **`whisper` — whisper.cpp `/inference` or an OpenAI-compatible `/v1/audio/transcriptions`.**
+  For GGUF/GGML Whisper with `whisper-server -m ggml-large-v3-turbo.bin --port 8080` use
+  `http://127.0.0.1:8080/inference`. Because those endpoints are batch-only, the bridge runs energy
+  VAD (300 ms pre-roll, 660 ms silence, 15 s max segment), sends rolling partial requests while
+  speaking and one final request per utterance — the page still sees one continuous stream.
+- **`ws` — generic streaming WebSocket.** Binary PCM16 frames go up (after a JSON `start` message
+  with `format`, `sampleRate`, `channels`, `language`, `model`); JSON
+  `{"type":"partial","text":"…"}` / `{"type":"final","text":"…"}` come down; send
+  `{"type":"stop"}` to finish. This is the shape to wrap around any custom streaming ASR server.
+
+Note on Unsloth: its docs only cover Whisper **fine-tuning** (transformers/HF) and TTS/audio-omni
+GGUFs for chat; there is no Unsloth-published streaming-ASR GGUF launcher. For local GGUF ASR the
+practical paths are llama.cpp `/v1/realtime` (true streaming, above) or whisper.cpp `/inference`
+(batch, wrapped by the bridge's VAD streamer).
+
+The page side never talks to the ASR server directly: `POST /api/asr/start` creates a session and
+returns its PCM sample rate, `POST /api/asr/audio` accepts raw chunks, `GET /api/asr/events` is an
+SSE stream of `ready`/`partial`/`final`/`error`/`done`, `POST /api/asr/stop` drains the remote side
+and `POST /api/asr/cancel` drops it. `POST /api/asr/test` opens the configured endpoint (or posts a
+second of silence to a Whisper endpoint) so the Test button can tell a wrong key from a dead port.
+
+**Text-to-speech** lives beside ASR in `Settings → Voice`: the endpoint is the standard
+OpenAI-compatible `POST /v1/audio/speech` (`{model,input,voice,response_format,speed}` → audio
+bytes), stored in `~/.nife/webui/tts.json` and proxied by the bridge at `POST /api/tts` so the key
+never reaches the page. A base URL (`http://host:8081`, `http://host:8081/v1`, or
+`https://api.openai.com/v1`) or the full `/v1/audio/speech` URL both work; it is also what recent
+llama.cpp TTS models expose. Env overrides: `NIFE_WEBUI_TTS_URL`, `NIFE_WEBUI_TTS_KEY` (or
+`NIFE_WEBUI_TTS_API_KEY`), `NIFE_WEBUI_TTS_MODEL`, `NIFE_WEBUI_TTS_VOICE`, `NIFE_WEBUI_TTS_FORMAT`,
+`NIFE_WEBUI_TTS_SPEED`. `Test & play` synthesizes a sample sentence and plays it in the browser.
+
+## Interactive agent mode
+
+`Nife Agent` is the third workspace in the mode selector (sessions live in `~/.nife/webui/agent`).
+Start a call by tapping the orb or 开始对话. Agent shares navigation, search and the sidebar
+with Work and Chat. 对话记录 opens the regular transcript. The keyboard button opens the same
+view and focuses the composer. During a call, the controls stay above the composer. Use the
+waveform in the header to return to the orb.
+
+- **Conversation by default.** Ordinary questions like “怎么跑测试？” have no tools available,
+  even with full approval permissions. A direct action such as “帮我跑测试” enables the
+  session’s tools for that turn, subject to the usual approval settings. The keyboard shows
+  仅对话 or 可用工具 while you type. The same rules apply to speech. The decision uses the
+  first line of the current request and recognizes common Chinese and English phrases.
+  For ambiguous requests, start with “只聊天，…” or “请使用工具，…” to make your intent clear.
+  Work and Chat keep their own tool policies.
+- **Voice input.** Configure speech recognition in Settings → Voice. Synthesis is optional.
+  A pause in speech and recognition updates sends the phrase after 1.5 seconds by default.
+  Adjust the delay in Agent voice, or tap 立即发送 to send early. Tap 修改 to pause the
+  microphone and edit the phrase, or 重说 to discard it and listen again. Corrections stay
+  separate from drafts and attachments. Incomplete text remains editable if recognition fails.
+- **Automatic interruption.** During a reply, the browser monitors the microphone locally,
+  retaining about one second of recent audio. It checks for voiced speech and compares
+  it with playback audio when available. For a candidate it sends buffered and live audio
+  to the configured recognition service. Playback continues until recognition finds speech
+  that differs from recent read-aloud text. This reduces noise and echo triggers, but cannot
+  identify speakers or reliably exclude other voices and recordings. Disable 语音打断 for
+  manual takeover only. Tap the orb or 我来说 to take over without waiting for detection.
+- **Call controls.** Muting releases the microphone. Opening settings during a call pauses
+  capture and preserves any pending phrase for review. 跳过朗读 skips the remaining audio.
+  Interrupting with “停止朗读” or “别读了” also skips playback locally. Escape closes
+  open panels first, then ends the call. Ending a call or interrupting playback leaves
+  running work intact. Follow-ups queue behind it. Use 停止任务 to cancel the work.
 
 ## Devices over ssh
 
@@ -691,6 +798,15 @@ anything older than a week is swept on the next write - and a hidden note - a `d
 custom message, invisible in the transcript but
 riding along to the model - lists the paths and how to use them, so "edit the picture I just
 pasted" works end to end. Text-to-image is unchanged.
+
+Unsloth Studio persists every picture its API renders in a gallery - even when the response
+carried the bytes inline - so the library would slowly fill with pictures nife generated. Every
+finished generation therefore deletes the records it created right away: the native surface names
+them in its response and they go by id, the OpenAI-shaped generations response names none and they
+are found by prompt and creation time in `GET {root}/api/inference/images/gallery`, then removed
+with `DELETE .../gallery/{image_id}`. Cleanup runs on its own 30s timeout, never fails the turn,
+and is silent on success (`galleryPruned` in the result details); a record the backend refuses to
+delete - or none found where one was expected - is reported in the result text instead of hidden.
 
 Configuration is conversational, as specified: a call that finds no endpoint or key answers with
 what to ask the user for, and the values the user then types in chat travel back as tool parameters -

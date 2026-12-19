@@ -25,6 +25,13 @@
  * still riding along to the model. That is what makes "edit the picture I just pasted" work end
  * to end.
  *
+ * Unsloth Studio persists every picture its API renders in a gallery, even when the response
+ * carried the bytes inline, so the library would slowly fill with pictures nife generated. Every
+ * finished generation therefore deletes the records it created right away - by the ids the native
+ * surface returns, or by prompt-and-time when the OpenAI-shaped response names none - and cleanup
+ * runs on its own short timeout: best effort, never fatal, and a record that will not go is
+ * reported instead of hidden.
+ *
  * Configuration is conversational. The endpoint and the key may arrive as tool parameters, and
  * are then persisted to `image-gen.json` in the agent directory, so every later call needs
  * neither. A call that finds no configuration answers with what to ask the user for, and the
@@ -39,6 +46,8 @@ const TOOL_NAME = "image_gen";
 const CONFIG_FILE = join(getAgentDir(), "image-gen.json");
 /** Image generation is slow but bounded; a hung relay must not hold the turn open forever. */
 const REQUEST_TIMEOUT_MS = 300_000;
+/** Gallery cleanup is small bounded work on its own clock: the picture is already safe locally. */
+const CLEANUP_TIMEOUT_MS = 30_000;
 /** The model families bound condition pictures (qwen-image-2.1: 10 including the source); refuse extras, never truncate. */
 const MAX_INPUT_IMAGES = 10;
 /** The same ceiling the web UI puts on dropped files; a data URL rides along inside the JSON body. */
@@ -107,6 +116,79 @@ function nativeRoot(endpoint: string): string {
 function galleryUrl(root: string, url: string): string {
 	if (/^https?:\/\//i.test(url)) return url;
 	return `${root.replace(/\/+$/, "")}${url.startsWith("/") ? url : `/${url}`}`;
+}
+
+/** The gallery endpoint: Unsloth Studio lists pictures newest first there and deletes them per id. */
+function galleryListUrl(root: string): string {
+	return `${root.replace(/\/+$/, "")}/api/inference/images/gallery`;
+}
+
+/** A gallery record as far as cleanup cares: the id to delete, the prompt to match, the clock. */
+interface GalleryRecord {
+	id?: unknown;
+	prompt?: unknown;
+	enhanced_prompt?: unknown;
+	created_at?: unknown;
+}
+
+/** What one cleanup pass managed to do: how many records went, how many were refused, none exists. */
+interface GalleryPruneResult {
+	deleted: number;
+	failed: number;
+	absent: boolean;
+}
+
+/**
+ * Delete the gallery records a generation just created so the backend library stays free of
+ * pictures nife generated. Known ids (the native surface returns them) go directly; otherwise the
+ * newest records since `since` (epoch seconds, one second of grace) whose plain or enhanced prompt
+ * matches are taken as ours. A backend without the gallery answers 404/405: nothing to clean.
+ * Cleanup runs on its own short timeout - even if the turn ends the moment the picture is in
+ * hand, the record goes - and is best effort: a refused delete is reported, never fatal.
+ */
+async function pruneGallery(
+	root: string,
+	apiKey: string,
+	options: { ids?: string[]; prompt?: string; since?: number },
+): Promise<GalleryPruneResult> {
+	const headers = { authorization: `Bearer ${apiKey}` };
+	const signal = AbortSignal.timeout(CLEANUP_TIMEOUT_MS);
+	let ids = options.ids;
+	if (!ids) {
+		try {
+			const listed = await fetch(`${galleryListUrl(root)}?limit=50`, { headers, signal });
+			if (!listed.ok)
+				return listed.status === 404 || listed.status === 405
+					? { deleted: 0, failed: 0, absent: true }
+					: { deleted: 0, failed: 1, absent: false };
+			const json = (await listed.json()) as { images?: GalleryRecord[] };
+			const since = (options.since ?? 0) - 1;
+			ids = (json.images ?? [])
+				.filter(
+					(record) =>
+						typeof record.id === "string" &&
+						typeof record.created_at === "number" &&
+						record.created_at >= since &&
+						(record.prompt === options.prompt || record.enhanced_prompt === options.prompt),
+				)
+				.map((record) => record.id as string);
+		} catch {
+			return { deleted: 0, failed: 1, absent: false };
+		}
+	}
+	let deleted = 0;
+	let failed = 0;
+	for (const id of ids) {
+		try {
+			const removed = await fetch(`${galleryListUrl(root)}/${encodeURIComponent(id)}`, { method: "DELETE", headers, signal });
+			// 404 counts as gone: the record may already be absent, and a backend without the gallery has nothing to clean either way
+			if (removed.ok || removed.status === 404) deleted += 1;
+			else failed += 1;
+		} catch {
+			failed += 1;
+		}
+	}
+	return { deleted, failed, absent: false };
 }
 
 /** FastAPI phrases failures as `{"detail": ...}`, the OpenAI surface as `{"error": {"message": ...}}`; show either. */
@@ -306,18 +388,38 @@ export default function imageGen(api: ExtensionAPI): void {
 				return failure(`The image API could not be reached: ${reason}`);
 			};
 			/** Save the picture and shape the one result shape every path returns. */
-			const finish = async (bytes: Buffer, mimeType: string, lead: string, extra?: Record<string, unknown>) => {
+			const finish = async (
+				bytes: Buffer,
+				mimeType: string,
+				lead: string,
+				extra?: Record<string, unknown>,
+				pruned?: GalleryPruneResult,
+			) => {
 				const name = `${stamp()}-${slugify(params.prompt)}.${EXTENSIONS[mimeType] ?? "png"}`;
 				const directory = join(ctx.cwd, ".gen", "image");
 				await mkdir(directory, { recursive: true });
 				const file = join(directory, name);
 				await writeFile(file, bytes);
+				// a clean gallery is the silent case; anything else the caller deserves to hear about
+				const cleanupNote =
+					pruned && !pruned.absent && (pruned.failed > 0 || pruned.deleted === 0)
+						? pruned.failed > 0
+							? ` Note: the backend refused to delete ${pruned.failed} gallery record(s); the picture may linger there.`
+							: ` Note: no gallery record was found to delete; the backend may still hold the picture.`
+						: "";
 				return {
 					content: [
-						{ type: "text" as const, text: `${lead} saved to .gen/image/${name}.${savedNote}` },
+						{ type: "text" as const, text: `${lead} saved to .gen/image/${name}.${savedNote}${cleanupNote}` },
 						{ type: "image" as const, data: bytes.toString("base64"), mimeType },
 					],
-					details: { path: file, model: config.model, size: config.size, bytes: bytes.length, ...extra },
+					details: {
+						path: file,
+						model: config.model,
+						size: config.size,
+						bytes: bytes.length,
+						...extra,
+						...(pruned && pruned.deleted > 0 ? { galleryPruned: pruned.deleted } : {}),
+					},
 				};
 			};
 
@@ -336,8 +438,12 @@ export default function imageGen(api: ExtensionAPI): void {
 				return failure(`at most ${MAX_INPUT_IMAGES} input images are supported, got ${imageList.length}.`);
 			}
 
+			// the app root beside the API surface: the native generate route and the gallery live there
+			const root = nativeRoot(endpoint);
+
 			if (imageList.length === 0) {
 				// ---- text to image: the OpenAI-compatible path, unchanged ----
+				const startedAt = Math.floor(Date.now() / 1000);
 				const body: Record<string, unknown> = { prompt: params.prompt, n: 1, response_format: "b64_json" };
 				if (config.model) body.model = config.model;
 				if (config.size) body.size = config.size;
@@ -397,7 +503,9 @@ export default function imageGen(api: ExtensionAPI): void {
 					const reason = json?.error?.message ?? "the response carried no image";
 					return failure(`The image API returned no picture: ${reason}`);
 				}
-				return finish(bytes, mimeType, "Generated image");
+				// the bytes are in hand: drop the gallery copy the backend persisted alongside them
+				const pruned = await pruneGallery(root, apiKey, { prompt: params.prompt, since: startedAt });
+				return finish(bytes, mimeType, "Generated image", undefined, pruned);
 			}
 
 			// ---- image-conditioned: edit (修改) or reference (参考) ----
@@ -412,7 +520,6 @@ export default function imageGen(api: ExtensionAPI): void {
 
 			// The native surface first: it is the one that actually accepts pictures. A backend
 			// without the route answers 404/405 and the OpenAI-standard edits endpoint takes over.
-			const root = nativeRoot(endpoint);
 			const nativeBody: Record<string, unknown> = { prompt: params.prompt, init_image: dataUrls[0] };
 			if (dataUrls.length > 1) nativeBody.reference_images = dataUrls.slice(1);
 			if (mode) nativeBody.workflow = mode;
@@ -433,7 +540,7 @@ export default function imageGen(api: ExtensionAPI): void {
 					const detail = errorDetail(await response.text().catch(() => ""));
 					return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
 				}
-				let json: { images?: { url?: string; workflow?: string }[]; detail?: unknown };
+				let json: { images?: { id?: unknown; url?: string; workflow?: string }[]; grid?: { id?: unknown } | null; detail?: unknown };
 				try {
 					json = (await response.json()) as typeof json;
 				} catch {
@@ -456,14 +563,18 @@ export default function imageGen(api: ExtensionAPI): void {
 				}
 				if (bytes.length === 0) return failure("The image API returned no picture.");
 				const workflow = record.workflow ?? mode;
+				// the response names the persisted records: delete them before the turn moves on
+				const ids = [record.id, json.grid?.id].filter((id): id is string => typeof id === "string");
+				const pruned = await pruneGallery(root, apiKey, { ids });
 				return finish(bytes, mimeType, workflow === "edit" ? "Edited image" : "Generated image", {
 					workflow,
 					inputImages: dataUrls.length,
-				});
+				}, pruned);
 			}
 
 			// No native surface: the OpenAI-standard edits endpoint, best effort - one field per
 			// picture, `image` for a single one and `image[]` for a set, the shape OpenAI documents.
+			const startedAt = Math.floor(Date.now() / 1000);
 			const form = new FormData();
 			form.append("prompt", params.prompt);
 			if (config.model) form.append("model", config.model);
@@ -514,10 +625,12 @@ export default function imageGen(api: ExtensionAPI): void {
 				const reason = json?.error?.message ?? "the response carried no image";
 				return failure(`The image API returned no picture: ${reason}`);
 			}
+			// same hygiene as the other paths: a backend with a gallery loses the record right away
+			const pruned = await pruneGallery(root, apiKey, { prompt: params.prompt, since: startedAt });
 			return finish(bytes, mimeType, mode === "reference" ? "Generated image" : "Edited image", {
 				workflow: mode ?? "edit",
 				inputImages: dataUrls.length,
-			});
+			}, pruned);
 		},
 	});
 }

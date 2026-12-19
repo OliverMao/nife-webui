@@ -11,7 +11,7 @@ import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
 import { formatBytes } from "./files.js";
 import { INLINE_MAX_CHARS, INLINE_TOTAL_CHARS, inlineTextOf } from "./inline.js";
-import { blocksOf, dataUrl, imagesOf } from "./message-utils.js";
+import { blocksOf, dataUrl, imagesOf, textOf } from "./message-utils.js";
 import { closeViewer, openViewer, viewerImage } from "./image-viewer.js";
 import {
 	IMAGE_MAX_COUNT,
@@ -26,6 +26,11 @@ import {
 } from "./paste.js";
 import { metaOf, previewOf, promptTextOf, queueProblem } from "./queue.js";
 import { groupItems, isProcessBlock, stepLabel } from "./transcript.js";
+import { VoiceClient, cancelVoiceBeacon } from "./voice.js";
+import { createAgentVoice } from "./agent-voice.js";
+import { createEchoGuard } from "./speech-guard.js";
+import { requestsAgentAction } from "../../extensions/voice/agent-turn.ts";
+import AgentStage from "./AgentStage.vue";
 
 
 // Committed messages live in a shallowRef: objects are plain (not deep-proxied) and the list is
@@ -50,6 +55,21 @@ const coldHint = computed(() => {
 	return `后台已经有 ${slots} 个对话在运行，停一个后才能在这里发送（阅读不受影响）`;
 });
 const text = ref("");
+// Voice input: microphone capture + streaming ASR, inserted at the composer caret. The visible
+// interim text lives inside the textarea as a replaceable span (`voiceSpan`), so the input box is
+// the one place the transcript appears.
+const voice = reactive({ state: "idle", partial: "", committed: "", elapsed: 0 });
+// Interactive agent mode: hands-free voice call state + TTS playback state.
+const agentCall = reactive({ active: false, muted: false, unavailable: false, phase: "idle", level: 0, caption: "", deadline: 0 });
+const agentKeyboard = ref(false);
+const agentConfig = ref(null);
+const agentSteps = ref([]);
+const spokenCaption = ref("");
+const ttsState = reactive({ playing: false, pending: 0 });
+const voiceClient = shallowRef(null);
+let voiceSpan = null; // { start, text } of the text this recording inserted into the textarea
+let voiceTimer = 0;
+let voiceStartedAt = 0;
 const dialog = ref(null);
 const dialogText = ref("");
 const transcript = ref(null);
@@ -63,7 +83,16 @@ const collapsed = ref(localStorage.getItem("nife-webui.collapsed") === "1");
 // Conversation mode: Work declares the coding tools; Chat declares none and uses nife's chat prompt.
 const mode = ref("work");
 const modeMenu = ref(false);
+const normalizeMode = (value) => (value === "chat" ? "chat" : value === "agent" ? "agent" : "work");
 const isChat = computed(() => mode.value === "chat");
+const isAgent = computed(() => mode.value === "agent");
+const modeLabel = computed(() => (isChat.value ? "Chat" : isAgent.value ? "Agent" : "Work"));
+// 隐私对话: the switch controls the conversation you are in *now*, not some future one - on means
+// this conversation lives only in the bridge's memory and no session file is ever written. The
+// button therefore mirrors the session, so it can never say "private" while a recorded one is open.
+const privateBusy = ref(false);
+const isPrivateSession = computed(() => state.value.private === true);
+const privateMode = computed(() => isPrivateSession.value);
 // Conversation search: a centred palette over the page, backed by the bridge's full-text scan.
 const searchOpen = ref(false);
 const searchQuery = ref("");
@@ -345,7 +374,7 @@ let queueSeq = 0;
 const draining = ref(false);
 // Set between a successful POST and the agent_start/agent_settled that follows it, so a second
 // send cannot slip out while the just-started turn is not visible as streaming yet.
-let turnPending = false;
+const turnPending = ref(false);
 const menu = ref(null);
 const modelQuery = ref("");
 const thinkingDraft = ref(null);
@@ -381,6 +410,9 @@ const DEFAULT_SETTINGS = {
 	showStats: "always",
 	autoScroll: true,
 	explainCommands: false,
+	ttsEnabled: true,
+	voiceBargeIn: true,
+	voiceSendDelay: 1500,
 	approvalMode: "full",
 };
 function readStoredSettings() {
@@ -391,6 +423,10 @@ function readStoredSettings() {
 		if (stored.approvalMode !== "full" && stored.approvalMode !== "auto" && stored.approvalMode !== "strict") {
 			delete stored.approvalMode;
 		}
+		if (typeof stored.ttsEnabled !== "boolean") delete stored.ttsEnabled;
+		if (typeof stored.voiceBargeIn !== "boolean") delete stored.voiceBargeIn;
+		if (!Number.isFinite(Number(stored.voiceSendDelay))) delete stored.voiceSendDelay;
+		else stored.voiceSendDelay = Math.min(8000, Math.max(800, Number(stored.voiceSendDelay)));
 		return { ...DEFAULT_SETTINGS, ...stored };
 	} catch {
 		return { ...DEFAULT_SETTINGS };
@@ -422,6 +458,7 @@ const ACCENTS = [
 const settingsTabs = [
 	{ id: "general", label: "General", group: "", icon: "gear", keywords: "appearance theme accent density font motion" },
 	{ id: "chat", label: "Chat", group: "", icon: "chat", keywords: "composer send shortcut scroll stats" },
+	{ id: "voice", label: "Voice", group: "", icon: "mic", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key tts text to speech synthesis audio voice" },
 	{ id: "models", label: "Models", group: "Workspace", icon: "cube", keywords: "providers endpoints api keys catalog models.json" },
 	{ id: "devices", label: "Devices", group: "Workspace", icon: "terminal", keywords: "ssh remote hosts server" },
 	{ id: "about", label: "About", group: "", icon: "info", keywords: "version paths machine build" },
@@ -448,6 +485,9 @@ const SETTINGS_INDEX = [
 	{ tab: "chat", label: "Auto-scroll", keywords: "scroll follow transcript" },
 	{ tab: "chat", label: "Command explanations", keywords: "worker tool call command explain narration" },
 	{ tab: "chat", label: "Usage stats", keywords: "tokens context cache hit rate price cost messages tools" },
+	{ tab: "voice", label: "Agent voice", keywords: "barge in interrupt voice interruption silence delay send after pause" },
+	{ tab: "voice", label: "Voice input", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key" },
+	{ tab: "voice", label: "Text-to-speech", keywords: "tts text to speech synthesis audio voice speed format" },
 	{ tab: "models", label: "Add model", keywords: "new model create" },
 	{ tab: "models", label: "Add provider", keywords: "new provider endpoint" },
 	{ tab: "models", label: "models.json", keywords: "path file reload" },
@@ -527,11 +567,298 @@ watch(
 );
 applyAppSettings();
 
+/* ------------------------------------------------------------------ voice settings
+ * The ASR endpoint lives in ~/.nife/webui/asr.json on the bridge so the key never sits in
+ * localStorage; this form edits it through /api/asr/config.
+ */
+const VOICE_PROTOCOLS = [
+	{ value: "auto", label: "Auto (from URL)" },
+	{ value: "ws", label: "Streaming WebSocket (simple JSON)" },
+	{ value: "realtime", label: "Realtime (OpenAI / llama.cpp)" },
+	{ value: "whisper", label: "Whisper HTTP (whisper.cpp / GGUF)" },
+];
+const voiceConfig = reactive({
+	url: "",
+	protocol: "auto",
+	model: "",
+	language: "auto",
+	apiKey: "",
+	hasKey: false,
+	effectiveUrl: "",
+	effectiveProtocol: "",
+	fromEnv: false,
+});
+const voiceConfigLoaded = ref(false);
+const voiceConfigBusy = ref(false);
+const voiceConfigError = ref("");
+const voiceTestMessage = ref("");
+const voiceTestBad = ref(false);
+const voiceTestBusy = ref(false);
+const voiceEndpointPlaceholder = computed(() => {
+	if (voiceConfig.protocol === "ws") return "ws://127.0.0.1:8765/asr";
+	if (voiceConfig.protocol === "realtime") return "ws://127.0.0.1:8081/v1/realtime?intent=transcription";
+	if (voiceConfig.protocol === "whisper") return "http://127.0.0.1:8080/inference";
+	return "ws://… or http://…";
+});
+function applyVoiceConfig(data) {
+	voiceConfig.url = typeof data?.url === "string" ? data.url : "";
+	voiceConfig.protocol = typeof data?.protocol === "string" ? data.protocol : "auto";
+	voiceConfig.model = typeof data?.model === "string" ? data.model : "";
+	voiceConfig.language = typeof data?.language === "string" && data.language ? data.language : "auto";
+	voiceConfig.apiKey = "";
+	voiceConfig.hasKey = Boolean(data?.hasKey);
+	voiceConfig.effectiveUrl = typeof data?.effective?.url === "string" ? data.effective.url : "";
+	voiceConfig.effectiveProtocol = typeof data?.effective?.protocol === "string" ? data.effective.protocol : "";
+	voiceConfig.fromEnv = Boolean(data?.effective?.fromEnv);
+}
+async function loadVoiceConfig() {
+	voiceConfigError.value = "";
+	try {
+		const response = await fetch(api("asr/config"));
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not load voice settings");
+		applyVoiceConfig(await response.json());
+		voiceConfigLoaded.value = true;
+	} catch (error) {
+		voiceConfigError.value = error instanceof Error ? error.message : "could not load voice settings";
+	}
+}
+async function saveVoiceSettings({ silent = false } = {}) {
+	if (voiceConfigBusy.value) return false;
+	voiceConfigBusy.value = true;
+	voiceConfigError.value = "";
+	const body = {
+		url: voiceConfig.url.trim(),
+		protocol: voiceConfig.protocol,
+		model: voiceConfig.model.trim(),
+		language: voiceConfig.language.trim() || "auto",
+	};
+	if (voiceConfig.apiKey.trim()) body.apiKey = voiceConfig.apiKey.trim();
+	try {
+		const response = await fetch(api("asr/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "could not save voice settings");
+		applyVoiceConfig(await response.json());
+		voiceConfigLoaded.value = true;
+		if (!silent) showNotice("voice settings saved");
+		return true;
+	} catch (error) {
+		voiceConfigError.value = error instanceof Error ? error.message : "could not save voice settings";
+		return false;
+	} finally {
+		voiceConfigBusy.value = false;
+	}
+}
+async function clearVoiceKey() {
+	if (voiceConfigBusy.value) return;
+	voiceConfigBusy.value = true;
+	voiceConfigError.value = "";
+	try {
+		const response = await fetch(api("asr/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ clearKey: true }),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not clear the key");
+		applyVoiceConfig(await response.json());
+		showNotice("saved ASR key removed");
+	} catch (error) {
+		voiceConfigError.value = error instanceof Error ? error.message : "could not clear the key";
+	} finally {
+		voiceConfigBusy.value = false;
+	}
+}
+async function testVoiceConnection() {
+	if (voiceTestBusy.value) return;
+	voiceTestBusy.value = true;
+	voiceTestMessage.value = "Testing…";
+	voiceTestBad.value = false;
+	try {
+		if (!(await saveVoiceSettings({ silent: true }))) {
+			voiceTestMessage.value = voiceConfigError.value || "Save failed";
+			voiceTestBad.value = true;
+			return;
+		}
+		const response = await fetch(api("asr/test"), { method: "POST" });
+		const data = await response.json().catch(() => ({}));
+		voiceTestMessage.value = data.message || (response.ok ? "Connected" : `Failed (${response.status})`);
+		voiceTestBad.value = !response.ok || data.ok === false;
+	} catch (error) {
+		voiceTestMessage.value = error instanceof Error ? error.message : "Test failed";
+		voiceTestBad.value = true;
+	} finally {
+		voiceTestBusy.value = false;
+	}
+}
+/* ------------------------------------------------------------------ TTS settings
+ * Standard OpenAI-compatible POST /v1/audio/speech, proxied by the bridge so the key stays
+ * server-side. Interactive agent mode reads assistant text and command explanations through it.
+ */
+const TTS_FORMATS = ["mp3", "wav", "opus", "flac", "aac"];
+const ttsConfig = reactive({
+	url: "",
+	model: "tts-1",
+	voice: "alloy",
+	format: "mp3",
+	speed: 1,
+	referenceAudio: "",
+	referenceText: "",
+	xVectorOnlyMode: true,
+	referenceReady: false,
+	referenceExpiresAt: "",
+	apiKey: "",
+	hasKey: false,
+	effectiveUrl: "",
+	fromEnv: false,
+});
+const ttsConfigLoaded = ref(false);
+const ttsConfigBusy = ref(false);
+const ttsConfigError = ref("");
+const ttsTestMessage = ref("");
+const ttsTestBad = ref(false);
+const ttsTestBusy = ref(false);
+function applyTtsConfig(data) {
+	ttsConfig.url = typeof data?.url === "string" ? data.url : "";
+	ttsConfig.model = typeof data?.model === "string" ? data.model : "tts-1";
+	ttsConfig.voice = typeof data?.voice === "string" ? data.voice : "alloy";
+	ttsConfig.format = typeof data?.format === "string" && data.format ? data.format : "mp3";
+	ttsConfig.speed = Number.isFinite(Number(data?.speed)) ? Number(data.speed) : 1;
+	ttsConfig.referenceAudio = typeof data?.referenceAudio === "string" ? data.referenceAudio : "";
+	ttsConfig.referenceText = typeof data?.referenceText === "string" ? data.referenceText : "";
+	ttsConfig.xVectorOnlyMode = data?.xVectorOnlyMode !== false;
+	ttsConfig.referenceReady = Boolean(data?.referenceReady);
+	ttsConfig.referenceExpiresAt = typeof data?.referenceExpiresAt === "string" ? data.referenceExpiresAt : "";
+	ttsConfig.apiKey = "";
+	ttsConfig.hasKey = Boolean(data?.hasKey);
+	ttsConfig.effectiveUrl = typeof data?.effective?.url === "string" ? data.effective.url : "";
+	ttsConfig.fromEnv = Boolean(data?.effective?.fromEnv);
+}
+async function loadTtsConfig() {
+	ttsConfigError.value = "";
+	try {
+		const response = await fetch(api("tts/config"));
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not load TTS settings");
+		applyTtsConfig(await response.json());
+		ttsConfigLoaded.value = true;
+	} catch (error) {
+		ttsConfigError.value = error instanceof Error ? error.message : "could not load TTS settings";
+	}
+}
+async function saveTtsSettings({ silent = false } = {}) {
+	if (ttsConfigBusy.value) return false;
+	ttsConfigBusy.value = true;
+	ttsConfigError.value = "";
+	const body = {
+		url: ttsConfig.url.trim(),
+		model: ttsConfig.model.trim(),
+		voice: ttsConfig.voice.trim(),
+		format: ttsConfig.format,
+		speed: Number(ttsConfig.speed) || 1,
+		referenceAudio: ttsConfig.referenceAudio.trim(),
+		referenceText: ttsConfig.referenceText.trim(),
+		xVectorOnlyMode: ttsConfig.xVectorOnlyMode !== false,
+	};
+	if (ttsConfig.apiKey.trim()) body.apiKey = ttsConfig.apiKey.trim();
+	try {
+		const response = await fetch(api("tts/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "could not save TTS settings");
+		applyTtsConfig(await response.json());
+		ttsConfigLoaded.value = true;
+		ttsWarned = "";
+		if (!silent) showNotice("TTS settings saved");
+		return true;
+	} catch (error) {
+		ttsConfigError.value = error instanceof Error ? error.message : "could not save TTS settings";
+		return false;
+	} finally {
+		ttsConfigBusy.value = false;
+	}
+}
+async function clearTtsKey() {
+	if (ttsConfigBusy.value) return;
+	ttsConfigBusy.value = true;
+	ttsConfigError.value = "";
+	try {
+		const response = await fetch(api("tts/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ clearKey: true }),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not clear the key");
+		applyTtsConfig(await response.json());
+		showNotice("saved TTS key removed");
+	} catch (error) {
+		ttsConfigError.value = error instanceof Error ? error.message : "could not clear the key";
+	} finally {
+		ttsConfigBusy.value = false;
+	}
+}
+async function clearTtsReference() {
+	if (ttsConfigBusy.value) return;
+	ttsConfigBusy.value = true;
+	ttsConfigError.value = "";
+	try {
+		const response = await fetch(api("tts/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ clearReferenceInput: true }),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not reset the reference");
+		applyTtsConfig(await response.json());
+		showNotice("reference cache cleared; next playback uploads it again");
+	} catch (error) {
+		ttsConfigError.value = error instanceof Error ? error.message : "could not reset the reference";
+	} finally {
+		ttsConfigBusy.value = false;
+	}
+}
+async function testTtsConnection() {
+	if (ttsTestBusy.value) return;
+	ttsTestBusy.value = true;
+	ttsTestMessage.value = "Testing…";
+	ttsTestBad.value = false;
+	try {
+		if (!(await saveTtsSettings({ silent: true }))) {
+			ttsTestMessage.value = ttsConfigError.value || "Save failed";
+			ttsTestBad.value = true;
+			return;
+		}
+		const response = await fetch(api("tts"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "你好，语音合成已连接。" }),
+		});
+		if (!response.ok) {
+			const text = (await response.text()).slice(0, 240);
+			throw new Error(text || `TTS failed (${response.status})`);
+		}
+		const blob = await response.blob();
+		const played = await playBlobNow(blob);
+		// The first synthesis may have uploaded and cached the cloning reference; refresh that state.
+		await loadTtsConfig();
+		const referenceNote = ttsConfig.referenceAudio ? (ttsConfig.referenceReady ? " · reference ready" : " · reference pending") : "";
+		ttsTestMessage.value = `${played ? `Connected${referenceNote} · playing test audio (${Math.round(blob.size / 1024)} KB)` : `Connected${referenceNote} · audio returned`}`;
+		ttsTestBad.value = false;
+	} catch (error) {
+		ttsTestMessage.value = error instanceof Error ? error.message : "Test failed";
+		ttsTestBad.value = true;
+	} finally {
+		ttsTestBusy.value = false;
+	}
+}
+
 async function openSettings(tab = "general") {
 	settingsOpen.value = true;
 	settingsTab.value = tab;
 	settingsQuery.value = "";
 	menu.value = null;
+	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (tab === "models") await openModelManager();
 	else if (!modelManager.value) void loadModelManager();
 	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
@@ -554,6 +881,7 @@ function closeSettings() {
 }
 
 async function switchSettingsTab(tab) {
+	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (tab === "models" && !modelManager.value) await openModelManager();
 	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
 	settingsTab.value = tab;
@@ -568,6 +896,7 @@ async function openSettingsResult(row) {
 		cancelModelForm();
 		if (modelForm.value) return;
 	}
+	if (row.tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (row.tab === "models" && !modelManager.value) await openModelManager();
 	if (row.tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
 	if (row.tab === "models") {
@@ -655,7 +984,7 @@ let noticeTimer;
  */
 function showNotice(message) {
 	notice.value = message;
-	const rect = composerBox.value?.getBoundingClientRect();
+	const rect = showComposer.value ? composerBox.value?.getBoundingClientRect() : null;
 	noticeStyle.value = rect
 		? {
 				// horizontally and vertically centred on the input box itself, not the viewport
@@ -667,6 +996,678 @@ function showNotice(message) {
 	clearTimeout(noticeTimer);
 	noticeTimer = setTimeout(() => (notice.value = ""), NOTICE_MS);
 }
+
+/* ------------------------------------------------------------------ voice input runtime */
+const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af\uff00-\uffef]/;
+
+/** Chinese text joins without spaces; Latin words and sentences get one between them. */
+function speechNeedsSpace(left, right) {
+	if (!left || !right) return false;
+	if (/\s$/.test(left) || /^\s/.test(right)) return false;
+	const last = left[left.length - 1];
+	const first = right[0];
+	if (CJK_RE.test(last) || CJK_RE.test(first)) return false;
+	if (/[.,!?;:)\]}]/.test(first)) return false;
+	return true;
+}
+function joinSpeech(left, right) {
+	if (!left) return right;
+	if (!right) return left;
+	return speechNeedsSpace(left, right) ? `${left} ${right}` : `${left}${right}`;
+}
+function voiceComposeText() {
+	if (!voice.committed) return voice.partial;
+	if (!voice.partial) return voice.committed;
+	return speechNeedsSpace(voice.committed, voice.partial)
+		? `${voice.committed} ${voice.partial}`
+		: `${voice.committed}${voice.partial}`;
+}
+
+/**
+ * Replace the voice span inside the textarea with the current committed + interim text. The span is
+ * tracked by position, so typing before or after it does not lose the insertion point; if the user
+ * rewrites the span itself we rebase at the caret and let the next results append there.
+ */
+function applyVoiceText() {
+	const el = inputEl.value;
+	const current = text.value ?? "";
+	if (!voiceSpan) voiceSpan = { start: el?.selectionStart ?? current.length, text: "" };
+	const previous = voiceSpan.text;
+	if (previous && current.slice(voiceSpan.start, voiceSpan.start + previous.length) !== previous) {
+		const found = current.indexOf(previous);
+		if (found >= 0) {
+			voiceSpan.start = found;
+		} else {
+			voiceSpan = { start: el?.selectionStart ?? current.length, text: "" };
+			voice.committed = "";
+			voice.partial = "";
+			nextTick(resize);
+			return;
+		}
+	}
+	const start = voiceSpan.start;
+	const oldEnd = start + previous.length;
+	const next = voiceComposeText();
+	const before = current.slice(0, start);
+	const after = current.slice(oldEnd);
+	const selStart = el?.selectionStart ?? oldEnd;
+	const selEnd = el?.selectionEnd ?? oldEnd;
+	text.value = before + next + after;
+	voiceSpan = { start, text: next };
+	const delta = next.length - previous.length;
+	const map = (pos) => {
+		if (pos >= oldEnd) return pos + delta;
+		if (pos > start) return start + next.length;
+		return pos;
+	};
+	const caretStart = Math.max(0, map(selStart));
+	const caretEnd = Math.max(0, map(selEnd));
+	nextTick(() => {
+		const node = inputEl.value;
+		if (!node) return;
+		try {
+			node.setSelectionRange(caretStart, caretEnd);
+		} catch {
+			// selection can be unavailable while disabled
+		}
+		resize();
+	});
+}
+
+/** User typing while listening: keep following the span if it is intact, else rebase. */
+function onComposerInput() {
+	resize();
+	if (!voiceClient.value || voice.state === "idle") return;
+	const el = inputEl.value;
+	const current = text.value ?? "";
+	const previous = voiceSpan?.text ?? "";
+	if (previous) {
+		const expected = voiceSpan.start;
+		const pos = current.slice(expected, expected + previous.length) === previous ? expected : current.indexOf(previous);
+		if (pos >= 0) {
+			voiceSpan.start = pos;
+			return;
+		}
+	}
+	voiceSpan = { start: el?.selectionStart ?? current.length, text: "" };
+	voice.committed = "";
+	voice.partial = "";
+}
+
+function removeVoiceSpan() {
+	if (!voiceSpan) return;
+	const current = text.value ?? "";
+	const previous = voiceSpan.text;
+	const start = voiceSpan.start;
+	voiceSpan = null;
+	if (!previous) return;
+	const index = current.slice(start, start + previous.length) === previous ? start : current.indexOf(previous);
+	if (index < 0) return;
+	text.value = current.slice(0, index) + current.slice(index + previous.length);
+	nextTick(() => {
+		const node = inputEl.value;
+		if (node) {
+			try {
+				node.setSelectionRange(index, index);
+				node.focus();
+			} catch {
+				// ignore
+			}
+		}
+		resize();
+	});
+}
+
+function commitVoiceSpan() {
+	if (!voiceSpan) return;
+	const end = voiceSpan.start + voiceSpan.text.length;
+	voiceSpan = null;
+	nextTick(() => {
+		const node = inputEl.value;
+		if (node) {
+			try {
+				node.setSelectionRange(end, end);
+				node.focus();
+			} catch {
+				// ignore
+			}
+		}
+		resize();
+	});
+}
+
+function startVoiceTimer() {
+	stopVoiceTimer();
+	voiceStartedAt = Date.now();
+	voice.elapsed = 0;
+	voiceTimer = window.setInterval(() => {
+		voice.elapsed = Date.now() - voiceStartedAt;
+	}, 250);
+}
+function stopVoiceTimer() {
+	if (!voiceTimer) return;
+	clearInterval(voiceTimer);
+	voiceTimer = 0;
+}
+function resetVoiceRuntime() {
+	stopVoiceTimer();
+	voice.state = "idle";
+	voice.partial = "";
+	voice.committed = "";
+	voice.elapsed = 0;
+	voiceClient.value = null;
+	voiceSpan = null;
+}
+const voiceStatusLabel = computed(() => {
+	if (voice.state === "starting") return "正在连接语音…";
+	if (voice.state === "stopping") return "正在整理语音…";
+	return "正在聆听…";
+});
+const voiceTimeLabel = computed(() => {
+	const total = Math.floor(voice.elapsed / 1000);
+	return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+});
+
+/** Recording ended normally: keep any leftover interim as final text, collapse the caret, reset. */
+function finalizeVoiceClient(client) {
+	if (voiceClient.value !== client) return;
+	if (voice.partial) {
+		voice.committed = joinSpeech(voice.committed, voice.partial);
+		voice.partial = "";
+	}
+	applyVoiceText();
+	commitVoiceSpan();
+	resetVoiceRuntime();
+	nextTick(resize);
+}
+
+async function startVoice() {
+	if (voice.state !== "idle") return;
+	if (compacting.value) {
+		showNotice("正在压缩上下文，稍后再试");
+		return;
+	}
+	const el = inputEl.value;
+	voiceSpan = { start: el?.selectionStart ?? text.value.length, text: "" };
+	voice.partial = "";
+	voice.committed = "";
+	voice.elapsed = 0;
+	const client = new VoiceClient({
+		onState(state) {
+			if (voiceClient.value !== client) return;
+			voice.state = state;
+			if (state === "listening") startVoiceTimer();
+			else if (state === "idle") stopVoiceTimer();
+		},
+		onPartial(value) {
+			if (voiceClient.value !== client) return;
+			voice.partial = value;
+			applyVoiceText();
+		},
+		onFinal(value) {
+			if (voiceClient.value !== client || !value) return;
+			voice.committed = joinSpeech(voice.committed, value);
+			voice.partial = "";
+			applyVoiceText();
+		},
+		onError(message) {
+			if (voiceClient.value !== client) return;
+			showNotice(`语音输入：${message}`);
+		},
+		onClosed() {
+			finalizeVoiceClient(client);
+		},
+	});
+	voiceClient.value = client;
+	try {
+		await client.start();
+	} catch (error) {
+		if (voiceClient.value !== client) return;
+		resetVoiceRuntime();
+		if (error?.code === 409) {
+			showNotice("先配置语音识别接口");
+			void openSettings("voice");
+		} else {
+			showNotice(`语音输入：${error?.message || "无法启动"}`);
+		}
+	}
+}
+
+async function stopVoice() {
+	const client = voiceClient.value;
+	if (!client) return;
+	try {
+		await client.stop();
+	} catch {
+		// state callbacks settle the UI
+	}
+}
+
+/** Cancel discards the inserted span; keepText=true leaves the visible text (used by send). */
+function cancelVoice(keepText = false) {
+	const client = voiceClient.value;
+	if (!keepText) removeVoiceSpan();
+	voiceClient.value = null;
+	stopVoiceTimer();
+	voice.state = "idle";
+	voice.partial = "";
+	voice.committed = "";
+	voice.elapsed = 0;
+	voiceSpan = null;
+	if (client) void client.cancel();
+	if (!keepText) nextTick(resize);
+}
+
+function toggleVoice() {
+	if (voice.state === "idle") void startVoice();
+	else void stopVoice();
+}
+
+/* ------------------------------------------------------------------ agent mode: TTS + voice loop */
+let ttsQueue = [];
+let ttsBuffer = "";
+let ttsAudio = null;
+let ttsAudioUrl = "";
+let ttsAbort = null;
+let ttsEpoch = 0;
+let ttsWarned = "";
+let ttsSawDelta = false;
+let ttsSkipTurn = false;
+let skipPendingSpeech = false;
+let playbackContext;
+let analyser;
+let waveform;
+const echoGuard = createEchoGuard();
+
+function playbackReference() {
+	if (!analyser || !spokenCaption.value) return undefined;
+	analyser.getFloatTimeDomainData(waveform);
+	return { samples: waveform, rate: playbackContext.sampleRate };
+}
+
+function preparePlayback() {
+	if (!appSettings.ttsEnabled || !window.AudioContext) return;
+	try {
+		playbackContext ??= new AudioContext();
+		if (playbackContext.state === "suspended") void playbackContext.resume().catch(() => {});
+	} catch {
+		// Native playback remains available without Web Audio.
+	}
+}
+
+function playbackLevel() {
+	if (!analyser) return 0;
+	analyser.getFloatTimeDomainData(waveform);
+	let power = 0;
+	for (let i = waveform.length - 1024; i < waveform.length; i++) power += waveform[i] ** 2;
+	return Math.sqrt(power / 1024);
+}
+
+/** Plain, speakable text: drop code fences, markdown decoration and raw URLs. */
+function speakableText(raw) {
+	let value = String(raw ?? "");
+	value = value.replace(/```[\s\S]*?```/g, " 代码块已省略。 ");
+	value = value.replace(/`([^`]+)`/g, "$1");
+	value = value.replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1");
+	value = value.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
+	value = value.replace(/https?:\/\/\S+/g, "链接");
+	value = value.replace(/^\s{0,3}(#{1,6}|[-*+]|\d+\.)\s+/gm, "");
+	value = value.replace(/[*_~>#|]/g, " ");
+	value = value.replace(/\s+/g, " ").trim();
+	if (value.length > 1200) value = `${value.slice(0, 1200)}…`;
+	return value;
+}
+
+/** Play a blob once and resolve whether it actually played; used by the Settings test button. */
+function playBlobNow(blob) {
+	const url = URL.createObjectURL(blob);
+	return new Promise((resolve) => {
+		let settled = false;
+		const audio = new Audio(url);
+		const finish = (played) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			audio.onended = audio.onerror = null;
+			try {
+				URL.revokeObjectURL(url);
+			} catch {
+				// already revoked
+			}
+			resolve(played);
+		};
+		const timer = setTimeout(() => finish(false), 30000);
+		audio.onended = () => finish(true);
+		audio.onerror = () => finish(false);
+		const promise = audio.play();
+		if (promise && typeof promise.catch === "function") promise.catch(() => finish(false));
+	});
+}
+
+function showSpeechNotice(message) {
+	if (!message || ttsWarned === message) return;
+	ttsWarned = message;
+	showNotice(`朗读：${message}`);
+}
+
+function enqueueSpeech(raw) {
+	if (!isAgent.value || !appSettings.ttsEnabled || agentConfig.value?.tts === false || ttsSkipTurn) return;
+	const text = speakableText(raw);
+	if (!text) return;
+	ttsQueue.push(text);
+	ttsState.pending = ttsQueue.length;
+	void pumpSpeech();
+}
+
+function stopSpeech() {
+	ttsEpoch += 1;
+	if (ttsAbort) {
+		try {
+			ttsAbort.abort();
+		} catch {
+			// already aborted
+		}
+		ttsAbort = null;
+	}
+	ttsQueue = [];
+	ttsBuffer = "";
+	ttsState.pending = 0;
+	if (ttsAudio) {
+		const audio = ttsAudio;
+		ttsAudio = null;
+		try {
+			audio.onended = audio.onerror = null;
+			audio.pause();
+		} catch {
+			// already stopped
+		}
+	}
+	if (ttsAudioUrl) {
+		try {
+			URL.revokeObjectURL(ttsAudioUrl);
+		} catch {
+			// already revoked
+		}
+		ttsAudioUrl = "";
+	}
+	ttsState.playing = false;
+	echoGuard.end();
+	spokenCaption.value = "";
+	analyser = null;
+}
+
+function stopSpeechPlayback() {
+	// "停止朗读" during a running turn also skips the rest of that turn's sentences.
+	if (!streaming.value && (turnPending.value || draining.value)) skipPendingSpeech = true;
+	if (streaming.value || turnPending.value || draining.value) {
+		ttsSkipTurn = true;
+		ttsBuffer = "";
+	}
+	stopSpeech();
+}
+
+async function pumpSpeech() {
+	if (ttsState.playing) return;
+	const next = ttsQueue.shift();
+	ttsState.pending = ttsQueue.length;
+	if (!next) {
+		ttsState.playing = false;
+		return;
+	}
+	ttsState.playing = true;
+	const epoch = ++ttsEpoch;
+	const controller = new AbortController();
+	ttsAbort = controller;
+	let audio = null;
+	let url = "";
+	let sourceNode;
+	let meter;
+	try {
+		const response = await fetch(api("tts"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: next }),
+			signal: controller.signal,
+		});
+		if (!response.ok) {
+			const message = (await response.text()).slice(0, 200) || `TTS failed (${response.status})`;
+			throw new Error(message);
+		}
+		const blob = await response.blob();
+		if (epoch !== ttsEpoch) return;
+		url = URL.createObjectURL(blob);
+		ttsAudioUrl = url;
+		audio = new Audio(url);
+		ttsAudio = audio;
+		if (playbackContext?.state === "running") {
+			meter = playbackContext.createAnalyser();
+			meter.fftSize = 32768;
+			sourceNode = playbackContext.createMediaElementSource(audio);
+			sourceNode.connect(meter).connect(playbackContext.destination);
+			waveform = new Float32Array(meter.fftSize);
+			analyser = meter;
+		}
+		audio.onplaying = () => {
+			if (epoch !== ttsEpoch) return;
+			spokenCaption.value = next;
+			echoGuard.playing(next);
+		};
+		await new Promise((resolve) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				clearTimeout(timer);
+				audio.onended = audio.onerror = null;
+				resolve();
+			};
+			const timer = setTimeout(finish, 60000);
+			controller.signal.addEventListener("abort", finish, { once: true });
+			audio.onended = finish;
+			audio.onerror = () => {
+				showSpeechNotice("无法播放音频，请检查语音格式");
+				finish();
+			};
+			const promise = audio.play();
+			if (promise && typeof promise.catch === "function") {
+				promise.catch((error) => {
+					if (error?.name === "NotAllowedError") showSpeechNotice("浏览器拦截了自动播放，点击页面任意位置后再试");
+					finish();
+				});
+			}
+		});
+	} catch (error) {
+		if (epoch === ttsEpoch && error?.name !== "AbortError") {
+			showSpeechNotice(error instanceof Error ? error.message : "TTS failed");
+			// Do not hammer a dead/unconfigured TTS endpoint with every remaining sentence.
+			ttsSkipTurn = true;
+			ttsQueue = [];
+			ttsState.pending = 0;
+		}
+	} finally {
+		sourceNode?.disconnect();
+		meter?.disconnect();
+		if (audio) {
+			audio.onplaying = null;
+			audio.pause();
+		}
+		if (epoch === ttsEpoch) {
+			echoGuard.end();
+			spokenCaption.value = "";
+			analyser = null;
+		}
+		if (ttsAbort === controller) ttsAbort = null;
+		if (audio && ttsAudio === audio) ttsAudio = null;
+		if (url) {
+			try {
+				URL.revokeObjectURL(url);
+			} catch {
+				// already revoked
+			}
+			if (ttsAudioUrl === url) ttsAudioUrl = "";
+		}
+		if (epoch === ttsEpoch) {
+			ttsState.playing = false;
+			ttsState.pending = ttsQueue.length;
+			if (ttsQueue.length) void pumpSpeech();
+		}
+	}
+}
+
+function toggleTtsEnabled() {
+	appSettings.ttsEnabled = !appSettings.ttsEnabled;
+	if (!appSettings.ttsEnabled) {
+		stopSpeech();
+		showNotice("已关闭朗读");
+	} else {
+		preparePlayback();
+		ttsWarned = "";
+		ttsSkipTurn = false;
+		showNotice("已开启朗读");
+	}
+}
+
+/** Split streamed assistant text into sentences so TTS can start before the reply finishes. */
+function findSpeakBoundary(value) {
+	const match = /[。！？!?；;]|\.(?=\s|$)|[\r\n]+/.exec(value);
+	return match ? match.index + match[0].length : 0;
+}
+function ttsFeedDelta(text) {
+	if (!isAgent.value || !appSettings.ttsEnabled || agentConfig.value?.tts === false || ttsSkipTurn) return;
+	ttsBuffer += text;
+	while (ttsBuffer) {
+		let cut = findSpeakBoundary(ttsBuffer);
+		if (!cut && ttsBuffer.length >= 160) {
+			const window = ttsBuffer.slice(0, 160);
+			cut = Math.max(window.lastIndexOf("，"), window.lastIndexOf(","), window.lastIndexOf(" ")) + 1;
+			if (!cut || cut <= 0) cut = 160;
+		}
+		if (!cut) break;
+		const chunk = ttsBuffer.slice(0, cut);
+		ttsBuffer = ttsBuffer.slice(cut);
+		enqueueSpeech(chunk);
+	}
+}
+function ttsFlushBuffer() {
+	if (!ttsBuffer.trim()) {
+		ttsBuffer = "";
+		return;
+	}
+	const text = ttsBuffer;
+	ttsBuffer = "";
+	if (isAgent.value && appSettings.ttsEnabled) enqueueSpeech(text);
+}
+function toolSpeechLabel(name) {
+	const tool = String(name || "").toLowerCase();
+	if (tool === "bash" || tool === "powershell" || tool === "shell" || tool === "exec") return "执行命令";
+	if (tool === "read" || tool === "write" || tool === "edit" || tool === "multi_edit") return "处理文件";
+	if (tool === "grep" || tool === "find" || tool === "ls" || tool === "web_search") return "搜索信息";
+	if (tool === "subagent" || tool === "agent") return "处理子任务";
+	if (tool === "codemode") return "运行代码";
+	return "使用工具";
+}
+
+const composerStopsTask = computed(() => streaming.value && !isAgent.value);
+const agentBusy = computed(() => streaming.value || compacting.value || draining.value || turnPending.value ||
+	ttsState.playing || queue.value.length > 0);
+const agentVoice = createAgentVoice(agentCall, {
+	busy: () => agentBusy.value,
+	canInterrupt: () => appSettings.voiceBargeIn && !compacting.value && !dialog.value,
+	delay: () => appSettings.voiceSendDelay,
+	join: joinSpeech,
+	playback: playbackReference,
+	echoGuard,
+	silence: stopSpeechPlayback,
+	error: message => showNotice("语音输入：" + message),
+	async submit(phrase) {
+		// An utterance never submits a pending keyboard draft or attachments.
+		if (!online.value) throw new Error("连接中断，恢复后可发送这句话");
+		const item = { id: ++queueSeq, text: phrase, images: [], files: [], error: "" };
+		const problem = queueProblem(queue.value, item);
+		if (problem || editing.value || movingBranch.value || (queuePaused.value && queue.value.length)) {
+			agentKeyboard.value = true;
+			throw new Error(problem || "这句话已保留，请先处理编辑或暂停的任务");
+		}
+		freshSession.value = false;
+		await deliver(item);
+	},
+});
+
+watch([agentBusy, () => appSettings.voiceBargeIn, compacting, dialog], () => agentVoice.sync());
+watch(online, connected => {
+	if (!connected && agentCall.active && !agentCall.muted) agentVoice.pause();
+});
+
+function resetAgent() {
+	agentVoice.hangup();
+	echoGuard.clear();
+	skipPendingSpeech = false;
+	agentSteps.value = [];
+	agentKeyboard.value = false;
+}
+
+let configVersion = 0;
+async function checkVoiceConfig() {
+	const version = ++configVersion;
+	agentConfig.value = null;
+	async function configured(kind) {
+		const response = await fetch(api(kind + "/config"), { signal: AbortSignal.timeout(8000) });
+		if (!response.ok) throw new Error();
+		const data = await response.json();
+		return !!String(data.effective?.url || data.url || "").trim();
+	}
+	try {
+		const [asr, tts] = await Promise.all([configured("asr"), configured("tts").catch(() => false)]);
+		if (version === configVersion) agentConfig.value = { asr, tts };
+	} catch {
+		if (version === configVersion) agentConfig.value = { error: true, tts: false };
+	}
+}
+
+watch([isAgent, settingsOpen], ([agent, settings], [previous]) => {
+	if (agent && !previous && voiceClient.value) cancelVoice(true);
+	if (agent && settings && agentCall.active && !agentCall.muted) agentVoice.pause();
+	if (agent && !settings) void checkVoiceConfig();
+	if (!agent && previous) resetAgent();
+});
+
+function startAgentCall() {
+	if (agentConfig.value?.error) return checkVoiceConfig();
+	if (!agentConfig.value?.asr) return openSettings("voice");
+	preparePlayback();
+	agentVoice.start();
+}
+
+const agentUsesTools = computed(() => requestsAgentAction(text.value));
+const agentToolLabel = computed(() => agentUsesTools.value ? "可用工具" : "仅对话");
+const showComposer = computed(() => !isAgent.value || (agentKeyboard.value && agentCall.phase !== "editing"));
+
+function toggleAgentKeyboard(focusInput = true) {
+	agentKeyboard.value = !agentKeyboard.value;
+	menu.value = null;
+	if (showComposer.value && focusInput) nextTick(() => inputEl.value?.focus());
+}
+
+watch(showComposer, visible => {
+	if (visible) nextTick(resize);
+});
+watch(agentKeyboard, visible => {
+	if (visible) nextTick(scrollToBottom);
+});
+const lastAgentMessage = computed(() => {
+	for (let i = messages.value.length - 1; i >= 0; i--) {
+		const message = messages.value[i];
+		if (message.role !== "assistant" && message.role !== "user") continue;
+		const value = textOf(message.content).trim();
+		if (value) return { role: message.role, text: value };
+	}
+	return null;
+});
+const agentSubtitle = computed(() => {
+	if (agentCall.caption) return { role: "user", text: agentCall.caption };
+	if (spokenCaption.value || live.value?.text) return { role: "assistant", text: spokenCaption.value || live.value.text };
+	return lastAgentMessage.value;
+});
 
 
 let source;
@@ -913,7 +1914,7 @@ const liveHasText = computed(() => Boolean(live.value?.text));
  * it turns into the real row instead of appearing from nowhere.
  */
 const waitingForModel = computed(() => {
-	if (!streaming.value && !turnPending) return false;
+	if (!streaming.value && !turnPending.value) return false;
 	// anything the run itself is already showing takes over: the answer, its reasoning, or a
 	// trailing run whose label is already "Working"
 	if (liveHasText.value || Boolean(live.value?.thinking)) return false;
@@ -1352,7 +2353,7 @@ const title = computed(
 	() =>
 		state.value.name ||
 		sessionTitle(sessions.value.find((s) => s.path === currentFile.value)) ||
-		(isChat.value ? "Nife Chat" : "Nife Work"),
+		`Nife ${modeLabel.value}`,
 );
 
 const LABEL_BLUE = [77, 147, 248];
@@ -1812,6 +2813,8 @@ function trackRunning(payload) {
 		name: payload.name || existing?.name || projectName(payload.cwd) || "Running",
 		cwd: payload.cwd || existing?.cwd || "",
 		...(payload.device || existing?.device ? { device: payload.device || existing.device } : {}),
+		// a row can first arrive through this event instead of the snapshot: keep the 隐私对话 mark
+		...(payload.private || existing?.private ? { private: Boolean(payload.private ?? existing?.private) } : {}),
 		running,
 		done,
 	};
@@ -1881,13 +2884,19 @@ function handle(payload) {
 				live.value = { text: "", thinking: "" };
 				pendingText = "";
 				pendingThinking = "";
+				ttsFlushBuffer();
+				ttsSawDelta = false;
 				follow();
 			}
 			break;
 		case "message_update":
 			applyDelta(payload.delta);
+			if (payload.delta?.type === "text_delta" && typeof payload.delta.delta === "string") {
+				ttsSawDelta = true;
+				ttsFeedDelta(payload.delta.delta);
+			}
 			break;
-		case "message_end":
+		case "message_end": {
 			live.value = null;
 			pendingText = "";
 			pendingThinking = "";
@@ -1899,13 +2908,47 @@ function handle(payload) {
 			// messages only follow while the view is already at the bottom.
 			if (payload.message?.role === "user") scrollToBottom();
 			else follow();
+			if (payload.message?.role === "assistant") {
+				const hadDelta = ttsSawDelta;
+				ttsSawDelta = false;
+				ttsFlushBuffer();
+				// Providers that do not stream text_delta send the whole message at the end.
+				if (!hadDelta) {
+					const full = blocksOf(payload.message)
+						.filter((block) => block?.type === "text" && typeof block.text === "string")
+						.map((block) => block.text)
+						.join("\n");
+					if (full) {
+						ttsFeedDelta(full);
+						ttsFlushBuffer();
+					}
+				}
+			}
 			break;
+		}
+		case "tool_execution_start":
+			if (isAgent.value) {
+				agentSteps.value.push({ id: payload.toolCallId, label: toolSpeechLabel(payload.toolName), status: "running" });
+			}
+			break;
+		case "tool_execution_end": {
+			const step = agentSteps.value.find(step => step.id === payload.toolCallId);
+			if (step) step.status = payload.isError ? "failed" : "done";
+			break;
+		}
 		case "agent_start":
 			streaming.value = true;
+			agentSteps.value = [];
+			ttsSkipTurn = skipPendingSpeech || (agentCall.active && ["starting", "listening"].includes(agentCall.phase));
+			skipPendingSpeech = false;
+			ttsBuffer = "";
+			ttsSawDelta = false;
 			break;
 		case "agent_settled":
+			skipPendingSpeech = false;
+			settleCount++;
 			streaming.value = false;
-			turnPending = false;
+			turnPending.value = false;
 			// an aborted turn may end without message_end; drop an empty placeholder
 			if (live.value && !live.value.text && !live.value.thinking) live.value = null;
 			// The bridge reports every abort, including Escape in the terminal: a stopped turn must
@@ -1913,6 +2956,10 @@ function handle(payload) {
 			// has nothing to hold, so it stays unpaused and the strip stays away.
 			queuePaused.value = payload.aborted && queue.value.length > 0;
 			clearQueuedErrors();
+			ttsFlushBuffer();
+			for (const step of agentSteps.value) {
+				if (step.status === "running") step.status = "stopped";
+			}
 			refreshMeta();
 			void drain();
 			break;
@@ -1927,7 +2974,7 @@ function handle(payload) {
 			loadState();
 			break;
 		case "mode_changed": {
-			const next = payload.mode === "chat" ? "chat" : "work";
+			const next = normalizeMode(payload.mode);
 			if (next !== mode.value && (attachments.value.length > 0 || files.value.length > 0)) {
 				attachments.value = [];
 				files.value = [];
@@ -1960,6 +3007,7 @@ function handle(payload) {
 			break;
 		case "session_start":
 		case "session_switch":
+			if (isAgent.value) resetAgent();
 			workspaceMenu.value = false;
 			// a queued task belongs to the conversation it was typed in
 			if (queue.value.length > 0) {
@@ -2048,7 +3096,10 @@ async function loadState() {
 	const loaded = await response.json();
 	// The tab remembers where it was: a reload keeps the conversation, and the sid survives only
 	// while this nife process does (a stale one falls back to the re-attach above).
-	setSessionSid(loaded.sid, loaded.sessionFile);
+	if (isAgent.value && state.value.sessionId !== loaded.sessionId) resetAgent();
+	// A private conversation has no file: the remembered path must not survive into the next load,
+	// or a reload would try to re-attach to whatever session was open before it.
+	setSessionSid(loaded.sid, loaded.private ? "" : loaded.sessionFile);
 	state.value = loaded;
 	// A status that arrived while the snapshot was in flight is newer than the snapshot's list.
 	if (statusClock === runningClock) {
@@ -2063,7 +3114,7 @@ async function loadState() {
 		updateNotified = true;
 		setTimeout(() => showNotice(`nife-webui 有新版本 (${loaded.update.latest})，在 Settings → About 更新`), 1500);
 	}
-	mode.value = loaded.mode === "chat" ? "chat" : "work";
+	mode.value = normalizeMode(loaded.mode);
 	subagents.value = loaded.subagents ?? [];
 	// rows are keyed by message index, so an open row means nothing after a session switch; the same
 	// goes for "this row already has its steps", which is keyed the same way
@@ -2082,7 +3133,8 @@ async function loadState() {
 	pendingText = "";
 	pendingThinking = "";
 	if (loaded.sessionFile) currentFile.value = loaded.sessionFile;
-	turnPending = false;
+	else if (loaded.private) currentFile.value = "";
+	turnPending.value = false;
 	openWindow();
 	scrollToBottom();
 }
@@ -2094,7 +3146,7 @@ async function refreshMeta() {
 	if (!response.ok) return;
 	const loaded = await response.json();
 	state.value = { ...state.value, ...loaded, messages: state.value.messages };
-	mode.value = loaded.mode === "chat" ? "chat" : "work";
+	mode.value = normalizeMode(loaded.mode);
 	syncTitle();
 }
 
@@ -3094,6 +4146,7 @@ async function attachSession(path) {
 		return false;
 	}
 	setSessionSid(result.data?.sid, path);
+	if (isAgent.value) resetAgent();
 	if (selecting.value) exitSelect();
 	sidebarOpen.value = false;
 	sessionMenu.value = null;
@@ -3102,6 +4155,107 @@ async function attachSession(path) {
 	await loadState();
 	await loadGroups({ reveal: true });
 	return true;
+}
+
+/**
+ * Switch to a conversation that has no file - a private one. The bridge keys it by the sid of the
+ * runtime holding it; once that runtime is gone the conversation is gone with it, and nothing was
+ * ever written down to reopen it from.
+ */
+async function switchBySid(row) {
+	const sid = row?.sid;
+	if (!sid || sid === sessionSid()) return false;
+	carryQueue(row?.path);
+	const result = await postDetailed("attach", { sid });
+	if (!result.ok) {
+		showNotice(
+			result.message === "session gone"
+				? "这个隐私对话已结束，没有保存记录"
+				: result.message || "could not open the session",
+		);
+		setSessionSid("host");
+		await loadState();
+		return false;
+	}
+	setSessionSid(result.data?.sid, "");
+	if (isAgent.value) resetAgent();
+	if (selecting.value) exitSelect();
+	sidebarOpen.value = false;
+	sessionMenu.value = null;
+	workspaceMenu.value = false;
+	freshSession.value = false;
+	await loadState();
+	await loadGroups({ reveal: true });
+	return true;
+}
+
+/** Close the private conversation for good: it was never written down, so nothing is left behind. */
+async function closePrivateSession() {
+	if (privateBusy.value || !isPrivateSession.value) return;
+	if (!window.confirm("关闭这个隐私对话？聊天记录不会保存，且无法恢复。")) return;
+	privateBusy.value = true;
+	let result;
+	try {
+		result = await postDetailed("close", { sid: sessionSid() });
+	} finally {
+		// a network error must not leave the switch disabled forever
+		privateBusy.value = false;
+	}
+	if (!result.ok) {
+		showNotice(result.message || "could not close the session");
+		return;
+	}
+	showNotice("隐私对话已关闭，未保存任何记录");
+	carryQueue(null);
+	queue.value = [];
+	setSessionSid("host");
+	await loadState();
+	inputEl.value?.focus();
+}
+
+/**
+ * The 隐私 switch: off starts a private conversation right here and now - in the project the
+ * current one runs in - and on asks before closing the private conversation you are in. It never
+ * leaves a mode hanging over an ordinary conversation: the button is the session's own state.
+ */
+async function togglePrivateMode() {
+	if (privateBusy.value) return;
+	if (isPrivateSession.value) {
+		await closePrivateSession();
+		return;
+	}
+	if (state.value.remote) {
+		showNotice("隐私模式暂不支持设备上的对话");
+		return;
+	}
+	privateBusy.value = true;
+	const cwd = state.value.cwd || projectRoot.value || "~/.nife/project";
+	let result;
+	try {
+		result = await postDetailed("new", { cwd, mode: "work", private: true });
+	} finally {
+		privateBusy.value = false;
+	}
+	if (!result.ok) {
+		showNotice(result.message || "could not start a private session");
+		return;
+	}
+	if (!result.data?.private) {
+		// an old bridge ignores the flag and made an ordinary session: say so instead of pretending
+		showNotice("这个 nife 进程还没加载隐私模式：重启 nife（或 /reload）后重试，这次创建的是普通对话");
+		await loadState();
+		return;
+	}
+	showNotice("隐私对话已开始：关闭后不会保存记录");
+	carryQueue(null);
+	queue.value = [];
+	setSessionSid(result.data?.sid, "");
+	freshSession.value = true;
+	sidebarOpen.value = false;
+	workspaceMenu.value = false;
+	await loadState();
+	await loadGroups({ reveal: true });
+	inputEl.value?.focus();
 }
 
 let pasteSeq = 0;
@@ -3129,16 +4283,19 @@ function clearComposer() {
 }
 
 /** POSTs one item; resolves with the bridge's answer and marks the turn as in flight on success. */
+let settleCount = 0;
 async function dispatch(item) {
+	const settledAtSend = settleCount;
 	draining.value = true;
 	const result = await postDetailed("prompt", {
 		text: promptTextOf(item),
 		images: item.images,
-		explainCommands: appSettings.explainCommands === true,
+		explainCommands: !isAgent.value && appSettings.explainCommands === true,
 		approvalMode: appSettings.approvalMode,
-	});
+	}).catch(error => ({ ok: false, message: error.message || "could not send" }));
 	draining.value = false;
-	if (result.ok) turnPending = true;
+	if (result.ok && !streaming.value && settledAtSend === settleCount) turnPending.value = true;
+	if (!result.ok) skipPendingSpeech = false;
 	return result;
 }
 
@@ -3182,37 +4339,49 @@ function composedItem() {
 }
 
 async function send() {
-	if (compacting.value || movingBranch.value) return;
+	if (compacting.value || movingBranch.value) return false;
 	// The inline editor owns the send while it is open: its own button (or Cancel) settles it.
 	if (editing.value) {
 		showNotice("send or cancel the prompt you are editing first");
-		return;
+		return false;
 	}
 	if (preparing.value) {
 		showNotice("still preparing the attachments, try again in a moment");
-		return;
+		return false;
 	}
 	// The one slash command the page can honour itself: nife's /chat toggles chat mode.
 	if (text.value.trim() === "/chat") {
 		if (attachments.value.length > 0 || files.value.length > 0) {
 			showNotice("send /chat on its own");
-			return;
+			return false;
 		}
+		if (voice.state !== "idle" || voiceClient.value) cancelVoice(true);
 		clearComposer();
 		await pickMode(isChat.value ? "work" : "chat");
-		return;
+		return true;
 	}
 	const item = composedItem();
-	if (!item) return;
+	if (!item) return false;
 	const blocked = queueProblem(queue.value, item);
 	if (blocked) {
 		showNotice(blocked);
-		return;
+		return false;
 	}
+	if (isAgent.value) {
+		preparePlayback();
+		if (agentCall.caption || agentCall.phase === "editing" || agentCall.phase === "stopping") {
+			showNotice("正在接收语音，结束这句话后再发送文字");
+			return false;
+		}
+		agentVoice.yieldMic();
+	}
+	// Sending while listening keeps whatever text is visible (interim included) and stops ASR first.
+	if (voice.state !== "idle" || voiceClient.value) cancelVoice(true);
 	// The directory choice ends with the first prompt: from here on the session owns its project.
 	freshSession.value = false;
 	clearComposer();
 	await deliver(item);
+	return true;
 }
 
 /** Send one composed item now, or park it in the queue when the session is not ready for it. */
@@ -3246,14 +4415,14 @@ async function deliver(item) {
 /** Sends the head of the queue when the session is idle; called from settle/compaction events. */
 async function drain() {
 	if (draining.value || queuePaused.value || streaming.value || compacting.value) return;
-	if (turnPending) {
+	if (turnPending.value) {
 		// The bridge is authoritative here: if the turn already ended and its settle event was
 		// missed (reconnect, reload), ask instead of keeping the queue wedged.
 		const response = await fetch(api("state"));
 		if (!response.ok) return;
 		const loaded = await response.json();
 		if (loaded.streaming) return;
-		turnPending = false;
+		turnPending.value = false;
 	}
 	const head = queue.value[0];
 	if (!head) return;
@@ -3313,6 +4482,7 @@ function clearQueue() {
 
 /** Pull a queued item back into the composer (it leaves the queue). */
 function editQueued(index) {
+	if (isAgent.value) agentKeyboard.value = true;
 	const item = queue.value[index];
 	if (!item) return;
 	removeQueued(index);
@@ -3399,7 +4569,7 @@ async function retryAnswer(item) {
 	try {
 		const result = await postDetailed("retry", {
 			entryId: prompt.entryId,
-			explainCommands: appSettings.explainCommands === true,
+			explainCommands: !isAgent.value && appSettings.explainCommands === true,
 			approvalMode: appSettings.approvalMode,
 		});
 		if (!result.ok) {
@@ -3409,7 +4579,7 @@ async function retryAnswer(item) {
 		// the branch was truncated under our feet: reload before the new turn streams in
 		await loadState();
 		// loadState clears it, but this turn is ours: keep the "Working" placeholder until it settles
-		turnPending = true;
+		turnPending.value = true;
 	} finally {
 		movingBranch.value = false;
 	}
@@ -3550,6 +4720,7 @@ function onFilePick(event) {
 
 /** Files dropped anywhere in the page: images attach inline, everything else becomes a path. */
 function onDrop(event) {
+	if (isAgent.value && dragging.value) agentKeyboard.value = true;
 	if (compacting.value) {
 		// the textarea is disabled mid-compaction; dropping would desync the queue
 		event.preventDefault();
@@ -3661,6 +4832,7 @@ function onPaste(event) {
 }
 
 async function abort() {
+	if (isAgent.value) stopSpeechPlayback();
 	// Pause before the request: abort() settles the turn almost immediately, and agent_settled would
 	// drain the queue before we ever saw the response. Always pause, so a message typed right after
 	// Stop waits instead of starting a new turn the moment the abort lands. No toast: the queue
@@ -3779,6 +4951,10 @@ async function openSearchResult(group, match) {
 }
 
 async function revealEntry(entryId) {
+	if (isAgent.value) {
+		agentKeyboard.value = true;
+		await nextTick();
+	}
 	const find = () => messages.value.findIndex((message) => message.entryId === entryId);
 	let index = find();
 	for (let guard = 0; index < 0 && loadedFrom.value > 0 && guard < 40; guard += 1) {
@@ -3803,6 +4979,7 @@ function toggleMenu(name) {
 /** Switch between the coding agent and a plain conversation, then re-read the bridge's truth. */
 async function pickMode(next) {
 	modeMenu.value = false;
+	next = normalizeMode(next);
 	if (next === mode.value) return;
 	const result = await postDetailed("mode", { mode: next });
 	if (!result.ok) {
@@ -4451,8 +5628,13 @@ async function startNewSession(path, { inline = false, host = "" } = {}) {
 	newError.value = "";
 	carryQueue(null);
 	// On a device the path is checked there and comes back as `ssh://<alias>/<path>`; locally it is
-	// still a directory to create.
-	const result = await postDetailed("new", host ? { host, path: cwd, mode: mode.value } : { cwd, mode: mode.value });
+	// still a directory to create. Inside a private conversation the new one is private too (an
+	// incognito window stays incognito); Chat, Agent and device conversations are always recorded,
+	// so the flag is not even sent for them.
+	const wantedPrivate = isPrivateSession.value && mode.value === "work" && !host;
+	const body = host ? { host, path: cwd, mode: mode.value } : { cwd, mode: mode.value };
+	if (wantedPrivate) body.private = true;
+	const result = await postDetailed("new", body);
 	newBusy.value = false;
 	if (!result.ok) {
 		const message = result.message || "could not start a new session";
@@ -4463,6 +5645,8 @@ async function startNewSession(path, { inline = false, host = "" } = {}) {
 		}
 		return;
 	}
+	if (result.data?.private) showNotice("隐私对话已开始：关闭后不会保存记录");
+	else if (wantedPrivate) showNotice("这个 nife 进程还没加载隐私模式：重启 nife（或 /reload）后重试，这次创建的是普通对话");
 	setSessionSid(result.data?.sid);
 	queue.value = [];
 	const resolved = typeof result.data?.cwd === "string" ? result.data.cwd : cwd;
@@ -4604,6 +5788,21 @@ onMounted(async () => {
 			return;
 		}
 		if (event.key !== "Escape") return;
+		if (isAgent.value && !settingsOpen.value && !dialog.value && !viewerImage.value && !searchOpen.value &&
+			!modeMenu.value && !workspaceMenu.value && !menu.value && !deleteQueue.value.length && !renaming.value && !selecting.value && !editing.value) {
+			if (sidebarOpen.value) sidebarOpen.value = false;
+			else if (agentCall.phase === "editing") return;
+			else if (agentKeyboard.value) toggleAgentKeyboard();
+			else if (agentCall.active) agentVoice.hangup();
+			else return;
+			event.preventDefault();
+			return;
+		}
+		if (voice.state !== "idle" || voiceClient.value) {
+			event.preventDefault();
+			cancelVoice();
+			return;
+		}
 		if (viewerImage.value) {
 			closeViewer();
 			return;
@@ -4673,6 +5872,14 @@ onBeforeUnmount(() => {
 	systemThemeQuery?.removeEventListener("change", applyAppSettings);
 	cancelAnimationFrame(sweepFrame);
 	if (drainTimer) clearTimeout(drainTimer);
+	agentVoice.hangup();
+	void playbackContext?.close();
+	const activeVoice = voiceClient.value;
+	if (activeVoice) {
+		if (activeVoice.id) cancelVoiceBeacon(activeVoice.id);
+		void activeVoice.cancel();
+	}
+	stopVoiceTimer();
 	resizeObserver?.disconnect();
 	window.removeEventListener("dragover", onDragOver);
 	window.removeEventListener("dragleave", onDragLeave);
@@ -4683,8 +5890,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-	<div class="app" :class="{ collapsed, chat: isChat }" :inert="settingsOpen">
-		<nav class="sidebar" :class="{ open: sidebarOpen }">
+	<div class="app" :class="{ collapsed, chat: isChat, agent: isAgent }" :inert="settingsOpen">
+		<nav class="sidebar" :class="{ open: sidebarOpen }" :inert="narrow && !sidebarOpen">
 			<div v-if="selecting" class="sidebar-head select-head">
 				<span class="select-title">已选择 {{ selectedCount }} 个对话</span>
 				<button type="button" class="iconbtn" title="退出多选" @click="exitSelect">
@@ -4700,10 +5907,10 @@ onBeforeUnmount(() => {
 						:class="{ open: modeMenu }"
 						:aria-expanded="modeMenu"
 						aria-haspopup="menu"
-						:aria-label="`Switch workspace, current Nife ${isChat ? 'Chat' : 'Work'}`"
+						:aria-label="`Switch workspace, current Nife ${modeLabel}`"
 						@click.stop="modeMenu = !modeMenu"
 					>
-						<span>{{ isChat ? "Chat" : "Work" }}</span>
+						<span>{{ modeLabel }}</span>
 						<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.5L8 10l3.5-3.5" /></svg>
 					</button>
 					<Transition name="mode-pop">
@@ -4711,16 +5918,16 @@ onBeforeUnmount(() => {
 							<button
 								type="button"
 								class="mode-option"
-								:class="{ active: !isChat }"
+								:class="{ active: !isChat && !isAgent }"
 								role="menuitemradio"
-								:aria-checked="!isChat"
+								:aria-checked="!isChat && !isAgent"
 								@click="pickMode('work')"
 							>
 								<span class="mode-copy">
 									<strong>Nife Work</strong>
 									<small>构建、调试与发布</small>
 								</span>
-								<svg v-if="!isChat" class="mode-check" viewBox="0 0 16 16" aria-hidden="true">
+								<svg v-if="!isChat && !isAgent" class="mode-check" viewBox="0 0 16 16" aria-hidden="true">
 									<path d="M3.5 8.5l3 3 6-7" />
 								</svg>
 							</button>
@@ -4737,6 +5944,22 @@ onBeforeUnmount(() => {
 									<small>专注思考与交流</small>
 								</span>
 								<svg v-if="isChat" class="mode-check" viewBox="0 0 16 16" aria-hidden="true">
+									<path d="M3.5 8.5l3 3 6-7" />
+								</svg>
+							</button>
+							<button
+								type="button"
+								class="mode-option"
+								:class="{ active: isAgent }"
+								role="menuitemradio"
+								:aria-checked="isAgent"
+								@click="pickMode('agent')"
+							>
+								<span class="mode-copy">
+									<strong>Nife Agent</strong>
+									<small>自然对话，明确要求时使用工具</small>
+								</span>
+								<svg v-if="isAgent" class="mode-check" viewBox="0 0 16 16" aria-hidden="true">
 									<path d="M3.5 8.5l3 3 6-7" />
 								</svg>
 							</button>
@@ -4767,7 +5990,7 @@ onBeforeUnmount(() => {
 
 			<button v-if="!selecting" type="button" class="new-chat" @click="newSession">
 				<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
-				{{ isChat ? "New Chat" : "New Work" }}
+				{{ isChat ? "New Chat" : isAgent ? "新对话" : "New Work" }}
 			</button>
 
 			<template v-if="!selecting && hasRunningWork">
@@ -4777,9 +6000,14 @@ onBeforeUnmount(() => {
 						v-for="session in runningRows"
 						:key="session.path"
 						class="session"
-						:class="{ current: session.path === currentFile }"
+						:class="{ current: session.path === currentFile || (session.private && session.sid === sessionSid()) }"
 					>
-						<button type="button" class="session-main" @click="switchTo(session.path)">
+						<button
+							type="button"
+							class="session-main"
+							:title="session.private ? '隐私对话：关闭后不会保存记录' : undefined"
+							@click="session.private ? switchBySid(session) : switchTo(session.path)"
+						>
 							<span
 								class="session-state"
 								:class="session.running ? 'running' : 'done'"
@@ -4791,6 +6019,16 @@ onBeforeUnmount(() => {
 									<span class="session-copy">
 										<span class="session-name">{{ sessionTitle(session) }}</span>
 									</span>
+									<svg
+										v-if="session.private"
+										class="session-private"
+										viewBox="0 0 16 16"
+										aria-hidden="true"
+									>
+										<path d="M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4z" />
+										<circle cx="8" cy="8" r="1.8" />
+										<path d="M2.5 13.5l11-11" />
+									</svg>
 									<svg
 										v-if="session.device"
 										class="session-ssh"
@@ -4814,14 +6052,14 @@ onBeforeUnmount(() => {
 				</div>
 			</template>
 
-			<div v-if="!selecting" class="section-label">{{ isChat ? "Chats" : "Recents" }}</div>
+			<div v-if="!selecting" class="section-label">{{ isChat ? "Chats" : isAgent ? "Agent" : "Recents" }}</div>
 			<div
 				class="session-list"
 				:class="{ picking: selecting }"
 				@mouseover="hoverScrollStart"
 				@mouseout="hoverScrollEnd"
 			>
-				<p v-if="groups.length === 0" class="muted pad">{{ isChat ? "No chats yet." : "No sessions yet." }}</p>
+				<p v-if="groups.length === 0" class="muted pad">{{ isChat ? "No chats yet." : isAgent ? "还没有对话记录" : "No sessions yet." }}</p>
 				<div v-for="group in sessionGroups" :key="group.key" class="session-group">
 					<div
 						class="session-group-head"
@@ -5216,7 +6454,7 @@ onBeforeUnmount(() => {
 							<path d="M10.2 10.2L14 14" />
 						</svg>
 					</button>
-					<button type="button" class="iconbtn" :title="isChat ? 'New Chat' : 'New Work'" @click.stop="newSession">
+					<button type="button" class="iconbtn" :title="`New ${modeLabel}`" @click.stop="newSession">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
 							<path d="M13.2 7.8a5.2 5.2 0 0 1-7.6 4.5L3 13l.7-2.6A5.2 5.2 0 1 1 13.2 7.8z" />
 							<path d="M8 5.8v4M6 7.8h4" />
@@ -5227,6 +6465,16 @@ onBeforeUnmount(() => {
 					<strong class="ellipsis">{{ title }}</strong>
 				</div>
 				<div class="topbar-right">
+					<template v-if="isAgent">
+						<button type="button" class="iconbtn" :title="agentKeyboard ? '返回语音界面' : '对话记录'"
+							:aria-label="agentKeyboard ? '返回语音界面' : '对话记录'" :aria-pressed="agentKeyboard" @click="toggleAgentKeyboard(false)">
+							<svg v-if="agentKeyboard" viewBox="0 0 16 16"><path d="M2 7v2m3-5v8m3-10v12m3-10v8m3-5v2"/></svg>
+							<svg v-else viewBox="0 0 16 16"><rect x="2.5" y="3" width="11" height="10" rx="2"/><path d="M5.5 6.5h5m-5 3h3"/></svg>
+						</button>
+						<button v-if="(agentCall.active || agentKeyboard) && agentConfig?.tts" type="button" class="iconbtn" :title="appSettings.ttsEnabled ? '关闭朗读' : '开启朗读'" :aria-label="appSettings.ttsEnabled ? '关闭朗读' : '开启朗读'" @click="toggleTtsEnabled">
+							<svg viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3z"/><path v-if="appSettings.ttsEnabled" d="M16 8.5a5 5 0 0 1 0 7m3-10a9 9 0 0 1 0 13"/><path v-else d="m16 10 5 5m0-5-5 5"/></svg>
+						</button>
+					</template>
 					<span v-for="child in subagents" :key="child.id" class="agent-chip" title="Subagent running">
 						<span class="agent-dot"></span>
 						{{ child.agent || "agent" }}<template v-if="child.count > 1"> ×{{ child.count }}</template>
@@ -5248,7 +6496,24 @@ onBeforeUnmount(() => {
 						</svg>
 						<span class="material-badge">{{ materialImages.length > 99 ? "99+" : materialImages.length }}</span>
 					</button>
-					<button type="button" class="iconbtn top-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
+					<button
+						v-if="!isChat && !isAgent"
+						type="button"
+						class="iconbtn private-toggle"
+						:class="{ active: privateMode }"
+						:aria-pressed="privateMode"
+						:disabled="privateBusy"
+						:title="privateMode ? '隐私对话：本次对话不会保存记录 · 点击关闭' : '隐私对话：点击开启，立即开始一个关闭后不保存记录的对话'"
+						@click="togglePrivateMode"
+					>
+						<svg viewBox="0 0 16 16" aria-hidden="true">
+							<path d="M1.5 8s2.5-4 6.5-4 6.5 4 6.5 4-2.5 4-6.5 4-6.5-4-6.5-4z" />
+							<circle cx="8" cy="8" r="1.8" />
+							<path d="M2.5 13.5l11-11" />
+						</svg>
+						<span v-if="privateMode" class="private-toggle-label">隐私对话</span>
+					</button>
+					<button type="button" class="iconbtn top-settings" :title="isAgent ? '语音设置' : 'Settings'" :aria-label="isAgent ? '语音设置' : 'Settings'" @click.stop="openSettings(isAgent ? 'voice' : 'general')">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
 							<path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
 							<circle cx="5.5" cy="4" r="1.3" />
@@ -5261,6 +6526,7 @@ onBeforeUnmount(() => {
 			</header>
 
 			<main
+				v-show="!isAgent || agentKeyboard"
 				ref="transcript"
 				class="transcript"
 				@scroll.passive="onTranscriptScroll"
@@ -5270,7 +6536,11 @@ onBeforeUnmount(() => {
 				@click="onTranscriptClick"
 			>
 				<div ref="transcriptBody" class="transcript-body">
-					<div v-if="messages.length === 0 && !live" class="empty">
+					<div v-if="isAgent && !messages.length && !live && !agentCall.active" class="empty">
+						<h1>今天想聊点什么？</h1>
+						<p class="muted">在这里打字，或点输入框里的声波图标开始通话。</p>
+					</div>
+					<div v-if="!isAgent && messages.length === 0 && !live" class="empty">
 						<h1>{{ isChat ? "What's on your mind?" : "What should we build?" }}</h1>
 						<p class="muted">
 							{{
@@ -5469,6 +6739,23 @@ onBeforeUnmount(() => {
 				</button>
 			</main>
 
+			<AgentStage
+				v-if="isAgent"
+				:project="state.remote ? 'ssh:' + state.remote.alias : projectName(state.cwd)"
+				:call="agentCall" :config="agentConfig" :steps="agentSteps" :subtitle="agentSubtitle"
+				:playing="ttsState.playing" :speaking="!!spokenCaption" :playback-level="playbackLevel"
+				:reading="appSettings.ttsEnabled" :reduce-motion="appSettings.reduceMotion"
+				:working="streaming || draining || turnPending" :compacting="compacting" :approval="!!dialog"
+				:online="online" :keyboard="agentKeyboard" :barge="appSettings.voiceBargeIn"
+				:send-delay="appSettings.voiceSendDelay" :draft="!!text || !!attachments.length || !!files.length"
+				@finish="agentVoice.finish"
+				@start="startAgentCall" @hangup="agentVoice.hangup" @mute="agentVoice.toggleMute"
+				@interrupt="agentVoice.interrupt" @skip="stopSpeechPlayback" @stop="abort"
+				@keyboard="toggleAgentKeyboard()" @history="agentKeyboard = true"
+				@revise="agentVoice.revise" @retry="agentVoice.retry" @update-caption="agentCall.caption = $event"
+				@voice-settings="openSettings('voice')" @reading="toggleTtsEnabled"
+			/>
+
 			<form class="composer" @submit.prevent="send">
 				<p v-if="notice" class="composer-notice" :style="noticeStyle">{{ notice }}</p>
 
@@ -5518,7 +6805,7 @@ onBeforeUnmount(() => {
 						</div>
 					</div>
 				</div>
-				<div ref="composerBox" class="composer-box" :class="{ dragging }">
+				<div v-show="showComposer" ref="composerBox" class="composer-box" :class="{ dragging }">
 					<svg
 						class="box-progress"
 						:class="{ compacting }"
@@ -5928,12 +7215,21 @@ onBeforeUnmount(() => {
 						ref="inputEl"
 						v-model="text"
 						rows="1"
-						:placeholder="isChat ? 'Message Nife Chat' : 'Describe a task, or ask a question'"
+						:placeholder="isChat ? 'Message Nife Chat' : isAgent ? '给 Nife 发消息…' : 'Describe a task, or ask a question'"
 						:disabled="compacting"
-						@input="resize"
+						@input="onComposerInput"
 						@paste="onPaste"
 						@keydown="onComposerKeydown"
 					></textarea>
+					<div
+						v-if="!isAgent && voice.state !== 'idle'"
+						class="voice-bar" :class="voice.state" role="status" aria-live="polite"
+					>
+						<span class="voice-pulse" aria-hidden="true"></span>
+						<span class="voice-label">{{ voiceStatusLabel }}</span>
+						<span v-if="voice.state !== 'starting'" class="voice-time">{{ voiceTimeLabel }}</span>
+						<button type="button" class="voice-cancel" title="取消本次语音输入（Esc）" @click="cancelVoice()">取消</button>
+					</div>
 					<div class="composer-foot">
 						<div class="foot-left">
 							<input ref="fileInput" type="file" multiple class="file-input-hidden" @change="onFilePick" />
@@ -6041,11 +7337,12 @@ onBeforeUnmount(() => {
 								</div>
 							</div>
 
-<div v-if="!isChat" class="menu-wrap approval-wrap">
+							<div v-if="!isChat" class="menu-wrap approval-wrap">
 								<button
 									type="button"
 									class="chip approval-chip"
-									:title="`${approvalModeLabel}：${approvalDesc}`"
+									:class="{ 'tools-requested': isAgent && agentUsesTools }"
+									:title="isAgent && !agentUsesTools ? '本轮仅对话，点击查看工具使用方式' : `${approvalModeLabel}：${approvalDesc}`"
 									aria-haspopup="menu"
 									:aria-expanded="menu === 'approval'"
 									@click.stop="toggleMenu('approval')"
@@ -6053,10 +7350,14 @@ onBeforeUnmount(() => {
 									<svg class="approval-shield" viewBox="0 0 16 16" aria-hidden="true">
 										<path d="M8 2.3l4.2 1.6v3.3c0 2.6-1.7 4.5-4.2 5.3-2.5-.8-4.2-2.7-4.2-5.3V3.9L8 2.3z" />
 									</svg>
-									<span class="ellipsis">{{ approvalModeLabel }}</span>
+									<span class="ellipsis">{{ isAgent ? agentToolLabel : approvalModeLabel }}</span>
 									<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
 								</button>
 								<div v-if="menu === 'approval'" class="menu approval-menu" @click.stop>
+									<template v-if="isAgent">
+										<div class="menu-label">本轮 · {{ agentToolLabel }}</div>
+										<p class="agent-tool-hint">明确要求操作才会启用工具。也可以用「请使用工具，」或「只聊天，」开头，指定这一轮的方式。</p>
+									</template>
 									<div class="menu-label">审批权限</div>
 									<button
 										v-for="mode in APPROVAL_MODES"
@@ -6076,32 +7377,56 @@ onBeforeUnmount(() => {
 									</button>
 								</div>
 							</div>
-							<p v-if="usageLine && statsVisible" class="composer-stats" :title="usageDetail" :aria-label="usageDetail">
+							<p v-if="!isAgent && usageLine && statsVisible" class="composer-stats" :title="usageDetail" :aria-label="usageDetail">
 								<span class="ellipsis">{{ usageLine }}</span>
 							</p>
 						</div>
 
 						<div class="foot-right">
+							<button v-if="isAgent && !agentCall.active" type="button" class="composer-plus"
+								:disabled="!online || !agentConfig || compacting" title="开始语音对话" aria-label="开始语音对话"
+								@click="startAgentCall">
+								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 7v2m3-5v8m3-10v12m3-10v8m3-5v2"/></svg>
+							</button>
+							<button
+								type="button"
+								v-if="!isAgent"
+								class="composer-plus voice-mic"
+								:class="{ recording: voice.state === 'starting' || voice.state === 'listening', busy: voice.state === 'stopping' }"
+								:disabled="compacting || voice.state === 'stopping'"
+								:title="voice.state === 'idle' ? '语音输入：点击开始，Esc 取消' : '停止语音输入'"
+								:aria-label="voice.state === 'idle' ? 'Start voice input' : 'Stop voice input'"
+								:aria-pressed="voice.state !== 'idle'"
+								@click="toggleVoice"
+							>
+								<svg v-if="voice.state === 'starting' || voice.state === 'listening'" viewBox="0 0 16 16" aria-hidden="true">
+									<rect x="5" y="5" width="6" height="6" rx="1.2" />
+								</svg>
+								<svg v-else viewBox="0 0 16 16" aria-hidden="true">
+									<rect x="6" y="2.2" width="4" height="7.2" rx="2" />
+									<path d="M3.8 7.6a4.2 4.2 0 0 0 8.4 0M8 11.8v2M5.8 13.8h4.4" />
+								</svg>
+							</button>
 							<button type="button" class="composer-plus" title="Attach files" aria-label="Attach files" @click="fileInput?.click()">
 								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
 							</button>
 							<button
 								type="button"
 								class="send"
-								:disabled="compacting || ((Boolean(editing) || preparing) && !streaming)"
-								:class="{ stop: streaming, ready: !editing && (text.trim().length > 0 || attachments.length > 0 || files.length > 0) && !streaming && !compacting }"
+								:disabled="compacting || ((Boolean(editing) || preparing) && !composerStopsTask)"
+								:class="{ stop: composerStopsTask, ready: !editing && (text.trim().length > 0 || attachments.length > 0 || files.length > 0) && !composerStopsTask && !compacting }"
 								:title="
 									editing
 										? 'Finish the prompt you are editing first'
 										: preparing
 											? 'Preparing the attachments…'
-											: streaming
+											: composerStopsTask
 												? 'Stop'
-												: 'Send'
+												: isAgent && streaming ? '加入队列' : 'Send'
 								"
-								@click="streaming ? abort() : send()"
+								@click="composerStopsTask ? abort() : send()"
 							>
-								<svg v-if="streaming" viewBox="0 0 16 16" aria-hidden="true">
+								<svg v-if="composerStopsTask" viewBox="0 0 16 16" aria-hidden="true">
 									<rect x="4" y="4" width="8" height="8" rx="1.5" />
 								</svg>
 								<svg v-else viewBox="0 0 16 16" aria-hidden="true">
@@ -6233,6 +7558,10 @@ onBeforeUnmount(() => {
 							</svg>
 							<svg v-else-if="tab.icon === 'chat'" viewBox="0 0 16 16" aria-hidden="true">
 								<path d="M3 3.5h10v6H7l-3 2.5v-2.5H3z" />
+							</svg>
+							<svg v-else-if="tab.icon === 'mic'" viewBox="0 0 16 16" aria-hidden="true">
+								<rect x="6" y="2.2" width="4" height="7.2" rx="2" />
+								<path d="M3.8 7.6a4.2 4.2 0 0 0 8.4 0M8 11.8v2M5.8 13.8h4.4" />
 							</svg>
 							<svg v-else-if="tab.icon === 'cube'" viewBox="0 0 16 16" aria-hidden="true">
 								<path d="M8 2.2l5 2.8v6L8 13.8l-5-2.8v-6z" />
@@ -6416,14 +7745,17 @@ onBeforeUnmount(() => {
 							<div class="settings-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">Command explanations</span>
-									<span class="settings-row-desc">Background runs write a short sentence before each tool call, instead of running it silently.</span>
+									<span class="settings-row-desc">
+										{{ isAgent ? "普通对话不使用工具。明确提出操作后，Agent 才可使用工具，语音只汇报关键进展和结果。" : "Background runs write a short sentence before each tool call, instead of running it silently." }}
+									</span>
 								</div>
 								<button
 									type="button"
 									class="settings-switch"
-									:class="{ on: appSettings.explainCommands }"
+									:class="{ on: !isAgent && appSettings.explainCommands }"
+									:disabled="isAgent"
 									role="switch"
-									:aria-checked="appSettings.explainCommands"
+									:aria-checked="!isAgent && appSettings.explainCommands"
 									@click="appSettings.explainCommands = !appSettings.explainCommands"
 								>
 									<span></span>
@@ -6450,6 +7782,225 @@ onBeforeUnmount(() => {
 							</button>
 						</div>
 					</div>
+					</section>
+
+					<section v-else-if="settingsTab === 'voice'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>Voice</h1>
+								<p>Streaming speech-to-text for the composer. The endpoint is stored on the bridge in <code>~/.nife/webui/asr.json</code>.</p>
+							</div>
+						</header>
+
+						<p v-if="voiceConfig.fromEnv" class="settings-form-status">
+							Currently overridden by <code>NIFE_WEBUI_ASR_URL</code>: <code>{{ voiceConfig.effectiveUrl }}</code>
+						</p>
+
+						<div class="settings-form" data-settings-label="Voice input">
+							<div class="settings-form-grid">
+								<label class="settings-field">
+									<span>Protocol</span>
+									<select v-model="voiceConfig.protocol">
+										<option v-for="option in VOICE_PROTOCOLS" :key="option.value" :value="option.value">{{ option.label }}</option>
+									</select>
+								</label>
+								<label class="settings-field">
+									<span>Language <em>optional, e.g. zh / en / auto</em></span>
+									<input v-model.trim="voiceConfig.language" spellcheck="false" placeholder="auto" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>Endpoint URL</span>
+									<input v-model.trim="voiceConfig.url" spellcheck="false" :placeholder="voiceEndpointPlaceholder" />
+								</label>
+								<label class="settings-field">
+									<span>Model <em>realtime / OpenAI-compatible only</em></span>
+									<input v-model.trim="voiceConfig.model" spellcheck="false" placeholder="whisper-1 / gpt-4o-transcribe" />
+								</label>
+								<label class="settings-field">
+									<span>API key <em>{{ voiceConfig.hasKey ? "saved — leave blank to keep" : "optional" }}</em></span>
+									<input v-model="voiceConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… or $ENV_VAR" />
+								</label>
+							</div>
+							<p v-if="voiceConfigError" class="settings-form-status bad">{{ voiceConfigError }}</p>
+							<p v-else-if="voiceTestMessage" class="settings-form-status" :class="{ bad: voiceTestBad }">{{ voiceTestMessage }}</p>
+							<div class="settings-form-actions">
+								<button type="button" class="settings-btn primary" :disabled="voiceConfigBusy" @click="saveVoiceSettings()">Save</button>
+								<button type="button" class="settings-btn" :disabled="voiceConfigBusy || voiceTestBusy" @click="testVoiceConnection()">
+									{{ voiceTestBusy ? "Testing…" : "Test" }}
+								</button>
+								<button v-if="voiceConfig.hasKey" type="button" class="settings-btn ghost" :disabled="voiceConfigBusy" @click="clearVoiceKey()">
+									Remove key
+								</button>
+							</div>
+						</div>
+
+						<div class="settings-form tts-form" data-settings-label="Text-to-speech">
+							<div class="settings-section-head">
+								<h2 class="settings-form-title">Text-to-speech (TTS)</h2>
+							</div>
+							<p class="settings-form-status">
+								Standard OpenAI-compatible <code>POST /v1/audio/speech</code>. Agent 模式用它朗读回答，未配置时显示文字。
+							</p>
+							<div class="settings-form-grid">
+								<label class="settings-field settings-span-2">
+									<span>Endpoint URL</span>
+									<input v-model.trim="ttsConfig.url" spellcheck="false" placeholder="http://127.0.0.1:8081/v1/audio/speech" />
+								</label>
+								<label class="settings-field">
+									<span>Model</span>
+									<input v-model.trim="ttsConfig.model" spellcheck="false" placeholder="tts-1" />
+								</label>
+								<label class="settings-field">
+									<span>Voice</span>
+									<input v-model.trim="ttsConfig.voice" spellcheck="false" placeholder="alloy" />
+								</label>
+								<label class="settings-field">
+									<span>Format</span>
+									<select v-model="ttsConfig.format">
+										<option v-for="format in TTS_FORMATS" :key="format" :value="format">{{ format }}</option>
+									</select>
+								</label>
+								<label class="settings-field">
+									<span>Speed <em>0.25 – 4</em></span>
+									<input v-model.number="ttsConfig.speed" type="number" min="0.25" max="4" step="0.05" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>API key <em>{{ ttsConfig.hasKey ? "saved — leave blank to keep" : "optional" }}</em></span>
+									<input v-model="ttsConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… or $ENV_VAR" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>
+										Reference audio <em>optional — URL or local path for voice cloning</em>
+										<template v-if="ttsConfig.referenceAudio">
+											· {{ ttsConfig.referenceReady ? "uploaded ✓" : "will upload on first use" }}
+										</template>
+									</span>
+									<input v-model.trim="ttsConfig.referenceAudio" spellcheck="false" placeholder="https://…/clone.wav or ~/voice/ref.wav" />
+								</label>
+								<label class="settings-field settings-span-2">
+									<span>Reference text <em>what the reference audio says (optional)</em></span>
+									<textarea v-model="ttsConfig.referenceText" rows="2" spellcheck="false" placeholder="Okay. Yeah. I resent you. …"></textarea>
+								</label>
+							</div>
+							<div class="settings-row tts-switch-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">x_vector_only_mode</span>
+									<span class="settings-row-desc">Sent as <code>audio_options.x_vector_only_mode</code> with the uploaded reference (Qwen3-TTS style cloning).</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: ttsConfig.xVectorOnlyMode }"
+									role="switch"
+									:aria-checked="ttsConfig.xVectorOnlyMode"
+									@click="ttsConfig.xVectorOnlyMode = !ttsConfig.xVectorOnlyMode"
+								>
+									<span></span>
+								</button>
+							</div>
+							<p v-if="ttsConfig.fromEnv" class="settings-form-status">
+								Overridden by <code>NIFE_WEBUI_TTS_URL</code>: <code>{{ ttsConfig.effectiveUrl }}</code>
+							</p>
+							<p v-if="ttsConfigError" class="settings-form-status bad">{{ ttsConfigError }}</p>
+							<p v-else-if="ttsTestMessage" class="settings-form-status" :class="{ bad: ttsTestBad }">{{ ttsTestMessage }}</p>
+							<div class="settings-form-actions">
+								<button type="button" class="settings-btn primary" :disabled="ttsConfigBusy" @click="saveTtsSettings()">Save</button>
+								<button type="button" class="settings-btn" :disabled="ttsConfigBusy || ttsTestBusy" @click="testTtsConnection()">
+									{{ ttsTestBusy ? "Testing…" : "Test & play" }}
+								</button>
+								<button v-if="ttsConfig.hasKey" type="button" class="settings-btn ghost" :disabled="ttsConfigBusy" @click="clearTtsKey()">
+									Remove key
+								</button>
+								<button v-if="ttsConfig.referenceReady" type="button" class="settings-btn ghost" :disabled="ttsConfigBusy" @click="clearTtsReference()">
+									Reset reference
+								</button>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Speak replies">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">Speak replies in Agent mode</span>
+									<span class="settings-row-desc">朗读回复和关键进展。也可以用通话界面顶部的朗读开关。</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: appSettings.ttsEnabled }"
+									role="switch"
+									:aria-checked="appSettings.ttsEnabled"
+									@click="toggleTtsEnabled"
+								>
+									<span></span>
+								</button>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Agent voice">
+							<div class="settings-section-head"><h2>Agent voice</h2></div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">语音打断（barge-in）</span>
+									<span class="settings-row-desc">检测到疑似人声后，会用已配置的语音识别服务确认。与朗读内容不同的话才会打断播放，后台任务继续执行。关闭后仍可手动接话。</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: appSettings.voiceBargeIn }"
+									role="switch"
+									:aria-checked="appSettings.voiceBargeIn"
+									@click="appSettings.voiceBargeIn = !appSettings.voiceBargeIn"
+								>
+									<span></span>
+								</button>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">停顿后发送等待</span>
+									<span class="settings-row-desc">说完后这么久没有新的语音/识别结果才自动发送，避免思考停顿被当成说完。默认 1.5s。</span>
+								</div>
+								<div class="settings-segmented">
+									<button
+										v-for="option in [{ v: 1500, l: '1.5s' }, { v: 2500, l: '2.5s' }, { v: 4000, l: '4s' }, { v: 6000, l: '6s' }]"
+										:key="option.v"
+										type="button"
+										:class="{ on: appSettings.voiceSendDelay === option.v }"
+										@click="appSettings.voiceSendDelay = option.v"
+									>
+										{{ option.l }}
+									</button>
+								</div>
+							</div>
+						</div>
+
+						<div class="settings-section" data-settings-label="Voice protocol examples">
+							<div class="settings-section-head"><h2>Endpoint examples</h2></div>
+							<div class="voice-help">
+								<p>
+									<strong>llama.cpp (GGUF streaming):</strong>
+									<code>llama-server -m model.gguf --mmproj mmproj.gguf --port 8081</code>, then use
+									<code>ws://127.0.0.1:8081/v1/realtime?intent=transcription</code> with <em>Realtime</em>.
+									Streaming audio models (Voxtral Realtime, LFM3-Audio live ASR) write text while they listen.
+								</p>
+								<p>
+									<strong>whisper.cpp (GGUF/GGML Whisper):</strong>
+									<code>whisper-server -m ggml-large-v3-turbo.bin --port 8080</code>, then use
+									<code>http://127.0.0.1:8080/inference</code> with <em>Whisper HTTP</em>; the bridge runs VAD
+									segmentation and rolling partials to give a streaming experience.
+								</p>
+								<p>
+									<strong>Custom streaming service:</strong> use <em>Streaming WebSocket</em>. Send binary PCM16 mono frames,
+									answer with JSON <code>{"type":"partial","text":"…"}</code> and <code>{"type":"final","text":"…"}</code>.
+								</p>
+								<p>
+									<strong>TTS (OpenAI-compatible):</strong> <code>https://host/v1/audio/speech</code> works with llama.cpp
+									<code>llama-server</code>, Unsloth audio backends, OpenAI, Kokoro and other OpenAI-compatible speech servers.
+									When a reference audio is set, the bridge uploads it once to <code>POST /api/inference/audio/inputs</code> on
+									that host, caches the returned <code>input_id</code> in <code>tts.json</code>, and sends
+									<code>reference</code> + <code>reference_text</code> + <code>audio_options.x_vector_only_mode</code> on synthesis.
+								</p>
+							</div>
+						</div>
 					</section>
 
 					<section v-else-if="settingsTab === 'devices'" class="settings-panel">
