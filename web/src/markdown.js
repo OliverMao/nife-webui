@@ -3,7 +3,20 @@
 // Deliberately no dependency except KaTeX: math is a syntax no hand-written renderer gets right,
 // and nested lists and reference links are still out of scope.
 
-import katex from "katex";
+import { shallowRef } from "vue";
+
+// Most sessions never use math. Keep the parser, stylesheet and fonts off the
+// initial path, then invalidate rendered formulas once the module is available.
+export const mathRenderer = shallowRef(null);
+let loading;
+export function loadMath() {
+	loading ??= import("./math.js").then(module => {
+		mathRenderer.value = module.default;
+	}).catch(() => {
+		loading = undefined; // a later message can retry after the network recovers
+	});
+	return loading;
+}
 
 const PLACEHOLDER = "\u0000";
 
@@ -26,6 +39,11 @@ const MATH_CACHE_MAX = 512;
 function mathHtml(tex, display) {
 	const body = String(tex).trim();
 	if (!body) return "";
+	const katex = mathRenderer.value;
+	if (!katex) {
+		void loadMath();
+		return `<code>${escapeHtml(body)}</code>`;
+	}
 	const key = `${display ? "d" : "i"}:${body}`;
 	const cached = mathCache.get(key);
 	if (cached !== undefined) return cached;
@@ -42,7 +60,7 @@ function mathHtml(tex, display) {
 	} catch {
 		html = `<code>${escapeHtml(body)}</code>`;
 	}
-	if (mathCache.size >= MATH_CACHE_MAX) mathCache.clear();
+	if (mathCache.size >= MATH_CACHE_MAX) mathCache.delete(mathCache.keys().next().value);
 	mathCache.set(key, html);
 	return html;
 }
@@ -78,7 +96,7 @@ function inline(text) {
 		return `${PLACEHOLDER}${stash.length - 1}${PLACEHOLDER}`;
 	};
 
-	let work = String(text);
+	let work = String(text).replace(/[\u0000\u0001]/g, "\uFFFD");
 	// images, inline code and <autolinks> are stashed before escaping so their markup survives
 	work = work.replace(/`([^`\n]+)`/g, (_, code) => keep(`<code>${escapeHtml(code)}</code>`));
 	work = work.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_, alt, url) =>
@@ -94,12 +112,13 @@ function inline(text) {
 	work = work.replace(/\\\(([\s\S]+?)\\\)/g, (_, tex) => keep(mathHtml(tex, false)));
 	work = work.replace(/(?<![\\$])\$(?![\s$])([^$\n]+?)(?<![\s\\])\$(?![\d$])/g, (_, tex) => keep(mathHtml(tex, false)));
 
-	let out = emphasis(escapeHtml(work));
-	out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, url) => {
-		if (!/^https?:\/\//i.test(url)) return `${label} (${url})`;
-		return `<a href="${url}" target="_blank" rel="noreferrer noopener">${label}</a>`;
+	// Escape a destination separately. Inline HTML (including stashed code and
+	// math) must never be interpolated into an attribute.
+	work = work.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
+		if (!/^https?:\/\//i.test(url) || url.includes(PLACEHOLDER)) return `${label} (${url})`;
+		return keep(`<a href="${escapeHtml(url)}" target="_blank" rel="noreferrer noopener">`) + label + keep("</a>");
 	});
-
+	const out = emphasis(escapeHtml(work));
 	return out.replace(new RegExp(`${PLACEHOLDER}(\\d+)${PLACEHOLDER}`, "g"), (_, index) => stash[Number(index)]);
 }
 
@@ -179,17 +198,18 @@ export function renderMarkdown(source) {
 
 	for (let i = 0; i < lines.length; i += 1) {
 		const line = lines[i];
-		const fence = line.match(/^\s*(?:```|~~~)(\S*)\s*$/);
+		const fence = line.match(/^\s*(`{3,}|~{3,})[ \t]*(\S*)[^\n]*$/);
 		if (fence) {
 			flushParagraph();
 			flushList();
 			const body = [];
 			i += 1;
-			while (i < lines.length && !/^\s*(?:```|~~~)\s*$/.test(lines[i])) {
+			const close = new RegExp(`^\\s*${fence[1][0]}{${fence[1].length},}\\s*$`);
+			while (i < lines.length && !close.test(lines[i])) {
 				body.push(lines[i]);
 				i += 1;
 			}
-			html.push(codeBlock(fence[1], body.join("\n")));
+			html.push(codeBlock(fence[2], body.join("\n")));
 			continue;
 		}
 
@@ -230,6 +250,7 @@ export function renderMarkdown(source) {
 			while (true) {
 				const at = tail.indexOf(closer);
 				if (at >= 0) {
+					if (tail.slice(at + closer.length).trim()) break;
 					collected += `${collected ? "\n" : ""}${tail.slice(0, at)}`;
 					closed = true;
 					break;

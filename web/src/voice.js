@@ -93,10 +93,20 @@ export async function startCapture({ sampleRate, onChunk, onLevel }) {
 	}
 	let context;
 	try {
-		context = new Ctor({ sampleRate });
-	} catch {
-		context = new Ctor();
+		try {
+			context = new Ctor({ sampleRate });
+		} catch {
+			context = new Ctor();
+		}
+		return await connectCapture(stream, context, sampleRate, onChunk, onLevel);
+	} catch (error) {
+		for (const track of stream.getTracks()) track.stop();
+		await context?.close().catch(() => {});
+		throw error;
 	}
+}
+
+async function connectCapture(stream, context, sampleRate, onChunk, onLevel) {
 	try {
 		await context.resume?.();
 	} catch {
@@ -187,8 +197,9 @@ export async function startCapture({ sampleRate, onChunk, onLevel }) {
 		};
 		source.connect(node);
 		node.connect(sink);
+	} finally {
+		if (workletUrl) URL.revokeObjectURL(workletUrl);
 	}
-	if (workletUrl) URL.revokeObjectURL(workletUrl);
 
 	return {
 		sampleRate: context.sampleRate,
@@ -248,6 +259,7 @@ export class VoiceClient {
 		this.aborted = false;
 		this.stopPromise = null;
 		this.eventErrors = 0;
+		this.upload = new AbortController();
 		this.lastError = "";
 		this.doneResolve = null;
 		this.donePromise = new Promise((resolve) => {
@@ -271,6 +283,15 @@ export class VoiceClient {
 	async start(bufferedCapture = null) {
 		this.capture = bufferedCapture;
 		this.setState("starting");
+		try {
+			await this.begin(bufferedCapture);
+		} catch (error) {
+			await this.cancel();
+			throw error;
+		}
+	}
+
+	async begin(bufferedCapture) {
 		let response;
 		try {
 			response = await fetch(api("asr/start"), {
@@ -305,8 +326,8 @@ export class VoiceClient {
 			void this.remote("cancel");
 			return;
 		}
-		this.openEvents();
 		try {
+			this.openEvents();
 			const handlers = {
 				sampleRate: this.sampleRate,
 				onChunk: (bytes) => this.sendChunk(bytes),
@@ -328,12 +349,6 @@ export class VoiceClient {
 				this.capture = await startCapture(handlers);
 			}
 		} catch (error) {
-			this.aborted = true;
-			await bufferedCapture?.stop();
-			this.closeEvents();
-			void this.remote("cancel");
-			this.closed = true;
-			this.setState("idle");
 			throw error instanceof VoiceError ? error : new VoiceError(error?.message || "could not open the microphone");
 		}
 		if (this.aborted || this.closed) {
@@ -354,6 +369,7 @@ export class VoiceClient {
 		const events = new EventSource(url);
 		this.events = events;
 		events.onmessage = (event) => {
+			if (this.events !== events) return;
 			let payload;
 			try {
 				payload = JSON.parse(event.data);
@@ -364,8 +380,9 @@ export class VoiceClient {
 		};
 		events.onerror = () => {
 			if (this.closed || this.state === "idle" || !this.events) return;
+			if (this.events !== events) return;
 			this.eventErrors += 1;
-			if (this.eventErrors >= 5) {
+			if (events.readyState === 2 || this.eventErrors >= 5) {
 				// EventSource retries forever against a 404; stop it once the stream is clearly gone.
 				this.reportError("lost the ASR event stream");
 				this.closeEvents();
@@ -375,7 +392,7 @@ export class VoiceClient {
 	}
 
 	dispatch(payload) {
-		if (this.closed || !payload) return;
+		if (this.closed || this.aborted || !payload) return;
 		this.eventErrors = 0;
 		switch (payload.type) {
 			case "partial":
@@ -390,7 +407,7 @@ export class VoiceClient {
 				if (this.state === "listening") void this.stop().catch(() => {});
 				break;
 			case "done":
-				this.finishEvents();
+				this.finishEvents(true);
 				// A server that ends on its own should release the microphone too, not leave it hot.
 				if (this.state === "listening" || this.state === "starting") void this.stop().catch(() => {});
 				break;
@@ -402,16 +419,20 @@ export class VoiceClient {
 	sendChunk(bytes) {
 		if (this.aborted || this.closed) return;
 		this.queue = this.queue.then(async () => {
-			if (this.aborted || this.closed) return;
+			if (this.aborted || this.closed || this.upload.signal.aborted) return;
 			try {
 				const response = await fetch(api(`asr/audio?id=${encodeURIComponent(this.id)}`), {
 					method: "POST",
 					headers: { "content-type": "application/octet-stream" },
 					body: bytes,
+					signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]),
 				});
 				if (response.status === 404) throw new Error("ASR session expired");
 				if (!response.ok) throw new Error(`ASR audio rejected (${response.status})`);
 			} catch (error) {
+				if (this.aborted || this.upload.signal.aborted) return;
+				this.upload.abort();
+				this.finishEvents();
 				this.reportError(error instanceof Error ? error.message : "could not send audio");
 				void this.stop().catch(() => {});
 			}
@@ -427,7 +448,7 @@ export class VoiceClient {
 		}
 	}
 
-	finishEvents() {
+	finishEvents(confirmed = false) {
 		if (this.events) {
 			try {
 				this.events.close();
@@ -436,7 +457,7 @@ export class VoiceClient {
 			}
 			this.events = null;
 		}
-		this.doneResolve?.();
+		this.doneResolve?.(confirmed);
 	}
 
 	closeEvents() {
@@ -445,6 +466,11 @@ export class VoiceClient {
 
 	async stop() {
 		if (this.stopPromise) return this.stopPromise;
+		if (this.state === "starting") {
+			await this.cancel();
+			this.handlers.onClosed?.({ confirmed: false });
+			return;
+		}
 		this.stopPromise = (async () => {
 			if (this.closed) return;
 			this.setState("stopping");
@@ -466,7 +492,7 @@ export class VoiceClient {
 			void this.remote("stop");
 			let timer;
 			const confirmed = await Promise.race([
-				this.donePromise.then(() => true),
+				this.donePromise,
 				new Promise(resolve => { timer = setTimeout(() => resolve(false), 6000); }),
 			]);
 			clearTimeout(timer);
@@ -481,6 +507,7 @@ export class VoiceClient {
 	async cancel() {
 		if (this.closed) return;
 		this.aborted = true;
+		this.upload.abort();
 		try {
 			await this.capture?.stop();
 		} catch {

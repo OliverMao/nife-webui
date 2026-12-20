@@ -16,7 +16,7 @@ let following = true;
 function tick() {
 	frame = 0;
 	const node = el.value;
-	if (!node || !following) return;
+	if (!node || !props.open || !following) return;
 	const target = node.scrollHeight - node.clientHeight;
 	if (target <= 0) return;
 	const delta = target - node.scrollTop;
@@ -39,7 +39,7 @@ watch(
 	() => props.live.thinking,
 	() => {
 		// collapsed by default: the body has no layout until the row is open
-		if (!el.value || frame) return;
+		if (!props.open || !el.value || frame) return;
 		frame = requestAnimationFrame(tick);
 	},
 	{ flush: "post" },
@@ -61,5 +61,5 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-	<div ref="el" class="think-body streaming" @scroll.passive="onScroll">{{ live.thinking }}</div>
+	<div v-if="open" ref="el" class="think-body streaming" @scroll.passive="onScroll">{{ live.thinking }}</div>
 </template>

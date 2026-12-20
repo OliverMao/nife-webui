@@ -16,24 +16,24 @@ export const sessionSid = () => sid;
 export const sessionFile = () => sessionPath;
 export const setSessionSid = (value, file) => {
 	sid = typeof value === "string" && value ? value : "host";
-	if (typeof file === "string") sessionPath = file;
+	sessionPath = typeof file === "string" ? file : "";
 	if (sid === "host") sessionStorage.removeItem("nife-webui.sid");
 	else sessionStorage.setItem("nife-webui.sid", sid);
 	if (sessionPath) sessionStorage.setItem("nife-webui.sid-path", sessionPath);
 	else sessionStorage.removeItem("nife-webui.sid-path");
 };
 
-export const api = (path) =>
-	`${base}/api/${path}${path.includes("?") ? "&" : "?"}t=${encodeURIComponent(token)}&sid=${encodeURIComponent(sid)}`;
+export const api = (path, target = sid) =>
+	`${base}/api/${path}${path.includes("?") ? "&" : "?"}t=${encodeURIComponent(token)}&sid=${encodeURIComponent(target)}`;
 
 /**
  * Bytes -> a file in nife's temp upload dir. XHR instead of fetch so a chip can show progress.
  * Shared by the composer and the inline prompt editor, which both accept dropped files.
  */
-export function uploadFile(file, onProgress) {
+export function uploadFile(file, onProgress, sid) {
 	return new Promise((resolve, reject) => {
 		const request = new XMLHttpRequest();
-		request.open("POST", api("upload"));
+		request.open("POST", api("upload", sid));
 		request.setRequestHeader("x-file-name", encodeURIComponent(file.name || "file"));
 		request.upload.onprogress = (event) => {
 			if (event.lengthComputable) onProgress(event.loaded / event.total);

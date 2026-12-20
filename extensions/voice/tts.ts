@@ -17,9 +17,10 @@
  * NIFE_WEBUI_TTS_API_KEY), NIFE_WEBUI_TTS_MODEL, NIFE_WEBUI_TTS_VOICE, NIFE_WEBUI_TTS_FORMAT,
  * NIFE_WEBUI_TTS_SPEED, NIFE_WEBUI_TTS_REFERENCE_AUDIO, NIFE_WEBUI_TTS_REFERENCE_TEXT.
  */
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { updateConfig } from "../config/store.ts";
 import { homedir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { extname, join } from "node:path";
 
 export interface StoredTtsConfig {
 	url: string;
@@ -100,8 +101,14 @@ export async function loadTtsConfig(file: string): Promise<StoredTtsConfig> {
 	}
 }
 
-export async function saveTtsConfig(file: string, input: Record<string, unknown>): Promise<StoredTtsConfig> {
-	const current = await loadTtsConfig(file);
+export function saveTtsConfig(file: string, input: Record<string, unknown>, source?: StoredTtsConfig): Promise<StoredTtsConfig> {
+	return updateConfig(file, loadTtsConfig, current => mergeTtsConfig(current, input, source));
+}
+
+function mergeTtsConfig(current: StoredTtsConfig, input: Record<string, unknown>, source?: StoredTtsConfig): StoredTtsConfig {
+	// A slow upload must not overwrite a different reference selected in Settings.
+	if (source && (current.url !== source.url || current.apiKey !== source.apiKey ||
+		current.referenceAudio !== source.referenceAudio)) return current;
 	const next: StoredTtsConfig = { ...current };
 	if ("url" in input) {
 		const url = textValue(input.url);
@@ -122,20 +129,16 @@ export async function saveTtsConfig(file: string, input: Record<string, unknown>
 		if (speed === undefined) throw new Error("speed must be a number between 0.25 and 4");
 		next.speed = speed;
 	}
-	let referenceChanged = false;
+	let referenceChanged = current.url !== next.url || current.apiKey !== next.apiKey;
 	if ("referenceAudio" in input) {
 		const referenceAudio = textValue(input.referenceAudio, 2000);
 		// A different reference has a different server input_id; forget the cached one.
-		referenceChanged = referenceAudio !== next.referenceAudio;
-		if (referenceChanged) {
-			next.referenceInputId = "";
-			next.referenceExpiresAt = "";
-		}
+		referenceChanged ||= referenceAudio !== next.referenceAudio;
 		next.referenceAudio = referenceAudio;
 	}
 	if ("referenceText" in input) next.referenceText = textValue(input.referenceText, 4000);
 	if ("xVectorOnlyMode" in input) next.xVectorOnlyMode = input.xVectorOnlyMode !== false;
-	if (input.clearReferenceInput === true) {
+	if (referenceChanged || input.clearReferenceInput === true) {
 		next.referenceInputId = "";
 		next.referenceExpiresAt = "";
 	}
@@ -146,10 +149,6 @@ export async function saveTtsConfig(file: string, input: Record<string, unknown>
 	if ("referenceExpiresAt" in input && !referenceChanged) {
 		next.referenceExpiresAt = textValue(input.referenceExpiresAt, 64);
 	}
-	await mkdir(dirname(file), { recursive: true });
-	const temporary = `${file}.${process.pid}.tmp`;
-	await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-	await rename(temporary, file);
 	return next;
 }
 
@@ -166,9 +165,12 @@ export function resolveTtsConfig(stored: StoredTtsConfig): StoredTtsConfig {
 	const envVoice = envValue("NIFE_WEBUI_TTS_VOICE");
 	const envReferenceAudio = envValue("NIFE_WEBUI_TTS_REFERENCE_AUDIO");
 	const referenceAudio = envReferenceAudio || stored.referenceAudio;
+	const url = envValue("NIFE_WEBUI_TTS_URL") || stored.url;
+	const apiKey = envValue("NIFE_WEBUI_TTS_KEY", "NIFE_WEBUI_TTS_API_KEY") || stored.apiKey;
+	const sameProvider = url === stored.url && apiKey === stored.apiKey;
 	return {
-		url: envValue("NIFE_WEBUI_TTS_URL") || stored.url,
-		apiKey: envValue("NIFE_WEBUI_TTS_KEY", "NIFE_WEBUI_TTS_API_KEY") || stored.apiKey,
+		url,
+		apiKey,
 		model: envModel || stored.model,
 		voice: envVoice || stored.voice,
 		format: normalizeFormat(envValue("NIFE_WEBUI_TTS_FORMAT")) || stored.format || DEFAULT_CONFIG.format,
@@ -177,8 +179,8 @@ export function resolveTtsConfig(stored: StoredTtsConfig): StoredTtsConfig {
 		referenceText: envValue("NIFE_WEBUI_TTS_REFERENCE_TEXT") || stored.referenceText,
 		xVectorOnlyMode: stored.xVectorOnlyMode,
 		// A cached id only matches the audio it was uploaded from and must not be expired.
-		referenceInputId: referenceIdUsable(stored, referenceAudio),
-		referenceExpiresAt: referenceAudio === stored.referenceAudio ? stored.referenceExpiresAt : "",
+		referenceInputId: sameProvider ? referenceIdUsable(stored, referenceAudio) : "",
+		referenceExpiresAt: sameProvider && referenceAudio === stored.referenceAudio ? stored.referenceExpiresAt : "",
 	};
 }
 

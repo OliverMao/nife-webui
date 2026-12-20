@@ -245,6 +245,60 @@ test("recognition errors close the call and release the microphone", t => {
 	assert.deepEqual(errors, ["offline"]);
 });
 
+test("a failed microphone setup stops all tracks and closes its audio context", async t => {
+	const { startCapture } = await import("../web/src/voice.js");
+	const stop = t.mock.fn();
+	const close = t.mock.fn(async () => {});
+	const oldWindow = globalThis.window;
+	const oldMedia = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+	t.after(() => {
+		if (oldMedia) Object.defineProperty(navigator, "mediaDevices", oldMedia);
+		else delete navigator.mediaDevices;
+		if (oldWindow === undefined) delete globalThis.window;
+		else globalThis.window = oldWindow;
+	});
+	Object.defineProperty(navigator, "mediaDevices", {
+		value: { getUserMedia: async () => ({ getTracks: () => [{ stop }, { stop }] }) },
+		configurable: true,
+	});
+	globalThis.window = { AudioContext: class {
+		close = close;
+		createMediaStreamSource() { throw new Error("source unavailable"); }
+	} };
+	await assert.rejects(startCapture({ sampleRate: 16000 }), /source unavailable/);
+	assert.equal(stop.mock.callCount(), 2);
+	assert.equal(close.mock.callCount(), 1);
+});
+
+test("a failed ASR negotiation releases buffered audio", async t => {
+	const { VoiceClient } = await import("../web/src/voice.js");
+	const stop = t.mock.fn();
+	t.mock.method(globalThis, "fetch", async () => new Response("offline", { status: 503 }));
+	const client = new VoiceClient();
+	await assert.rejects(client.start({ stop }), /offline/);
+	assert.equal(stop.mock.callCount(), 1);
+	assert.equal(client.state, "idle");
+});
+
+test("stopping during ASR startup cancels a late session without submitting speech", async t => {
+	const { VoiceClient } = await import("../web/src/voice.js");
+	const start = Promise.withResolvers();
+	const calls = [];
+	t.mock.method(globalThis, "fetch", async url => {
+		calls.push(url.split("?")[0].split("/").pop());
+		return calls.length === 1 ? start.promise : new Response("ok");
+	});
+	const results = [];
+	const client = new VoiceClient({ onClosed: result => results.push(result) });
+	const opening = client.start({ stop() {}, connect() { assert.fail("cancelled capture connected"); } });
+	await client.stop();
+	start.resolve(Response.json({ id: "late" }));
+	await opening;
+	assert.deepEqual(calls, ["start", "cancel"]);
+	assert.deepEqual(results, [{ confirmed: false }]);
+	assert.equal(client.state, "idle");
+});
+
 test("VoiceClient hands buffered 16 kHz speech to a 24 kHz bridge and waits for final text", async t => {
 	const { VoiceClient } = await import("../web/src/voice.js");
 	const requests = [];

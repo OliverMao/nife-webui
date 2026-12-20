@@ -18,9 +18,9 @@
  * (16 kHz, 24 kHz when talking to OpenAI Realtime, or whatever `/v1/realtime` asked for).
  */
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
+import { updateConfig } from "../config/store.ts";
 import type { ServerResponse } from "node:http";
-import { dirname } from "node:path";
 
 export type AsrProtocol = "auto" | "ws" | "realtime" | "whisper";
 export type ResolvedAsrProtocol = "ws" | "realtime" | "whisper";
@@ -88,8 +88,11 @@ export async function loadAsrConfig(file: string): Promise<StoredAsrConfig> {
 	}
 }
 
-export async function saveAsrConfig(file: string, input: Record<string, unknown>): Promise<StoredAsrConfig> {
-	const current = await loadAsrConfig(file);
+export function saveAsrConfig(file: string, input: Record<string, unknown>): Promise<StoredAsrConfig> {
+	return updateConfig(file, loadAsrConfig, current => mergeAsrConfig(current, input));
+}
+
+function mergeAsrConfig(current: StoredAsrConfig, input: Record<string, unknown>): StoredAsrConfig {
 	const next: StoredAsrConfig = { ...current };
 	if ("url" in input) {
 		const url = textValue(input.url);
@@ -107,10 +110,6 @@ export async function saveAsrConfig(file: string, input: Record<string, unknown>
 	if (input.clearKey === true) next.apiKey = "";
 	if ("model" in input) next.model = textValue(input.model, 200);
 	if ("language" in input) next.language = textValue(input.language, 32);
-	await mkdir(dirname(file), { recursive: true });
-	const temporary = `${file}.${process.pid}.tmp`;
-	await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-	await rename(temporary, file);
 	return next;
 }
 
@@ -215,6 +214,8 @@ export abstract class AsrSession {
 	/** Called once when the session ends, used by the bridge to drop it from its map. */
 	onDispose: (() => void) | undefined;
 	private events: AsrEvent[] = [];
+	private sequence = 0;
+	private stopPromise?: Promise<void>;
 	private client: ServerResponse | null = null;
 	private ping: ReturnType<typeof setInterval> | undefined;
 	private detachTimer: ReturnType<typeof setTimeout> | undefined;
@@ -222,6 +223,9 @@ export abstract class AsrSession {
 
 	constructor(sampleRate: number) {
 		this.id = randomBytes(8).toString("hex");
+		// A tab may disappear between POST /start and the first SSE connection.
+		this.detachTimer = setTimeout(() => this.cancel(), 15_000);
+		this.detachTimer.unref?.();
 		this.sampleRate = sampleRate;
 	}
 
@@ -230,7 +234,8 @@ export abstract class AsrSession {
 	}
 
 	/** Attach the browser's EventSource to this session; buffered events replay first. */
-	attach(res: ServerResponse): void {
+	attach(res: ServerResponse, lastEventId = 0): void {
+		clearInterval(this.ping);
 		if (this.client && this.client !== res) {
 			try {
 				this.client.end();
@@ -245,7 +250,11 @@ export abstract class AsrSession {
 		res.writeHead(200, { ...SSE_HEADERS });
 		res.flushHeaders?.();
 		this.client = res;
-		for (const event of this.events) this.write(event);
+		let id = this.sequence - this.events.length;
+		for (const event of this.events) {
+			id++;
+			if (id > lastEventId) this.write(event, id);
+		}
 		if (this.ended) {
 			try {
 				res.end();
@@ -285,7 +294,7 @@ export abstract class AsrSession {
 
 	stop(): Promise<void> {
 		if (this.ended) return Promise.resolve();
-		return this.onStop().catch((error: unknown) => {
+		return this.stopPromise ??= this.onStop().catch((error: unknown) => {
 			this.fail(error instanceof Error ? error.message : "ASR stop failed");
 		});
 	}
@@ -322,14 +331,14 @@ export abstract class AsrSession {
 		if (this.ended) return;
 		this.events.push(event);
 		if (this.events.length > 500) this.events.splice(0, this.events.length - 500);
-		this.write(event);
+		this.write(event, ++this.sequence);
 	}
 
-	private write(event: AsrEvent): void {
+	private write(event: AsrEvent, id: number): void {
 		const res = this.client;
 		if (!res || res.writableEnded) return;
 		try {
-			res.write(`data: ${JSON.stringify(event)}\n\n`);
+			res.write(`id: ${id}\ndata: ${JSON.stringify(event)}\n\n`);
 		} catch {
 			// client vanished; the close handler cleans up
 		}

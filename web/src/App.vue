@@ -4,9 +4,11 @@ import EffortSlider from "./EffortSlider.vue";
 import LiveMessage from "./LiveMessage.vue";
 import LiveThinking from "./LiveThinking.vue";
 import MessageEdit from "./MessageEdit.vue";
+import ImageSettings from "./ImageSettings.vue";
 import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
 import { api, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
+import { createConversations, observeAbort, sendHead } from "./conversations.js";
 import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
 import { formatBytes } from "./files.js";
@@ -41,7 +43,7 @@ const messages = shallowRef([]);
 const loadedFrom = ref(0);
 const live = ref(null); // { text, thinking } for the message currently streaming
 const streaming = ref(false);
-const online = ref(true);
+const online = ref(false);
 const state = ref({ name: "", sessionId: "", cwd: "", model: null, thinkingLevel: "" });
 
 /**
@@ -54,7 +56,14 @@ const coldHint = computed(() => {
 	const slots = Math.max(0, Number(state.value.maxSlots ?? 5) - Number(state.value.slots ?? 0));
 	return `后台已经有 ${slots} 个对话在运行，停一个后才能在这里发送（阅读不受影响）`;
 });
-const text = ref("");
+const conversations = createConversations();
+const { active, field } = conversations;
+const text = field("text");
+const switching = ref(false);
+const connectionError = ref("");
+let transcriptVersion = 0;
+let stateRequest = 0;
+let metaRequest = 0;
 // Voice input: microphone capture + streaming ASR, inserted at the composer caret. The visible
 // interim text lives inside the textarea as a replaceable span (`voiceSpan`), so the input box is
 // the one place the transcript appears.
@@ -70,7 +79,23 @@ const voiceClient = shallowRef(null);
 let voiceSpan = null; // { start, text } of the text this recording inserted into the textarea
 let voiceTimer = 0;
 let voiceStartedAt = 0;
-const dialog = ref(null);
+const dialogs = ref([]);
+const dialog = computed(() => dialogs.value[0]);
+const answering = ref(false);
+const dialogError = ref("");
+const dialogCard = ref(null);
+let returnFocus;
+watch(() => dialog.value?.id, async id => {
+	dialogText.value = dialog.value?.prefill ?? "";
+	dialogError.value = "";
+	if (id && !returnFocus) returnFocus = document.activeElement;
+	await nextTick();
+	if (id) dialogCard.value?.querySelector("input,textarea,button")?.focus();
+	else {
+		returnFocus?.focus();
+		returnFocus = null;
+	}
+});
 const dialogText = ref("");
 const transcript = ref(null);
 const transcriptBody = ref(null);
@@ -97,6 +122,9 @@ const privateMode = computed(() => isPrivateSession.value);
 const searchOpen = ref(false);
 const searchQuery = ref("");
 const searchInput = ref(null);
+const searchBody = ref(null);
+const searchIndex = ref(0);
+let beforeSearch;
 const searchResults = ref([]);
 const searchBusy = ref(false);
 const searchError = ref("");
@@ -316,7 +344,7 @@ const groupMenu = ref(null);
 // New session: the project choice lives in the composer instead of a modal, because it is part of
 // the prompt the user is about to type. `freshSession` marks the empty session the page just made,
 // so the chip disappears with the first message - nife fixes a session's cwd at that point.
-const freshSession = ref(false);
+const freshSession = field("fresh");
 const workspaceMenu = ref(false);
 const newCwd = ref("");
 const newBusy = ref(false);
@@ -365,16 +393,16 @@ const pinnedRows = ref([]);
 const selecting = ref(false);
 const selectedPaths = ref([]);
 // Manual context compaction in flight (the bridge also reports automatic ones).
-const compacting = ref(false);
+const compacting = field("compacting");
 // UI task queue: sent one at a time, only after the previous turn settled. Paused on session
 // switches and on Stop, because those are deliberate interruptions.
-const queue = ref([]);
-const queuePaused = ref(false);
+const queue = field("queue");
+const queuePaused = field("paused");
 let queueSeq = 0;
-const draining = ref(false);
+const draining = computed(() => active.value.sending !== null);
 // Set between a successful POST and the agent_start/agent_settled that follows it, so a second
 // send cannot slip out while the just-started turn is not visible as streaming yet.
-const turnPending = ref(false);
+const turnPending = field("pending");
 const menu = ref(null);
 const modelQuery = ref("");
 const thinkingDraft = ref(null);
@@ -409,7 +437,7 @@ const DEFAULT_SETTINGS = {
 	sendKey: "enter",
 	showStats: "always",
 	autoScroll: true,
-	explainCommands: false,
+	explainCommands: true,
 	ttsEnabled: true,
 	voiceBargeIn: true,
 	voiceSendDelay: 1500,
@@ -435,6 +463,7 @@ function readStoredSettings() {
 const appSettings = reactive(readStoredSettings());
 const settingsOpen = ref(false);
 const settingsTab = ref("general");
+const imageSettings = ref(null);
 const updateBusy = ref(false);
 const codemodeBusy = ref(false);
 let updateNotified = false;
@@ -448,20 +477,21 @@ const APPROVAL_MODES = [
 	{ value: "strict", label: "严格审批", desc: "每次操作都需要你确认。" },
 ];
 const ACCENTS = [
-	{ value: "#6b8fe8", label: "Blue" },
-	{ value: "#17b88b", label: "Mint" },
-	{ value: "#c084fc", label: "Violet" },
-	{ value: "#f59e0b", label: "Amber" },
-	{ value: "#f2777a", label: "Coral" },
-	{ value: "#9a9da3", label: "Graphite" },
+	{ value: "#6b8fe8", label: "蓝色" },
+	{ value: "#17b88b", label: "薄荷" },
+	{ value: "#c084fc", label: "紫罗兰" },
+	{ value: "#f59e0b", label: "琥珀" },
+	{ value: "#f2777a", label: "珊瑚" },
+	{ value: "#9a9da3", label: "石墨灰" },
 ];
 const settingsTabs = [
-	{ id: "general", label: "General", group: "", icon: "gear", keywords: "appearance theme accent density font motion" },
-	{ id: "chat", label: "Chat", group: "", icon: "chat", keywords: "composer send shortcut scroll stats" },
-	{ id: "voice", label: "Voice", group: "", icon: "mic", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key tts text to speech synthesis audio voice" },
-	{ id: "models", label: "Models", group: "Workspace", icon: "cube", keywords: "providers endpoints api keys catalog models.json" },
-	{ id: "devices", label: "Devices", group: "Workspace", icon: "terminal", keywords: "ssh remote hosts server" },
-	{ id: "about", label: "About", group: "", icon: "info", keywords: "version paths machine build" },
+	{ id: "general", label: "通用", group: "", icon: "gear", keywords: "appearance theme accent density font motion 外观 主题 强调色 密度 动效" },
+	{ id: "chat", label: "对话", group: "", icon: "chat", keywords: "composer send shortcut scroll stats 输入框 发送 快捷键 滚动 统计" },
+	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key tts text to speech synthesis audio voice 语音 输入 识别 麦克风 转写 接口 模型 语言 密钥 朗读 合成" },
+	{ id: "images", label: "图像生成", group: "", icon: "image" },
+	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
+	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
+	{ id: "about", label: "关于", group: "", icon: "info", keywords: "version paths machine build 版本 路径 机器 构建" },
 ];
 const settingsNavGroups = computed(() => {
 	const groups = [];
@@ -477,24 +507,25 @@ const settingsNavGroups = computed(() => {
 });
 const settingsTabLabel = (id) => settingsTabs.find((tab) => tab.id === id)?.label ?? id;
 const SETTINGS_INDEX = [
-	{ tab: "general", label: "Theme", keywords: "dark light system appearance color" },
-	{ tab: "general", label: "Accent color", keywords: "color highlight" },
-	{ tab: "general", label: "Density", keywords: "compact comfortable spacing" },
-	{ tab: "general", label: "Reduce motion", keywords: "animation accessibility" },
-	{ tab: "chat", label: "Send shortcut", keywords: "enter ctrl enter keyboard" },
-	{ tab: "chat", label: "Auto-scroll", keywords: "scroll follow transcript" },
-	{ tab: "chat", label: "Command explanations", keywords: "worker tool call command explain narration" },
-	{ tab: "chat", label: "Usage stats", keywords: "tokens context cache hit rate price cost messages tools" },
-	{ tab: "voice", label: "Agent voice", keywords: "barge in interrupt voice interruption silence delay send after pause" },
-	{ tab: "voice", label: "Voice input", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key" },
-	{ tab: "voice", label: "Text-to-speech", keywords: "tts text to speech synthesis audio voice speed format" },
-	{ tab: "models", label: "Add model", keywords: "new model create" },
-	{ tab: "models", label: "Add provider", keywords: "new provider endpoint" },
-	{ tab: "models", label: "models.json", keywords: "path file reload" },
-	{ tab: "devices", label: "Add SSH device", keywords: "new device host" },
-	{ tab: "devices", label: "SSH devices", keywords: "remote hosts keys password" },
-	{ tab: "about", label: "Version", keywords: "build release" },
-	{ tab: "about", label: "Paths", keywords: "models.json sessions agent directory" },
+	{ tab: "general", label: "主题", keywords: "theme dark light system appearance color 深色 浅色 系统 外观 颜色" },
+	{ tab: "general", label: "强调色", keywords: "accent color highlight 颜色 高亮" },
+	{ tab: "general", label: "界面密度", keywords: "density compact comfortable spacing 紧凑 舒适 间距" },
+	{ tab: "general", label: "减少动态效果", keywords: "motion animation accessibility 动效 动画 无障碍" },
+	{ tab: "chat", label: "发送快捷键", keywords: "send shortcut enter ctrl enter keyboard 回车 快捷键" },
+	{ tab: "chat", label: "自动滚动", keywords: "auto scroll follow transcript 滚动 跟随" },
+	{ tab: "chat", label: "命令说明", keywords: "command explanations worker tool call explain narration 工具 调用 说明" },
+	{ tab: "chat", label: "用量统计", keywords: "usage stats tokens context cache hit rate price cost 用量 token 上下文 缓存 花费" },
+	{ tab: "voice", label: "Agent 语音", keywords: "agent voice barge in interrupt voice interruption silence delay send after pause 打断 停顿 延迟" },
+	{ tab: "voice", label: "语音输入", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key 识别 麦克风 转写 接口 模型 语言 密钥" },
+	{ tab: "voice", label: "文字转语音", keywords: "text to speech tts synthesis audio voice speed format 合成 音色 速度 格式" },
+	{ tab: "images", label: "图像生成", keywords: "图片生成 生成图片 生成图像 生图 绘图 画图 图像模型 默认尺寸 接口地址 密钥 image generation image_gen image-gen.json images api key endpoint model size" },
+	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
+	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
+	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
+	{ tab: "devices", label: "添加 SSH 设备", action: "add-device", keywords: "new device host ssh 新建 主机" },
+	{ tab: "devices", label: "SSH 设备", keywords: "ssh devices remote hosts keys password 远程 主机 密钥 密码" },
+	{ tab: "about", label: "版本", keywords: "version build release 构建 发布" },
+	{ tab: "about", label: "路径", keywords: "paths models.json sessions agent directory 目录 会话" },
 ];
 const settingsSearchRows = computed(() => {
 	const rows = [...SETTINGS_INDEX];
@@ -572,10 +603,10 @@ applyAppSettings();
  * localStorage; this form edits it through /api/asr/config.
  */
 const VOICE_PROTOCOLS = [
-	{ value: "auto", label: "Auto (from URL)" },
-	{ value: "ws", label: "Streaming WebSocket (simple JSON)" },
-	{ value: "realtime", label: "Realtime (OpenAI / llama.cpp)" },
-	{ value: "whisper", label: "Whisper HTTP (whisper.cpp / GGUF)" },
+	{ value: "auto", label: "自动（根据地址判断）" },
+	{ value: "ws", label: "流式 WebSocket（简单 JSON）" },
+	{ value: "realtime", label: "Realtime（OpenAI / llama.cpp）" },
+	{ value: "whisper", label: "Whisper HTTP（whisper.cpp / GGUF）" },
 ];
 const voiceConfig = reactive({
 	url: "",
@@ -868,7 +899,7 @@ async function openSettings(tab = "general") {
 }
 
 function closeSettings() {
-	if (modelManagerBusy.value) return;
+	if (modelManagerBusy.value || imageSettings.value?.allowLeave() === false) return;
 	if (modelForm.value && modelFormDirty.value && !window.confirm("Discard unsaved changes?")) return;
 	settingsOpen.value = false;
 	settingsTab.value = "general";
@@ -881,6 +912,7 @@ function closeSettings() {
 }
 
 async function switchSettingsTab(tab) {
+	if (tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (tab === "models" && !modelManager.value) await openModelManager();
 	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
@@ -891,6 +923,7 @@ async function switchSettingsTab(tab) {
 }
 
 async function openSettingsResult(row) {
+	if (row.tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	settingsQuery.value = "";
 	if (row.tab === "models" && modelForm.value) {
 		cancelModelForm();
@@ -905,15 +938,15 @@ async function openSettingsResult(row) {
 	}
 	settingsTab.value = row.tab;
 	await nextTick();
-	if (row.label === "Add model") {
+	if (row.action === "add-model") {
 		startCreateModel();
 		return;
 	}
-	if (row.label === "Add provider") {
+	if (row.action === "add-provider") {
 		startCreateProvider();
 		return;
 	}
-	if (row.label === "Add SSH device") {
+	if (row.action === "add-device") {
 		startDeviceForm();
 		return;
 	}
@@ -1568,6 +1601,9 @@ function toolSpeechLabel(name) {
 }
 
 const composerStopsTask = computed(() => streaming.value && !isAgent.value);
+const hasDraft = computed(() => !!text.value.trim() || attachments.value.length > 0 || files.value.length > 0);
+const canSend = computed(() => hasDraft.value && online.value && !connectionError.value && !!state.value.sessionId &&
+	!switching.value && !newBusy.value && !privateBusy.value && !compacting.value && !editing.value && !preparing.value && !movingBranch.value);
 const agentBusy = computed(() => streaming.value || compacting.value || draining.value || turnPending.value ||
 	ttsState.playing || queue.value.length > 0);
 const agentVoice = createAgentVoice(agentCall, {
@@ -1581,7 +1617,7 @@ const agentVoice = createAgentVoice(agentCall, {
 	error: message => showNotice("语音输入：" + message),
 	async submit(phrase) {
 		// An utterance never submits a pending keyboard draft or attachments.
-		if (!online.value) throw new Error("连接中断，恢复后可发送这句话");
+		if (!online.value || connectionError.value || switching.value) throw new Error("连接中断，恢复后可发送这句话");
 		const item = { id: ++queueSeq, text: phrase, images: [], files: [], error: "" };
 		const problem = queueProblem(queue.value, item);
 		if (problem || editing.value || movingBranch.value || (queuePaused.value && queue.value.length)) {
@@ -1952,6 +1988,7 @@ const rowTrimmed = (row) =>
 async function ensureSteps(row) {
 	const key = rowKey(row);
 	if (!rowTrimmed(row) || stepsLoaded.has(key) || stepsLoading.has(key)) return;
+	const version = transcriptVersion;
 	stepsLoading.add(key);
 	stepsFailed.delete(key);
 	const first = row.steps[0]?.index ?? 0;
@@ -1959,26 +1996,25 @@ async function ensureSteps(row) {
 	try {
 		const response = await fetch(api(`steps?from=${first}&to=${last}`));
 		if (!response.ok) throw new Error(`steps ${response.status}`);
-		mergeSteps(await response.json());
+		const page = await response.json();
+		if (version !== transcriptVersion) return;
+		mergeSteps(page);
 		stepsLoaded.add(key);
 	} catch {
-		stepsFailed.add(key);
+		if (version === transcriptVersion) stepsFailed.add(key);
 	} finally {
-		stepsLoading.delete(key);
+		if (version === transcriptVersion) stepsLoading.delete(key);
 	}
 }
 
 /** Replace the trimmed messages with the real ones, by absolute index. */
 function mergeSteps(page) {
-	const byIndex = new Map((page.messages ?? []).map((message, offset) => [page.from + offset, message]));
-	let changed = false;
-	for (let position = 0; position < messages.value.length; position += 1) {
-		const full = byIndex.get(loadedFrom.value + position);
-		if (!full) continue;
-		messages.value[position] = full;
-		changed = true;
+	const entries = page.messages ?? [];
+	for (let i = 0; i < entries.length; i++) {
+		const position = page.from + i - loadedFrom.value;
+		if (position >= 0 && position < messages.value.length) messages.value[position] = entries[i];
 	}
-	if (changed) triggerRef(messages);
+	if (entries.length) triggerRef(messages);
 }
 
 function onRowToggle(row, event) {
@@ -2124,11 +2160,13 @@ const hasOlder = computed(() => loadedFrom.value > 0);
  */
 async function loadOlder() {
 	if (loadingOlder || loadedFrom.value === 0) return 0;
+	const version = transcriptVersion;
 	loadingOlder = true;
 	try {
 		const response = await fetch(api(`messages?before=${loadedFrom.value}`));
 		if (!response.ok) return 0;
 		const page = await response.json();
+		if (version !== transcriptVersion) return 0;
 		const older = page.messages ?? [];
 		const before = rows.value.length;
 		messages.value = [...older, ...messages.value];
@@ -2149,8 +2187,11 @@ async function loadOlder() {
 			lastScrollTop = el.scrollTop;
 		}
 		return added;
+	} catch {
+		if (version === transcriptVersion) showNotice("无法加载更早的消息，请重试");
+		return 0;
 	} finally {
-		loadingOlder = false;
+		if (version === transcriptVersion) loadingOlder = false;
 	}
 }
 
@@ -2447,9 +2488,10 @@ const approvalDesc = computed(
 const cacheHitRate = computed(() => {
 	const stats = state.value.stats;
 	if (!stats) return null;
-	const prompt = stats.input + stats.cacheRead + stats.cacheWrite;
-	if (prompt <= 0 || (stats.cacheRead <= 0 && stats.cacheWrite <= 0)) return null;
-	return Math.round((stats.cacheRead / prompt) * 100);
+	const { input = 0, cacheRead = 0, cacheWrite = 0 } = stats;
+	const prompt = input + cacheRead + cacheWrite;
+	if (!Number.isFinite(prompt) || prompt <= 0 || (cacheRead <= 0 && cacheWrite <= 0)) return null;
+	return Math.round((cacheRead / prompt) * 100);
 });
 
 const usageLine = computed(() => {
@@ -2473,7 +2515,7 @@ const usageDetail = computed(() => {
 	const stats = state.value.stats;
 	const usage = state.value.usage;
 	const parts = [];
-	if (stats) parts.push(`${stats.messages} msgs`, `${stats.toolCalls} tools`);
+	if (stats) parts.push(`${stats.messages ?? 0} msgs`, `${stats.toolCalls ?? 0} tools`);
 	if (usage?.contextWindow) {
 		parts.push(
 			usage.percent != null
@@ -2636,7 +2678,7 @@ function follow(force = false) {
 	followFrame = requestAnimationFrame(() => {
 		followFrame = 0;
 		const el = transcript.value;
-		if (!el || !stick.value) return;
+		if (!el || !stick.value || editing.value) return;
 		// Manual scroll: a live turn must not drag the reader back down. Sending and the Latest button
 		// pass force so those explicit actions still land on the tail.
 		if (!force && !appSettings.autoScroll && streaming.value) {
@@ -2662,7 +2704,18 @@ function scrollToBottom() {
 
 /** Enter sends by default; Ctrl/Cmd+Enter is the alternative. IME composition must finish first. */
 function onComposerKeydown(event) {
-	if (event.key !== "Enter" || event.altKey || event.isComposing) return;
+	if (event.key === "ArrowUp" && !event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey &&
+		!event.isComposing && event.keyCode !== 229 && !text.value && !hasDraft.value && !editing.value && voice.state === "idle") {
+		const latest = items.value.findLast(item => item.kind === "user");
+		if (latest) {
+			event.preventDefault();
+			const index = rowByMessage.value.get(latest.index);
+			if (index !== undefined) void jumpToRow(index);
+			openEdit(latest);
+		}
+		return;
+	}
+	if (event.key !== "Enter" || event.altKey || event.isComposing || event.keyCode === 229) return;
 	const modifier = event.ctrlKey || event.metaKey;
 	const sendWithModifier = appSettings.sendKey === "ctrl-enter";
 	if (sendWithModifier ? !modifier : modifier || event.shiftKey) return;
@@ -2673,10 +2726,15 @@ function onComposerKeydown(event) {
 /** Compact the session context; the bridge resolves with the outcome of the compaction model call. */
 async function compactContext() {
 	if (compacting.value) return;
+	const owner = active.value;
 	// the ring is the progress indicator from here on, so the menu has no job left
 	menu.value = null;
 	compacting.value = true;
 	const result = await postDetailed("compact", {});
+	if (owner !== active.value) {
+		owner.compacting = false;
+		return;
+	}
 	if (!result.ok) {
 		compacting.value = false;
 		// Every failure is reported: the ring drops back within a frame when nothing changed, so a
@@ -2686,7 +2744,8 @@ async function compactContext() {
 	}
 	// no toast on success: the transcript already gains its "Context compacted" row
 	await loadState();
-	compacting.value = false;
+	owner.compacting = false;
+	if (owner !== active.value) return;
 	queuePaused.value = false;
 	void drain();
 }
@@ -2713,6 +2772,7 @@ function scheduleFlush() {
 }
 
 function applyDelta(delta) {
+	if (!delta) return;
 	if (delta.type === "text_delta") pendingText += delta.delta;
 	else if (delta.type === "thinking_delta") pendingThinking += delta.delta;
 	else if (delta.type === "error") pendingText += `\n${delta.error?.errorMessage ?? "request failed"}`;
@@ -2721,33 +2781,19 @@ function applyDelta(delta) {
 }
 
 function push(message) {
-	// a prompt can arrive before the bridge knows which entry it was written to (see entry_id)
-	const stamped =
-		message?.role === "user" && !message.entryId && orphanEntryIds.length > 0
-			? { ...message, entryId: orphanEntryIds.shift() }
-			: message;
-	messages.value.push(stamped);
+	messages.value.push(message);
 	triggerRef(messages);
 }
 
-/**
- * Which session entry a prompt landed in, announced by the bridge right after nife persists it. The
- * two can arrive in either order (the message, then its id; the id, then the message), so whichever
- * is late fills the gap: the id is stamped on the newest prompt that still has none.
- */
-const orphanEntryIds = [];
-
-function stampEntryId(entryId) {
-	if (typeof entryId !== "string" || !entryId) return;
-	for (let index = messages.value.length - 1; index >= 0; index -= 1) {
-		const message = messages.value[index];
-		if (message.role !== "user" || message.entryId) continue;
-		messages.value = messages.value.map((entry, position) =>
-			position === index ? { ...entry, entryId } : entry,
-		);
-		return;
-	}
-	orphanEntryIds.push(entryId);
+// An ID belongs only to its own bubble. Never carry one over to the next
+// prompt if an event arrives twice or a snapshot already included it.
+function stampEntryId({ entryId, promptKey }) {
+	if (!entryId || !promptKey) return;
+	const index = messages.value.findLastIndex(message => message.role === "user" && message.promptKey === promptKey);
+	if (index < 0 || messages.value[index].entryId) return;
+	messages.value[index] = { ...messages.value[index], entryId };
+	if (editing.value?.promptKey === promptKey) editing.value.entryId = entryId;
+	triggerRef(messages);
 }
 
 /** Sidebar rows of every project that is loaded, so a status event can patch them in place. */
@@ -2783,7 +2829,7 @@ function sweepFinishedRunningRows() {
 		}
 	}
 	if (!expired) return;
-	const kept = runningRows.value.filter((row) => row.running || !row.done || finishedRunning.has(row.path));
+	const kept = runningRows.value.filter((row) => row.private || row.running || !row.done || finishedRunning.has(row.path));
 	if (kept.length !== runningRows.value.length) runningRows.value = kept;
 }
 
@@ -2826,6 +2872,10 @@ function trackRunning(payload) {
 		row.finishedAt = finishedRunning.get(path);
 	} else {
 		finishedRunning.delete(path);
+		if (row.private) {
+			runningRows.value = [row, ...runningRows.value.filter((entry) => entry.path !== path)];
+			return;
+		}
 		if (!existing) return;
 		runningRows.value = runningRows.value.filter((entry) => entry.path !== path);
 		return;
@@ -2838,8 +2888,6 @@ function trackRunning(payload) {
 function patchSessionRow(path, patch) {
 	if (!path) return;
 	if ("running" in patch) rememberStatus(path, patch.running, patch.done);
-	const found = sessions.value.find((session) => session.path === path);
-	if (found) Object.assign(found, patch);
 	for (const rows of Object.values(sessionsByProject.value)) {
 		for (const session of rows) if (session.path === path) Object.assign(session, patch);
 	}
@@ -2876,6 +2924,32 @@ function fromOtherSession(payload) {
 }
 
 function handle(payload) {
+	if (payload.type === "private_closed") {
+		const current = sessionSid() === payload.sid;
+		conversations.forget(payload.sid);
+		runningRows.value = runningRows.value.filter(row => row.sid !== payload.sid);
+		finishedRunning.delete(payload.path);
+		liveStatus.delete(payload.path);
+		if (current && !privateBusy.value) {
+			showNotice("这个隐私对话已结束，本地未保存会话文件");
+			void openDestination({ sid: "host" });
+		}
+		return;
+	}
+	if (payload.type === "compaction_end") {
+		const parked = conversations.parked(payload.private ? payload.sid : payload.path);
+		if (parked) parked.compacting = false;
+	}
+	if (payload.type === "agent_settled") {
+		const parked = conversations.parked(payload.private ? payload.sid : payload.path);
+		if (parked) {
+			parked.pending = false;
+			if (payload.aborted) {
+				observeAbort(parked, payload.lastAbortId);
+				parked.paused = parked.queue.length > 0;
+			}
+		}
+	}
 	trackRunning(payload);
 	if (fromOtherSession(payload)) return;
 	switch (payload.type) {
@@ -2938,6 +3012,7 @@ function handle(payload) {
 		}
 		case "agent_start":
 			streaming.value = true;
+			turnPending.value = false;
 			agentSteps.value = [];
 			ttsSkipTurn = skipPendingSpeech || (agentCall.active && ["starting", "listening"].includes(agentCall.phase));
 			skipPendingSpeech = false;
@@ -2954,8 +3029,8 @@ function handle(payload) {
 			// The bridge reports every abort, including Escape in the terminal: a stopped turn must
 			// not be followed by the next queued task without the user asking for it. An empty queue
 			// has nothing to hold, so it stays unpaused and the strip stays away.
+			observeAbort(active.value, payload.lastAbortId);
 			queuePaused.value = payload.aborted && queue.value.length > 0;
-			clearQueuedErrors();
 			ttsFlushBuffer();
 			for (const step of agentSteps.value) {
 				if (step.status === "running") step.status = "stopped";
@@ -2970,17 +3045,18 @@ function handle(payload) {
 		case "session_info_changed":
 			state.value.name = payload.name;
 			break;
+		case "notice":
+			if (payload.text) showNotice(payload.text);
+			break;
+		case "worker_error":
+			showNotice(payload.error || "后台会话发生错误");
+			break;
 		case "state_changed":
-			loadState();
+			void refreshMeta();
 			break;
 		case "mode_changed": {
 			const next = normalizeMode(payload.mode);
-			if (next !== mode.value && (attachments.value.length > 0 || files.value.length > 0)) {
-				attachments.value = [];
-				files.value = [];
-				showNotice("attachments cleared after switching workspace");
-			}
-			mode.value = next;
+			if (next !== mode.value && !syncing) void loadState();
 			modeMenu.value = false;
 			break;
 		}
@@ -3007,6 +3083,7 @@ function handle(payload) {
 			break;
 		case "session_start":
 		case "session_switch":
+			if (payload.type === "session_switch" && payload.sid) break;
 			if (isAgent.value) resetAgent();
 			workspaceMenu.value = false;
 			// a queued task belongs to the conversation it was typed in
@@ -3016,14 +3093,13 @@ function handle(payload) {
 			}
 			// the prompt being edited belongs to the session that just went away
 			cancelEdit();
-			loadState();
-			loadGroups({ reveal: true });
+			void loadState().then(ok => ok && loadGroups({ reveal: true }));
 			break;
 		case "sessions_changed":
 			loadGroups({ refresh: true });
 			break;
 		case "entry_id":
-			stampEntryId(payload.entryId);
+			stampEntryId(payload);
 			break;
 		case "session_tree":
 			// the leaf moved. The tab that moved it reloads on its own, in order with the prompt it is
@@ -3042,65 +3118,139 @@ function handle(payload) {
 			// click. Refresh before releasing the sweep so the ring animates straight to the new
 			// percentage instead of dropping to the stale one first.
 			queuePaused.value = false;
-			loadState()
-				.catch(() => {})
-				.finally(() => {
-					compacting.value = false;
-					void drain();
-				});
+			void finishCompaction(active.value);
+			break;
+		case "dialogs":
+			dialogs.value = payload.dialogs ?? [];
+			break;
+		case "dialog_closed":
+			dialogs.value = dialogs.value.filter(request => request.id !== payload.id);
 			break;
 		case "dialog":
-			dialog.value = payload;
-			dialogText.value = payload.prefill ?? "";
+			if (!dialogs.value.some(request => request.id === payload.id)) dialogs.value.push(payload);
 			break;
 		default:
 			break;
 	}
 }
 
-function connect() {
-	source = new EventSource(api("events"));
-	let opened = false;
-	source.onopen = () => {
-		online.value = true;
-		// The stream reconnects on its own, and every status sent while it was down is gone: a turn
-		// that ended in the gap would keep its spinner forever. The first open needs nothing - the
-		// page has just loaded - but a reopen reads the truth again instead of waiting for a refresh.
-		if (opened) {
-			void loadGroups({ refresh: true });
-			void loadState().catch(() => {});
-		}
-		opened = true;
-	};
-	source.onerror = () => {
-		online.value = false;
-	};
-	source.onmessage = (event) => handle(JSON.parse(event.data));
+async function finishCompaction(owner) {
+	await loadState();
+	owner.compacting = false;
+	if (active.value === owner) void drain();
 }
 
-async function loadState() {
-	const runningClock = statusClock;
-	let response = await fetch(api("state"));
-	if (response.status === 404) {
-		// The background runtime behind this sid was evicted, the file was deleted, or the bridge
-		// restarted. Try the same conversation again; with no file left, fall back to the terminal's.
-		const path = state.value.sessionFile || sessionFile();
-		setSessionSid("host");
-		if (path) {
-			const reattach = await postDetailed("attach", { path });
-			if (reattach.ok) setSessionSid(reattach.data?.sid, path);
+// Subscribe before fetching the snapshot. Events that crossed it on the wire
+// are replayed only if the snapshot did not already contain them.
+const transcriptEvents = new Set(["message_start", "message_update", "message_end", "entry_id", "agent_start", "agent_settled"]);
+let snapshotId = 0;
+let syncing;
+let firstConnection = true;
+function connect() {
+	source?.close();
+	online.value = false;
+	source = new EventSource(api("events"));
+	const stream = source;
+	source.onopen = async () => {
+		if (source !== stream) return;
+		await loadState();
+	};
+	source.onerror = () => {
+		if (source !== stream) return;
+		online.value = false;
+		if (stream.readyState === EventSource.CLOSED) connectionError.value = "连接失败，请检查终端里的 /webui 链接和凭证";
+		else if (!state.value.sessionId) connectionError.value = "无法连接 Nife，正在重试";
+	};
+	source.onmessage = (event) => {
+		if (source !== stream) return;
+		const payload = JSON.parse(event.data);
+		const id = Number(event.lastEventId);
+		if (id && transcriptEvents.has(payload.type)) {
+			if (syncing && payload.sid === syncing.target) {
+				syncing.events.push({ id, payload });
+				return;
+			}
+			if (payload.sid === sessionSid() && id <= snapshotId) return;
 		}
-		response = await fetch(api("state"));
+		handle(payload);
+	};
+}
+
+// A newer snapshot (e.g. a terminal session switch) can supersede the one
+// requested by onopen. Whichever one commits first restores the connection.
+function snapshotReady() {
+	if (online.value || source?.readyState !== EventSource.OPEN) return;
+	online.value = true;
+	if (firstConnection) {
+		firstConnection = false;
+		void post("approval", { mode: appSettings.approvalMode });
+		noteServices(state.value.services);
+		setTimeout(() => { servicesReady = true; }, 3000);
+		void finishTunnelDisconnect();
+		if (!dialog.value && !searchOpen.value) inputEl.value?.focus();
 	}
-	if (!response.ok) throw new Error(`state ${response.status}`);
-	const loaded = await response.json();
-	// The tab remembers where it was: a reload keeps the conversation, and the sid survives only
-	// while this nife process does (a stale one falls back to the re-attach above).
-	if (isAgent.value && state.value.sessionId !== loaded.sessionId) resetAgent();
-	// A private conversation has no file: the remembered path must not survive into the next load,
-	// or a reload would try to re-attach to whatever session was open before it.
+	void loadGroups({ reveal: true, refresh: true });
+	void drain();
+}
+
+async function loadState(destination, moveDraft = false) {
+	if (switching.value && !destination) return false;
+	const request = ++stateRequest;
+	const runningClock = statusClock;
+	let target = destination?.sid || sessionSid();
+	const buffer = { target, events: syncing?.target === target ? syncing.events : [] };
+	syncing = buffer;
+	let loaded;
+	try {
+		let response = await fetch(api("state", target));
+		if (request !== stateRequest) return false;
+		if (response.status === 404 && !destination) {
+			const path = sessionFile();
+			if (path) {
+				const reattach = await postDetailed("attach", { path });
+				if (request !== stateRequest) return false;
+				target = reattach.ok ? reattach.data?.sid : "host";
+			} else {
+				conversations.forget(target);
+				target = "host";
+			}
+			if (target === "host") showNotice("原会话已结束，已返回终端会话");
+			buffer.target = target;
+			buffer.events.length = 0;
+			response = await fetch(api("state", target));
+		}
+		if (!response.ok) throw new Error(response.status === 401 ? "连接凭证已失效，请打开终端里最新的 /webui 链接" : `无法载入会话（${response.status}）`);
+		loaded = await response.json();
+		if (request !== stateRequest) return false;
+		if (loaded.sid !== target) throw new Error("会话已变化，请重试");
+	} catch (error) {
+		if (request !== stateRequest) return false;
+		if (!state.value.sessionId || !destination) connectionError.value = error.message;
+		else showNotice(error.message || "无法打开会话");
+		for (const { id, payload } of buffer.events) {
+			if (target !== sessionSid() || id > snapshotId) handle(payload);
+		}
+		return false;
+	} finally {
+		if (syncing === buffer) syncing = undefined;
+	}
+	connectionError.value = "";
+	metaRequest++;
+	transcriptVersion++;
+	loadingOlder = false;
+	if (state.value.sessionId !== loaded.sessionId || state.value.sid !== loaded.sid) {
+		if (voiceClient.value || voice.state !== "idle") cancelVoice(true);
+		if (isAgent.value) resetAgent();
+		cancelEdit();
+		closeViewer();
+		materialOpen.value = false;
+		nextTick(resize);
+	}
+	conversations.select(loaded, moveDraft);
+	observeAbort(active.value, loaded.lastAbortId);
 	setSessionSid(loaded.sid, loaded.private ? "" : loaded.sessionFile);
-	state.value = loaded;
+	const { messages: page, ...metadata } = loaded;
+	state.value = metadata;
 	// A status that arrived while the snapshot was in flight is newer than the snapshot's list.
 	if (statusClock === runningClock) {
 		runningRows.value = Array.isArray(loaded.runningSessions) ? loaded.runningSessions : [];
@@ -3122,32 +3272,36 @@ async function loadState() {
 	stepsLoaded.clear();
 	stepsLoading.clear();
 	stepsFailed.clear();
-	messages.value = loaded.messages ?? [];
-	triggerRef(messages);
-	// the snapshot carries every id itself: ids announced for messages that are no longer here are stale
-	orphanEntryIds.length = 0;
+	messages.value = page ?? [];
 	loadedFrom.value = loaded.loadedFrom ?? 0;
 	streaming.value = Boolean(loaded.streaming);
 	// A turn that is still running when the reader comes back: show what it has streamed so far.
 	live.value = loaded.live ? { text: loaded.live.text ?? "", thinking: loaded.live.thinking ?? "" } : null;
 	pendingText = "";
 	pendingThinking = "";
-	if (loaded.sessionFile) currentFile.value = loaded.sessionFile;
-	else if (loaded.private) currentFile.value = "";
+	currentFile.value = loaded.sessionFile || "";
 	turnPending.value = false;
 	openWindow();
 	scrollToBottom();
+	snapshotId = loaded.eventId ?? 0;
+	for (const { id, payload } of buffer.events) if (id > snapshotId) handle(payload);
+	snapshotReady();
+	return true;
 }
 
 /** Refreshes header fields only; reloading messages would fight the user's scroll. */
 async function refreshMeta() {
-	// meta=1 skips the transcript page: this runs on every event and only reads header fields
-	const response = await fetch(api("state?meta=1"));
-	if (!response.ok) return;
-	const loaded = await response.json();
-	state.value = { ...state.value, ...loaded, messages: state.value.messages };
-	mode.value = normalizeMode(loaded.mode);
-	syncTitle();
+	const request = ++metaRequest;
+	try {
+		const response = await fetch(api("state?meta=1"));
+		if (!response.ok) return;
+		const { messages: _, ...loaded } = await response.json();
+		if (request !== metaRequest || loaded.sid !== sessionSid() || loaded.sessionId !== state.value.sessionId) return;
+		state.value = { ...state.value, ...loaded };
+		syncTitle();
+	} catch {
+		// Reconnect refreshes the authoritative snapshot.
+	}
 }
 
 /**
@@ -3490,25 +3644,29 @@ const quickSpots = computed(() => {
 });
 
 /** One level of subdirectories; the empty path means home, the same rule the server applies. */
+let browseRequest = 0;
 async function loadBrowse(path) {
+	const request = ++browseRequest;
 	browseBusy.value = true;
 	browseError.value = "";
 	try {
 		const suffix = hostAlias.value ? `&host=${encodeURIComponent(hostAlias.value)}` : "";
 		const response = await fetch(api(`dirs?path=${encodeURIComponent(path ?? "")}${suffix}`));
 		if (!response.ok) {
-			browseError.value = (await response.text()).slice(0, 200) || "无法打开这个文件夹";
+			const message = (await response.text()).slice(0, 200);
+			if (request === browseRequest) browseError.value = message || "无法打开这个文件夹";
 			return;
 		}
 		const data = await response.json();
+		if (request !== browseRequest) return;
 		browseDir.value = data.path ?? "";
 		browseParent.value = data.parent ?? null;
 		browseHome.value = data.home || browseHome.value;
 		browseDirs.value = Array.isArray(data.dirs) ? data.dirs : [];
 	} catch {
-		browseError.value = "无法打开这个文件夹";
+		if (request === browseRequest) browseError.value = "无法打开这个文件夹";
 	} finally {
-		browseBusy.value = false;
+		if (request === browseRequest) browseBusy.value = false;
 	}
 }
 
@@ -3542,7 +3700,7 @@ const targetPath = computed(() => {
 /** A typed path that is not already one of the suggestions still deserves its own row. */
 const newPathRow = computed(() => Boolean(newCwd.value.trim()) && !typedPick.value);
 
-/** Same rule as the bridge (a tmp/temp segment): say it here before the session cannot be kept. */
+/** Temporary local projects are hidden from the recent-project list. */
 const targetIsTemp = computed(() =>
 	targetPath.value
 		.split(/[\\/]+/)
@@ -3594,7 +3752,6 @@ async function ensureGroup(key, force = false) {
 				...sessionsByProject.value,
 				[key]: withLiveStatus(Array.isArray(data.sessions) ? data.sessions : [], clock),
 			};
-			if (data.current) currentFile.value = data.current;
 		} catch {
 			// the group stays folded-empty; opening it again retries
 		} finally {
@@ -3657,14 +3814,16 @@ async function revealProject(cwd, device) {
 	await ensureGroup(key);
 }
 
+let groupRequest = 0;
 async function loadGroups(options = {}) {
+	const request = ++groupRequest;
 	const { refresh = false, reveal = false } = options;
-	const response = await fetch(api("groups"));
-	if (!response.ok) return;
-	const data = await response.json();
+	const response = await fetch(api("groups")).catch(() => null);
+	if (!response?.ok) return;
+	const data = await response.json().catch(() => null);
+	if (!data || request !== groupRequest || data.mode !== mode.value) return;
 	const next = Array.isArray(data.groups) ? data.groups : [];
 	groups.value = next;
-	if (data.currentFile) currentFile.value = data.currentFile;
 	void refreshPinnedRows();
 	if (groupsMode.value !== (data.mode || "work")) {
 		groupsMode.value = data.mode || "work";
@@ -3681,49 +3840,33 @@ async function loadGroups(options = {}) {
 	}
 	sessionsByProject.value = kept;
 	expandedProjects.value = expandedProjects.value.filter((key) => keys.has(key));
-	if (expandedProjects.value.length === 0) {
-		// Expand the current project when it has rows. An empty New Work, or a workspace whose
-		// conversations were just deleted, has no group at all: opening another project then would
-		// read as if the current one had moved there.
-		const active = next.find((group) => group.current)?.key;
-		if (active !== undefined) expandProject(active);
-	}
-	if (reveal) {
-		const active = next.find((group) => group.current)?.key;
-		if (active !== undefined) {
-			expandProject(active);
-			await ensureGroup(active, true);
-		}
-	}
-	if (refresh) {
-		const loaded = Object.keys(sessionsByProject.value);
-		await Promise.all(loaded.map((key) => ensureGroup(key, true)));
-	} else if (expandedProjects.value.length > 0) {
-		const first = expandedProjects.value[0];
-		if (keys.has(first)) await ensureGroup(first);
-	}
+	const current = next.find(group => group.current)?.key;
+	if (current !== undefined && (reveal || !expandedProjects.value.length)) expandProject(current);
+	const required = new Set(refresh ? Object.keys(kept) : []);
+	if (reveal && current !== undefined) required.add(current);
+	const first = expandedProjects.value[0];
+	if (first !== undefined && !groupLoaded(first)) required.add(first);
+	await Promise.all([...required].map(key => ensureGroup(key, true)));
 }
 
-/** One section per project; rows arrive from ensureGroup when the section is opened. */
 /** The pinned conversations, as one always-open group at the top of the list. */
 const PINNED_KEY = "__pinned__";
 
 const sessionGroups = computed(() => {
 	const pinned = new Set(pinnedPaths.value);
-	// How many of a group's conversations are in the pinned section: they are still counted there,
-	// not in the group - and a group that only held pinned ones must not linger as "0 / No sessions".
-	const pinnedIn = (group) =>
-		pinnedRows.value.filter((row) =>
-			group.device
-				? row.device === group.device
-				: !row.device && String(row.cwd || "").toLowerCase() === String(group.cwd || "").toLowerCase(),
-		).length;
+	// Compute counts once per project, including groups whose rows have not been fetched.
+	const projectKey = row => row.device ? "device:" + row.device : "local:" + String(row.cwd || "").toLowerCase();
+	const counts = new Map();
+	for (const row of pinnedRows.value) {
+		const key = projectKey(row);
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
 	const groupsOut = [];
 	for (const group of groups.value) {
 		const key = group.key;
 		const loaded = groupLoaded(key);
 		const raw = (sessionsByProject.value[key] ?? []).filter((session) => !pinned.has(session.path));
-		const hidden = pinnedIn(group);
+		const hidden = counts.get(projectKey(group)) ?? 0;
 		const count = (loaded ? raw.length : group.count) - (loaded ? 0 : hidden);
 		if (count <= 0) continue;
 		groupsOut.push({
@@ -3754,7 +3897,7 @@ const sessionGroups = computed(() => {
 });
 
 const orderedSessions = computed(() => sessionGroups.value.flatMap((group) => group.sessions));
-const hasRunningWork = computed(() => runningRows.value.some((row) => row.running || row.done));
+const hasRunningWork = computed(() => runningRows.value.length > 0);
 
 const selectedSessions = computed(() =>
 	orderedSessions.value.filter((session) => selectedPaths.value.includes(session.path)),
@@ -3813,7 +3956,10 @@ async function loadPinned() {
 }
 
 /** Fetch the rows the pinned section shows. Empty pins means no request at all. */
+let pinnedRowsRequest = 0;
 async function refreshPinnedRows() {
+	const request = ++pinnedRowsRequest;
+	const workspace = mode.value;
 	const paths = pinnedPaths.value.filter((entry) => typeof entry === "string" && entry.length > 0);
 	if (paths.length === 0) {
 		pinnedRows.value = [];
@@ -3821,9 +3967,9 @@ async function refreshPinnedRows() {
 	}
 	try {
 		const clock = statusClock;
-		const response = await fetch(api(`sessions/pins?paths=${encodeURIComponent(paths.join(","))}`));
-		if (!response.ok) return;
-		const data = await response.json();
+		const { ok, data } = await postDetailed("sessions/pins", { paths });
+		if (!ok || !data) return;
+		if (request !== pinnedRowsRequest || workspace !== mode.value) return;
 		pinnedRows.value = withLiveStatus(Array.isArray(data.sessions) ? data.sessions : [], clock);
 	} catch {
 		// a section that cannot load is better empty than wrong
@@ -3854,7 +4000,12 @@ async function savePinned() {
 	}
 }
 
-watch([() => state.value.cwd, mode], loadPinned, { immediate: true });
+watch(() => state.value.mode, workspace => {
+	if (!workspace) return;
+	pinnedPaths.value = [];
+	pinnedRows.value = [];
+	void loadPinned();
+});
 
 // A session stops being "new" the moment it has a message or a turn: the project is settled then.
 watch([() => messages.value.length, streaming], ([count, busy]) => {
@@ -4040,6 +4191,7 @@ async function confirmDeleteSessions() {
 		const payload = await response.json().catch(() => ({}));
 		const methods = Array.isArray(payload.methods) ? payload.methods : [];
 		const gone = new Set(targets.map((session) => session.path));
+		for (const path of gone) conversations.forget(path);
 		const kept = {};
 		for (const [key, rows] of Object.entries(sessionsByProject.value)) {
 			kept[key] = rows.filter((entry) => !gone.has(entry.path));
@@ -4053,15 +4205,11 @@ async function confirmDeleteSessions() {
 			// bridge used to move the runtime to an empty session.
 			const removed = targets.find((session) => session.path === currentFile.value);
 			const cwd = removed?.cwd || state.value.cwd;
-			setSessionSid("host");
-			carryQueue(null);
-			queue.value = [];
-			const opened = await postDetailed("new", { cwd, mode: mode.value });
-			if (opened.ok) {
-				setSessionSid(opened.data?.sid, opened.data?.path);
-				freshSession.value = true;
-			}
-			await loadState();
+			const device = removed?.device;
+			const body = device ? { host: device, path: cwd, mode: mode.value } : { cwd, mode: mode.value };
+			const opened = await postDetailed("new", body, "host");
+			await openDestination(opened.ok ? opened.data : { sid: "host" }, { fresh: opened.ok });
+			if (!opened.ok) showNotice(opened.message || "无法创建新会话");
 		}
 		await loadGroups({ refresh: true });
 		exitSelect();
@@ -4086,14 +4234,22 @@ async function confirmDeleteSessions() {
 	}
 }
 
-async function postDetailed(path, body) {
-	const response = await fetch(api(path), {
+async function postDetailed(path, body, sid) {
+	try {
+		return await requestPost(path, body, sid);
+	} catch (error) {
+		return { ok: false, message: error.message || "连接失败，请重试", data: null };
+	}
+}
+
+async function requestPost(path, body, sid) {
+	const response = await fetch(api(path, sid), {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: body === undefined ? undefined : JSON.stringify(body),
 	});
 	const text = await response.text();
-	if (!response.ok) return { ok: false, message: text.slice(0, 200), data: null };
+	if (!response.ok) return { ok: false, status: response.status, message: text.slice(0, 200), data: null };
 	let data = null;
 	try {
 		data = JSON.parse(text);
@@ -4124,76 +4280,56 @@ function pickApprovalMode(mode) {
 	void setApprovalMode(mode);
 }
 
-/**
- * Queued sends belong to one conversation: park the current list when the view moves, so a task
- * typed for A is not delivered into B after a switch.
- */
-const queues = new Map();
-function carryQueue(nextPath) {
-	const from = currentFile.value;
-	if (from === nextPath) return;
-	if (from) queues.set(from, queue.value.slice());
-	queue.value = nextPath ? [...(queues.get(nextPath) ?? [])] : [];
-	queuePaused.value = false;
+// Commit the visible conversation only after its snapshot succeeds. A failed or
+// superseded request leaves the previous sid, draft, and queue intact.
+let navigation = 0;
+async function openDestination(target, { fresh = false, moveDraft = false } = {}) {
+	const ticket = ++navigation;
+	switching.value = true;
+	try {
+		if (!(await loadState(target, moveDraft)) || ticket !== navigation) return false;
+		if (selecting.value) exitSelect();
+		sidebarOpen.value = false;
+		sessionMenu.value = null;
+		workspaceMenu.value = false;
+		if (fresh) freshSession.value = true;
+		void loadGroups({ reveal: true });
+		return true;
+	} finally {
+		if (ticket === navigation) {
+			switching.value = false;
+			void drain();
+		}
+	}
 }
 
-/** Open a conversation in the page, then read its state. Switching never stops a running turn. */
-async function attachSession(path) {
-	carryQueue(path);
-	const result = await postDetailed("attach", { path });
+async function attachSession(path, sid) {
+	if (switching.value || movingBranch.value || privateBusy.value || newBusy.value || deleting.value) return false;
+	if ((sid && sid === sessionSid()) || (path && path === currentFile.value)) {
+		sidebarOpen.value = false;
+		return true;
+	}
+	const ticket = ++navigation;
+	const result = await postDetailed("attach", sid ? { sid } : { path });
+	if (ticket !== navigation) return false;
 	if (!result.ok) {
-		showNotice(result.message || "could not open the session");
+		showNotice(result.message === "session gone" ? "这个隐私对话已结束，本地未保存会话文件" : result.message || "无法打开会话");
 		return false;
 	}
-	setSessionSid(result.data?.sid, path);
-	if (isAgent.value) resetAgent();
-	if (selecting.value) exitSelect();
-	sidebarOpen.value = false;
-	sessionMenu.value = null;
-	workspaceMenu.value = false;
-	freshSession.value = false;
-	await loadState();
-	await loadGroups({ reveal: true });
-	return true;
+	return openDestination(result.data);
 }
 
-/**
- * Switch to a conversation that has no file - a private one. The bridge keys it by the sid of the
- * runtime holding it; once that runtime is gone the conversation is gone with it, and nothing was
- * ever written down to reopen it from.
- */
-async function switchBySid(row) {
-	const sid = row?.sid;
-	if (!sid || sid === sessionSid()) return false;
-	carryQueue(row?.path);
-	const result = await postDetailed("attach", { sid });
-	if (!result.ok) {
-		showNotice(
-			result.message === "session gone"
-				? "这个隐私对话已结束，没有保存记录"
-				: result.message || "could not open the session",
-		);
-		setSessionSid("host");
-		await loadState();
-		return false;
-	}
-	setSessionSid(result.data?.sid, "");
-	if (isAgent.value) resetAgent();
-	if (selecting.value) exitSelect();
-	sidebarOpen.value = false;
-	sessionMenu.value = null;
-	workspaceMenu.value = false;
-	freshSession.value = false;
-	await loadState();
-	await loadGroups({ reveal: true });
-	return true;
+function switchBySid(row) {
+	if (row?.sid) return attachSession("", row.sid);
 }
 
 /** Close the private conversation for good: it was never written down, so nothing is left behind. */
 async function closePrivateSession() {
-	if (privateBusy.value || !isPrivateSession.value) return;
+	if (privateBusy.value || switching.value || movingBranch.value || !isPrivateSession.value) return;
 	if (!window.confirm("关闭这个隐私对话？聊天记录不会保存，且无法恢复。")) return;
+	navigation++;
 	privateBusy.value = true;
+	const closedSid = sessionSid();
 	let result;
 	try {
 		result = await postDetailed("close", { sid: sessionSid() });
@@ -4205,11 +4341,9 @@ async function closePrivateSession() {
 		showNotice(result.message || "could not close the session");
 		return;
 	}
-	showNotice("隐私对话已关闭，未保存任何记录");
-	carryQueue(null);
-	queue.value = [];
-	setSessionSid("host");
-	await loadState();
+	showNotice("隐私对话已关闭，未保存会话文件");
+	conversations.forget(closedSid);
+	await openDestination({ sid: "host" });
 	inputEl.value?.focus();
 }
 
@@ -4219,7 +4353,7 @@ async function closePrivateSession() {
  * leaves a mode hanging over an ordinary conversation: the button is the session's own state.
  */
 async function togglePrivateMode() {
-	if (privateBusy.value) return;
+	if (privateBusy.value || switching.value || movingBranch.value || newBusy.value) return;
 	if (isPrivateSession.value) {
 		await closePrivateSession();
 		return;
@@ -4228,6 +4362,7 @@ async function togglePrivateMode() {
 		showNotice("隐私模式暂不支持设备上的对话");
 		return;
 	}
+	navigation++;
 	privateBusy.value = true;
 	const cwd = state.value.cwd || projectRoot.value || "~/.nife/project";
 	let result;
@@ -4246,26 +4381,19 @@ async function togglePrivateMode() {
 		await loadState();
 		return;
 	}
-	showNotice("隐私对话已开始：关闭后不会保存记录");
-	carryQueue(null);
-	queue.value = [];
-	setSessionSid(result.data?.sid, "");
-	freshSession.value = true;
-	sidebarOpen.value = false;
-	workspaceMenu.value = false;
-	await loadState();
-	await loadGroups({ reveal: true });
+	showNotice("隐私对话已开始，本地不保存会话文件。工具操作和上传仍可能留存。");
+	if (!(await openDestination(result.data, { fresh: true }))) return;
 	inputEl.value?.focus();
 }
 
 let pasteSeq = 0;
-const pastes = new Map();
+
 
 // Pasted images waiting to be sent: { id, name, mimeType, data, url }.
-const attachments = ref([]);
+const attachments = field("attachments");
 // Dropped files waiting to be sent: Work has { path, progress }, Chat has { text, reading }.
 // A Work file with no path yet is still uploading; a Chat chip reading is still extracting text.
-const files = ref([]);
+const files = field("files");
 const dragging = ref(false);
 let imageSeq = 0;
 let fileSeq = 0;
@@ -4274,7 +4402,7 @@ function clearComposer() {
 	text.value = "";
 	attachments.value = [];
 	files.value = [];
-	pastes.clear();
+	active.value.pastes.clear();
 	// resize() reads the textarea's scrollHeight, so it has to run after Vue wrote the empty value;
 	// measuring in this tick kept the old multi-line height and made the composer shrink later.
 	nextTick(resize);
@@ -4285,16 +4413,20 @@ function clearComposer() {
 /** POSTs one item; resolves with the bridge's answer and marks the turn as in flight on success. */
 let settleCount = 0;
 async function dispatch(item) {
+	const owner = active.value;
 	const settledAtSend = settleCount;
-	draining.value = true;
 	const result = await postDetailed("prompt", {
+		sessionId: state.value.sessionId,
 		text: promptTextOf(item),
 		images: item.images,
 		explainCommands: !isAgent.value && appSettings.explainCommands === true,
 		approvalMode: appSettings.approvalMode,
-	}).catch(error => ({ ok: false, message: error.message || "could not send" }));
-	draining.value = false;
-	if (result.ok && !streaming.value && settledAtSend === settleCount) turnPending.value = true;
+	});
+	if (active.value !== owner) return result;
+	if (result.ok && !streaming.value && settledAtSend === settleCount) {
+		turnPending.value = true;
+		owner.pendingSince = Date.now();
+	}
 	if (!result.ok) skipPendingSpeech = false;
 	return result;
 }
@@ -4315,13 +4447,13 @@ function scheduleDrain() {
 /** Attachments still being prepared (image resize) or uploaded: nothing can be sent yet. */
 const preparing = computed(
 	() =>
-		attachments.value.some((image) => image.loading) ||
+		active.value.preparing > 0 || attachments.value.some((image) => image.loading) ||
 		files.value.some((file) => !file.path && typeof file.text !== "string"),
 );
 
 /** The composer as one queue item, or null when it is not sendable yet (the notice says why). */
 function composedItem() {
-	const value = expandPastes(text.value, pastes).trim();
+	const value = expandPastes(text.value, active.value.pastes).trim();
 	const images = attachments.value.map(({ name, mimeType, data }) => ({ name, mimeType, data }));
 	const queuedFiles = files.value.map(({ name, path, size, text }) => ({ name, path, size, text }));
 	if (files.value.some((file) => !file.path && typeof file.text !== "string")) {
@@ -4339,7 +4471,11 @@ function composedItem() {
 }
 
 async function send() {
-	if (compacting.value || movingBranch.value) return false;
+	if (compacting.value || movingBranch.value || switching.value || privateBusy.value || newBusy.value) return false;
+	if (!online.value || !state.value.sessionId || connectionError.value) {
+		showNotice("连接中断，草稿已保留，请恢复连接后再发送");
+		return false;
+	}
 	// The inline editor owns the send while it is open: its own button (or Cancel) settles it.
 	if (editing.value) {
 		showNotice("send or cancel the prompt you are editing first");
@@ -4385,80 +4521,44 @@ async function send() {
 }
 
 /** Send one composed item now, or park it in the queue when the session is not ready for it. */
-async function deliver(item) {
-	// Paused means "do not continue the queued tasks", not "swallow what I type next": an explicit
-	// send while the session is idle starts now and resumes the queue, so the parked items follow
-	// this turn instead of waiting for a Resume click.
-	if (queuePaused.value && !streaming.value && !compacting.value) {
-		const result = await dispatch(item);
-		if (result.ok) {
-			queuePaused.value = false;
-			return;
-		}
-		// "busy" means the session is mid-turn after all: park it again, resumed, and let the settle
-		// drain it - it is not an error the user has to retry
-		if (result.message === "busy") {
-			queuePaused.value = false;
-			queue.value = [item, ...queue.value];
-			scheduleDrain();
-			return;
-		}
-		const message = result.message || "could not send";
-		queue.value = [{ ...item, error: message }, ...queue.value];
-		showNotice(message);
-		return;
-	}
-	queue.value = [...queue.value, item];
-	void drain();
+function deliver(item) {
+	// An explicit send while paused runs ahead of the paused queue.
+	if (queuePaused.value && !streaming.value && !draining.value) {
+		queue.value.unshift(item);
+		queuePaused.value = false;
+	} else queue.value.push(item);
+	return drain();
 }
 
-/** Sends the head of the queue when the session is idle; called from settle/compaction events. */
 async function drain() {
-	if (draining.value || queuePaused.value || streaming.value || compacting.value) return;
-	if (turnPending.value) {
-		// The bridge is authoritative here: if the turn already ended and its settle event was
-		// missed (reconnect, reload), ask instead of keeping the queue wedged.
-		const response = await fetch(api("state"));
-		if (!response.ok) return;
-		const loaded = await response.json();
-		if (loaded.streaming) return;
-		turnPending.value = false;
-	}
-	const head = queue.value[0];
-	if (!head) return;
-	const sid = sessionSid();
-	const path = currentFile.value;
-	const result = await dispatch(head);
-	if (sessionSid() !== sid) {
-		// The reader switched conversations while this send was in flight. It was accepted by the old
-		// session or refused by it, but it never belongs in the new session's queue: park the failure
-		// with the conversation it was typed for and leave the view alone.
-		if (!result.ok && path) {
-			const parked = queues.get(path) ?? [];
-			queues.set(path, [{ ...head, error: result.message === "busy" ? "" : result.message || "could not send" }, ...parked]);
-		}
-		return;
-	}
-	if (!result.ok) {
-		// a busy bridge is transient: the item stays at the head with no error and the next settle
-		// sends it (this is the only case where the page and nife briefly disagree about being idle)
-		if (result.message === "busy") {
+	const owner = active.value;
+	if (editing.value || movingBranch.value || !online.value || connectionError.value || switching.value || !owner.queue.length || owner.queue[0].error ||
+		owner.checking || draining.value || queuePaused.value || streaming.value || compacting.value) return;
+	if (owner.pending) {
+		// Give agent_start time to arrive before consulting the fallback status endpoint.
+		if (Date.now() - owner.pendingSince < 800) return scheduleDrain();
+		owner.checking = true;
+		try {
+			const response = await fetch(api("state?meta=1"));
+			if (!response.ok) return scheduleDrain();
+			const loaded = await response.json();
+			if (active.value !== owner || loaded.sessionId !== state.value.sessionId) return;
+			observeAbort(owner, loaded.lastAbortId);
+			if (loaded.streaming) return;
+			owner.pending = false;
+		} catch {
 			scheduleDrain();
 			return;
+		} finally {
+			owner.checking = false;
 		}
-		// keep it at the head so nothing is lost, and stop: retrying every turn would spam the notice
-		const message = result.message || "could not send";
-		queue.value = queue.value.map((item, index) => (index === 0 ? { ...item, error: message } : item));
-		showNotice(message);
-		return;
 	}
-	queue.value = queue.value.slice(1);
-}
-
-/** A busy/aborted bridge is a temporary condition: clear stale failures so Retry stays reachable. */
-function clearQueuedErrors() {
-	if (!queue.value.some((item) => item.error)) return;
-	queue.value = queue.value.map((item) => (item.error ? { ...item, error: "" } : item));
+	if (editing.value || movingBranch.value || active.value !== owner || switching.value || streaming.value || !online.value) return;
+	const result = await sendHead(owner, dispatch);
+	if (active.value !== owner) return;
+	if (result && !result.ok && result.message !== "busy") showNotice(result.message || "发送失败");
+	// A very fast turn can settle before the HTTP response releases the sending lock.
+	if (owner.queue.length && !owner.queue[0].error && !streaming.value && !owner.paused) scheduleDrain();
 }
 
 function resumeQueue() {
@@ -4485,7 +4585,13 @@ function editQueued(index) {
 	if (isAgent.value) agentKeyboard.value = true;
 	const item = queue.value[index];
 	if (!item) return;
+	if (text.value || attachments.value.length || files.value.length || preparing.value) {
+		showNotice("请先发送或清空当前草稿，再编辑队列中的任务");
+		return;
+	}
+	if (item.id === active.value.sending) return;
 	removeQueued(index);
+	active.value.pastes.clear();
 	text.value = item.text;
 	attachments.value = item.images.map((image, position) => {
 		imageSeq += 1;
@@ -4516,20 +4622,20 @@ const editing = ref(null); // { entryId, busy }
 // A send that has to move the branch first: the post follows, and a second click must not race it.
 const movingBranch = ref(false);
 
+function isEditing(row) {
+	const target = editing.value;
+	if (!target || row.kind !== "user") return false;
+	return target.entryId ? row.message.entryId === target.entryId : !!target.promptKey && row.message.promptKey === target.promptKey;
+}
+
 function openEdit(item) {
-	const message = item.message;
-	if (streaming.value || compacting.value || draining.value || movingBranch.value) {
-		showNotice("stop the current turn first");
-		return;
-	}
-	if (!message?.entryId) {
-		// The bridge normally announces the id within a few seconds; a slow disk can still be behind.
-		showNotice("the prompt is still being saved; try again in a moment");
-		return;
-	}
+	if (movingBranch.value || switching.value) return;
+	if (editing.value) return showNotice("请先发送或取消正在编辑的消息");
+	const { entryId, promptKey } = item.message;
+	if (!entryId && !promptKey) return showNotice("消息尚未保存，请稍后重试");
 	menu.value = null;
-	// one editor at a time: reopening elsewhere drops the previous one, which was never submitted
-	editing.value = { entryId: message.entryId, busy: false, draft: null };
+	stick.value = false;
+	editing.value = { entryId, promptKey, busy: false, draft: null };
 }
 
 /** The card's state, kept here so scrolling it out of the rendered window does not undo the edit. */
@@ -4539,6 +4645,12 @@ function keepDraft(draft) {
 
 function cancelEdit() {
 	editing.value = null;
+}
+
+function dismissEdit() {
+	if (!editing.value || movingBranch.value) return;
+	cancelEdit();
+	void drain();
 }
 
 /** The nearest prompt before an answer, which is the turn "retry" regenerates. */
@@ -4556,8 +4668,8 @@ function promptBefore(index) {
  * unchanged. One prompt, a fresh answer, exactly the branch `/tree` would give.
  */
 async function retryAnswer(item) {
-	if (streaming.value || compacting.value || movingBranch.value) {
-		showNotice("stop the current turn first");
+	if (editing.value || streaming.value || compacting.value || movingBranch.value) {
+		showNotice("请先结束当前编辑或任务");
 		return;
 	}
 	const prompt = promptBefore(item.index);
@@ -4576,10 +4688,8 @@ async function retryAnswer(item) {
 			showNotice(result.message || "could not retry this answer");
 			return;
 		}
-		// the branch was truncated under our feet: reload before the new turn streams in
+		// A fast retry may already have settled by the time the snapshot arrives.
 		await loadState();
-		// loadState clears it, but this turn is ours: keep the "Working" placeholder until it settles
-		turnPending.value = true;
 	} finally {
 		movingBranch.value = false;
 	}
@@ -4598,6 +4708,10 @@ function editedItem(draft) {
 async function submitEdit(draft) {
 	const target = editing.value;
 	if (!target || target.busy || movingBranch.value) return;
+	if (!online.value || connectionError.value || switching.value) return showNotice("请在恢复连接后重新发送，编辑内容已保留");
+	if (!target.entryId) return showNotice("正在保存原消息，请稍后发送");
+	if (draining.value || compacting.value || turnPending.value) return showNotice("等待当前请求完成后即可重新发送");
+	const owner = active.value;
 	const item = editedItem(draft);
 	const blocked = queueProblem(queue.value, item);
 	if (blocked) {
@@ -4607,7 +4721,10 @@ async function submitEdit(draft) {
 	target.busy = true;
 	movingBranch.value = true;
 	try {
-		const moved = await postDetailed("tree", { entryId: target.entryId });
+		const moved = await postDetailed("tree", {
+			entryId: target.entryId, sessionId: state.value.sessionId, interrupt: streaming.value,
+		});
+		if (owner !== active.value || editing.value !== target) return;
 		if (!moved.ok) {
 			showNotice(moved.message || "could not move back to that prompt");
 			return;
@@ -4615,18 +4732,25 @@ async function submitEdit(draft) {
 		editing.value = null;
 		// Reload the truncated branch before the prompt is posted: the message that follows must be the
 		// only thing appended after it, and the branch the queue lands on has to be the new one.
-		await loadState();
-		await deliver(item);
+		const loaded = await loadState();
+		// The edited prompt starts the new branch ahead of any queued follow-ups.
+		owner.queue.unshift(item);
+		if (loaded && owner === active.value) {
+			owner.paused = false;
+		} else {
+			item.error = "分支已切换，刷新会话失败。请检查会话后重试";
+			owner.paused = true;
+		}
 	} finally {
 		movingBranch.value = false;
 		target.busy = false;
+		if (owner === active.value && !editing.value) void drain();
 	}
 }
 
-
-async function attachFiles(incoming) {
+async function attachFiles(incoming, owner = active.value) {
 	for (const file of incoming) {
-		if (attachments.value.length >= IMAGE_MAX_COUNT) {
+		if (owner.attachments.length >= IMAGE_MAX_COUNT) {
 			showNotice(`at most ${IMAGE_MAX_COUNT} images per message`);
 			return;
 		}
@@ -4635,28 +4759,29 @@ async function attachFiles(incoming) {
 		// The chip and its picture appear before the resize starts; `loading` is what the spinner and
 		// the send guard read until the resized data replaces the blob URL.
 		const preview = previewImage(file);
-		attachments.value = [
-			...attachments.value,
+		owner.attachments = [
+			...owner.attachments,
 			{ id, name: file.name || `pasted image ${id}`, loading: true, url: preview.url },
 		];
 		const patch = (next) => {
-			attachments.value = attachments.value.map((image) => (image.id === id ? { ...image, ...next } : image));
+			owner.attachments = owner.attachments.map((image) => (image.id === id ? { ...image, ...next } : image));
 		};
 		try {
 			patch({ ...(await preview.ready()), loading: false });
 		} catch (error) {
-			attachments.value = attachments.value.filter((image) => image.id !== id);
-			showNotice(error instanceof Error ? error.message : "could not read the pasted image");
+			owner.attachments = owner.attachments.filter((image) => image.id !== id);
+			if (owner === active.value) showNotice(error instanceof Error ? error.message : "could not read the pasted image");
 		}
 	}
 }
 
 function removeImage(id) {
-	attachments.value = attachments.value.filter((image) => image.id !== id);
+	const owner = active.value;
+	owner.attachments = owner.attachments.filter((image) => image.id !== id);
 }
 
 /** Chat has no tools: read the file here and carry its text in the prompt instead of a path. */
-async function inlineFiles(dropped) {
+async function inlineFiles(dropped, owner) {
 	for (const file of dropped) {
 		fileSeq += 1;
 		const chip = {
@@ -4667,42 +4792,42 @@ async function inlineFiles(dropped) {
 			path: "",
 			reading: true,
 		};
-		files.value = [...files.value, chip];
+		owner.files = [...owner.files, chip];
 		const update = (patch) => {
-			files.value = files.value.map((entry) => (entry.id === chip.id ? { ...entry, ...patch } : entry));
+			owner.files = owner.files.map((entry) => (entry.id === chip.id ? { ...entry, ...patch } : entry));
 		};
 		try {
 			const text = await inlineTextOf(file);
 			if (text.length > INLINE_MAX_CHARS) {
 				throw new Error(`file is too long for Chat (limit ${Math.round(INLINE_MAX_CHARS / 1000)}k characters)`);
 			}
-			const used = files.value.reduce((total, entry) => total + (entry.text?.length ?? 0), 0);
+			const used = owner.files.reduce((total, entry) => total + (entry.text?.length ?? 0), 0);
 			if (used + text.length > INLINE_TOTAL_CHARS) {
 				throw new Error(`Chat can inline at most ${Math.round(INLINE_TOTAL_CHARS / 1000)}k characters per message`);
 			}
 			update({ reading: false, progress: 1, text });
 		} catch (error) {
-			files.value = files.value.filter((entry) => entry.id !== chip.id);
-			showNotice(error instanceof Error ? error.message : "could not read the file");
+			owner.files = owner.files.filter((entry) => entry.id !== chip.id);
+			if (owner === active.value) showNotice(error instanceof Error ? error.message : "could not read the file");
 		}
 	}
 }
 
-async function uploadFiles(dropped) {
+async function uploadFiles(dropped, owner, sid) {
 	for (const file of dropped) {
 		fileSeq += 1;
 		const chip = { id: fileSeq, name: file.name || `file ${fileSeq}`, size: file.size, progress: 0, path: "" };
-		files.value = [...files.value, chip];
+		owner.files = [...owner.files, chip];
 		const update = (patch) => {
-			files.value = files.value.map((entry) => (entry.id === chip.id ? { ...entry, ...patch } : entry));
+			owner.files = owner.files.map((entry) => (entry.id === chip.id ? { ...entry, ...patch } : entry));
 		};
 		try {
-			const uploaded = await uploadFile(file, (fraction) => update({ progress: fraction }));
+			const uploaded = await uploadFile(file, (fraction) => update({ progress: fraction }), sid);
 			// The server keeps its own generated file name and returns the display name separately.
 			update({ progress: 1, path: uploaded.path, name: uploaded.name || chip.name });
 		} catch (error) {
-			files.value = files.value.filter((entry) => entry.id !== chip.id);
-			showNotice(error instanceof Error ? error.message : "upload failed");
+			owner.files = owner.files.filter((entry) => entry.id !== chip.id);
+			if (owner === active.value) showNotice(error instanceof Error ? error.message : "upload failed");
 		}
 	}
 }
@@ -4721,7 +4846,7 @@ function onFilePick(event) {
 /** Files dropped anywhere in the page: images attach inline, everything else becomes a path. */
 function onDrop(event) {
 	if (isAgent.value && dragging.value) agentKeyboard.value = true;
-	if (compacting.value) {
+	if (compacting.value || dialog.value || settingsOpen.value || searchOpen.value || switching.value) {
 		// the textarea is disabled mid-compaction; dropping would desync the queue
 		event.preventDefault();
 		dragging.value = false;
@@ -4755,11 +4880,12 @@ function onDrop(event) {
  * the page (CORS), so it says so instead of silently doing nothing.
  */
 async function attachLink(transfer) {
+	const owner = active.value;
 	const link = transfer?.getData("text/uri-list") || transfer?.getData("text/plain") || "";
 	const own = imageLinkOf(link);
 	const file = own ? await imageFromLink(own) : null;
 	if (file) {
-		await attachFiles([file]);
+		if (owner === active.value) await attachFiles([file], owner);
 		return;
 	}
 	showNotice("that drag carried a link, not a file — paste the image instead");
@@ -4767,18 +4893,27 @@ async function attachLink(transfer) {
 
 /** Split a drop into pictures and files; a type the browser forgot is read from the header. */
 async function attachDropped(dropped) {
-	const images = [];
-	const others = [];
-	for (const file of dropped) {
-		const picture = await asImageFile(file);
-		if (picture) images.push(picture);
-		else others.push(file);
-	}
-	if (images.length > 0) await attachFiles(images);
-	if (others.length > 0) {
-		// No tools in chat: text files are inlined, Work keeps the temp-path flow.
-		if (isChat.value) await inlineFiles(others);
-		else await uploadFiles(others);
+	const owner = active.value;
+	const chat = isChat.value;
+	const sid = sessionSid();
+	owner.preparing++;
+	try {
+		const images = [];
+		const others = [];
+		for (const file of dropped) {
+			const picture = await asImageFile(file);
+			if (picture) images.push(picture);
+			else others.push(file);
+		}
+		if (images.length) await attachFiles(images, owner);
+		if (others.length) {
+			if (chat) await inlineFiles(others, owner);
+			else await uploadFiles(others, owner, sid);
+		}
+	} catch (error) {
+		if (owner === active.value) showNotice(error.message || "无法读取附件");
+	} finally {
+		owner.preparing--;
 	}
 }
 
@@ -4827,7 +4962,7 @@ function onPaste(event) {
 	event.preventDefault();
 	pasteSeq += 1;
 	const { text: body, marker } = pasteMarker(pasteSeq, clip);
-	pastes.set(pasteSeq, body);
+	active.value.pastes.set(pasteSeq, body);
 	insertAtCursor(marker);
 }
 
@@ -4857,6 +4992,7 @@ function toggleSidebar() {
 
 /** Search is an overlay: it works from the expanded header and the compact pill alike. */
 async function openSearch() {
+	beforeSearch = document.activeElement;
 	modeMenu.value = false;
 	if (selecting.value) exitSelect();
 	searchOpen.value = true;
@@ -4868,6 +5004,8 @@ async function openSearch() {
 }
 
 function closeSearch() {
+	if (!searchOpen.value) return;
+	nextTick(() => beforeSearch?.focus());
 	// Keep the query and results while the fade-out runs; the next open resets them.
 	searchOpen.value = false;
 	searchBusy.value = false;
@@ -4887,9 +5025,10 @@ function scheduleSearch() {
 	searchAbort?.abort();
 	searchAbort = undefined;
 	searchError.value = "";
+	searchIndex.value = 0;
+	searchResults.value = [];
 	const query = searchQuery.value.trim();
-	if (!query) {
-		searchResults.value = [];
+	if (!query || !searchOpen.value) {
 		searchBusy.value = false;
 		return;
 	}
@@ -4906,10 +5045,10 @@ async function runSearch(query) {
 		const response = await fetch(api(`search?q=${encodeURIComponent(query)}`), { signal: controller.signal });
 		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || `search ${response.status}`);
 		const payload = await response.json();
-		if (searchQuery.value.trim() !== query) return;
+		if (searchAbort !== controller || searchQuery.value.trim() !== query) return;
 		searchResults.value = payload.results ?? [];
 	} catch (error) {
-		if (error?.name === "AbortError") return;
+		if (controller.signal.aborted || error?.name === "AbortError") return;
 		searchError.value = error instanceof Error ? error.message : "search failed";
 	} finally {
 		if (searchAbort === controller) {
@@ -4966,10 +5105,26 @@ async function revealEntry(entryId) {
 	if (row !== undefined) await jumpToRow(row);
 }
 
-function openFirstSearchResult() {
-	const group = searchResults.value[0];
-	if (group) void openSearchResult(group, group.matches?.[0]);
+function onSearchKey(event) {
+	if (event.isComposing || event.keyCode === 229 || searchBusy.value) return;
+	if (!["Enter", "ArrowDown", "ArrowUp"].includes(event.key)) return;
+	const options = searchBody.value?.querySelectorAll("button");
+	if (!options?.length) return;
+	event.preventDefault();
+	if (event.key === "Enter") {
+		options[searchIndex.value]?.click();
+		return;
+	}
+	const step = event.key === "ArrowDown" ? 1 : -1;
+	searchIndex.value = (searchIndex.value + options.length + step) % options.length;
+	options[searchIndex.value].scrollIntoView({ block: "nearest" });
 }
+
+watch([searchResults, searchIndex], () => {
+	const options = searchBody.value?.querySelectorAll("button");
+	options?.forEach((option, i) => option.classList.toggle("selected", i === searchIndex.value));
+	if (searchIndex.value === 0 && searchBody.value) searchBody.value.scrollTop = 0;
+}, { flush: "post" });
 
 function toggleMenu(name) {
 	menu.value = menu.value === name ? null : name;
@@ -4980,27 +5135,20 @@ function toggleMenu(name) {
 async function pickMode(next) {
 	modeMenu.value = false;
 	next = normalizeMode(next);
-	if (next === mode.value) return;
+	if (next === mode.value || switching.value || movingBranch.value || privateBusy.value || newBusy.value) return;
+	const ticket = ++navigation;
 	const result = await postDetailed("mode", { mode: next });
+	if (ticket !== navigation) return;
 	if (!result.ok) {
 		showNotice(result.message || "could not switch mode");
 		return;
 	}
-	if (selecting.value) exitSelect();
-	sidebarOpen.value = false;
-	freshSession.value = false;
-	workspaceMenu.value = false;
-	carryQueue(null);
-	queue.value = [];
-	if (result.data?.sid) setSessionSid(result.data.sid);
-	await loadState();
-	loadPinned();
-	await loadGroups({ reveal: true });
+	await openDestination(result.data);
 }
 
 async function pickModel(model) {
 	menu.value = null;
-	if (await post("model", { provider: model.provider, id: model.id })) await loadState();
+	if (await post("model", { provider: model.provider, id: model.id })) await refreshMeta();
 }
 
 /**
@@ -5538,7 +5686,7 @@ async function onThinkingChange(index) {
 		return;
 	}
 	thinkingDraft.value = index;
-	if (await post("thinking", { level })) await loadState();
+	if (await post("thinking", { level })) await refreshMeta();
 	if (thinkingDraft.value === index) thinkingDraft.value = null;
 }
 
@@ -5618,15 +5766,16 @@ async function newSession() {
  * is still open); from the sidebar there is no picker to write into, so it becomes a notice.
  */
 async function startNewSession(path, { inline = false, host = "" } = {}) {
-	if (newBusy.value) return;
+	if (newBusy.value || switching.value || movingBranch.value || privateBusy.value) return;
+	if (inline && preparing.value) return showNotice("请等待附件准备完成后再切换目录");
 	const cwd = String(path || "").trim();
 	if (!cwd) {
 		if (inline) newError.value = "Enter a working directory";
 		return;
 	}
+	navigation++;
 	newBusy.value = true;
 	newError.value = "";
-	carryQueue(null);
 	// On a device the path is checked there and comes back as `ssh://<alias>/<path>`; locally it is
 	// still a directory to create. Inside a private conversation the new one is private too (an
 	// incognito window stays incognito); Chat, Agent and device conversations are always recorded,
@@ -5645,10 +5794,9 @@ async function startNewSession(path, { inline = false, host = "" } = {}) {
 		}
 		return;
 	}
-	if (result.data?.private) showNotice("隐私对话已开始：关闭后不会保存记录");
+	if (result.data?.private) showNotice("隐私对话已开始，本地不保存会话文件。工具操作和上传仍可能留存。");
 	else if (wantedPrivate) showNotice("这个 nife 进程还没加载隐私模式：重启 nife（或 /reload）后重试，这次创建的是普通对话");
-	setSessionSid(result.data?.sid);
-	queue.value = [];
+	if (!(await openDestination(result.data, { fresh: true, moveDraft: inline && !host && !state.value.remote && Boolean(wantedPrivate) === Boolean(result.data?.private) }))) return;
 	const resolved = typeof result.data?.cwd === "string" ? result.data.cwd : cwd;
 	// the remembered "last picked directory" is a local path; a remote one would be pasted back into
 	// a picker that starts on this machine
@@ -5656,10 +5804,6 @@ async function startNewSession(path, { inline = false, host = "" } = {}) {
 		localStorage.setItem("nife-webui.new-cwd", resolved);
 		newCwd.value = resolved;
 	}
-	freshSession.value = true;
-	workspaceMenu.value = false;
-	await loadState();
-	await loadGroups({ reveal: true });
 	inputEl.value?.focus();
 }
 
@@ -5708,8 +5852,13 @@ async function pickWorkspace(path) {
 
 async function answer(value) {
 	const request = dialog.value;
-	dialog.value = null;
-	await post("dialog", value === undefined ? { id: request.id } : { id: request.id, value });
+	if (!request || answering.value) return;
+	answering.value = true;
+	const result = await postDetailed("dialog", { id: request.id, value });
+	answering.value = false;
+	if (result.ok || result.status === 404) dialogs.value = dialogs.value.filter(entry => entry.id !== request.id);
+	else if (dialog.value?.id === request.id) dialogError.value = "回复未送达，请重试";
+	nextTick(() => dialogCard.value?.querySelector("input,textarea,button")?.focus());
 }
 
 /**
@@ -5747,6 +5896,7 @@ async function onTranscriptClick(event) {
 	}
 }
 
+const listeners = new AbortController();
 onMounted(async () => {
 	const query = window.matchMedia("(max-width: 820px)");
 	systemThemeQuery = window.matchMedia("(prefers-color-scheme: light)");
@@ -5756,7 +5906,7 @@ onMounted(async () => {
 		narrow.value = event.matches;
 		// leaving the overlay layout must not leave a hidden "open" sidebar behind
 		if (!event.matches) sidebarOpen.value = false;
-	});
+	}, { signal: listeners.signal });
 	window.addEventListener("click", () => {
 		menu.value = null;
 		tunnelMenu.value = false;
@@ -5764,7 +5914,7 @@ onMounted(async () => {
 		sessionMenu.value = null;
 		modeMenu.value = false;
 		workspaceMenu.value = false;
-	});
+	}, { signal: listeners.signal });
 	window.addEventListener("dragover", onDragOver);
 	window.addEventListener("dragleave", onDragLeave);
 	window.addEventListener("drop", onDrop);
@@ -5777,10 +5927,23 @@ onMounted(async () => {
 	window.addEventListener("resize", () => {
 		hideRailTip();
 		updateRailOverflow();
-	});
+	}, { signal: listeners.signal });
 	window.addEventListener("keydown", (event) => {
 		// keyboard scrolling is a gesture too, otherwise PageUp/ArrowUp would be read as a clamp
+		if (event.isComposing || event.keyCode === 229) return;
+		if (dialog.value) {
+			if (event.key === "Escape") {
+				event.preventDefault();
+				void answer(undefined);
+			}
+			return;
+		}
 		if (SCROLL_KEYS.has(event.key)) markGesture();
+		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k" && !settingsOpen.value && !viewerImage.value) {
+			event.preventDefault();
+			toggleSearch();
+			return;
+		}
 		if ((event.metaKey || event.ctrlKey) && event.key === ",") {
 			event.preventDefault();
 			if (settingsOpen.value) closeSettings();
@@ -5843,24 +6006,10 @@ onMounted(async () => {
 			closeSettings();
 			return;
 		}
-		cancelEdit();
+		dismissEdit();
 		if (narrow.value) sidebarOpen.value = false;
-		// Answer, don't just hide: an unanswered dialog would block the agent on both sides.
-		if (dialog.value) answer(undefined);
-	});
-	await loadState();
-	// A stored mode is page-wide: apply it before the first tool call of a reattached worker.
-	void post("approval", { mode: appSettings.approvalMode });
-	// the first scan lands after the first state request, so give it a moment before ports count as
-	// "new" - otherwise opening the page would announce the servers that were already there
-	noteServices(state.value.services);
-	setTimeout(() => {
-		servicesReady = true;
-	}, 3000);
-	await finishTunnelDisconnect();
-	await loadGroups({ reveal: true });
+	}, { signal: listeners.signal });
 	connect();
-	inputEl.value?.focus();
 	// Streaming markdown, collapsing tool rows, loading images and a growing textarea all change the
 	// transcript height after a scroll; watch the boxes instead of scrolling per token.
 	resizeObserver = new ResizeObserver(() => follow());
@@ -5869,6 +6018,15 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+	source?.close();
+	source = undefined;
+	stateRequest++;
+	searchAbort?.abort();
+	clearTimeout(searchTimer);
+	clearTimeout(noticeTimer);
+	cancelAnimationFrame(frame);
+	cancelAnimationFrame(followFrame);
+	listeners.abort();
 	systemThemeQuery?.removeEventListener("change", applyAppSettings);
 	cancelAnimationFrame(sweepFrame);
 	if (drainTimer) clearTimeout(drainTimer);
@@ -5890,7 +6048,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-	<div class="app" :class="{ collapsed, chat: isChat, agent: isAgent }" :inert="settingsOpen">
+	<div class="app" :class="{ collapsed, chat: isChat, agent: isAgent }" :inert="settingsOpen || searchOpen || !!dialog">
 		<nav class="sidebar" :class="{ open: sidebarOpen }" :inert="narrow && !sidebarOpen">
 			<div v-if="selecting" class="sidebar-head select-head">
 				<span class="select-title">已选择 {{ selectedCount }} 个对话</span>
@@ -5971,7 +6129,7 @@ onBeforeUnmount(() => {
 						type="button"
 						class="iconbtn"
 						:class="{ active: searchOpen }"
-						:title="searchOpen ? 'Close search' : 'Search conversations'"
+						:title="searchOpen ? 'Close search' : 'Search conversations (Ctrl / ⌘ K)'"
 						@click.stop="toggleSearch"
 					>
 						<svg viewBox="0 0 16 16" aria-hidden="true">
@@ -5994,7 +6152,7 @@ onBeforeUnmount(() => {
 			</button>
 
 			<template v-if="!selecting && hasRunningWork">
-				<div class="section-label">Running</div>
+				<div class="section-label">{{ runningRows.some(row => row.private) ? "运行中与隐私对话" : "Running" }}</div>
 				<div class="running-list" @mouseover="hoverScrollStart" @mouseout="hoverScrollEnd">
 					<div
 						v-for="session in runningRows"
@@ -6005,14 +6163,14 @@ onBeforeUnmount(() => {
 						<button
 							type="button"
 							class="session-main"
-							:title="session.private ? '隐私对话：关闭后不会保存记录' : undefined"
+							:title="session.private ? '隐私对话，不保存本地会话文件' : undefined"
 							@click="session.private ? switchBySid(session) : switchTo(session.path)"
 						>
 							<span
 								class="session-state"
-								:class="session.running ? 'running' : 'done'"
-								:title="session.running ? '正在后台运行' : '后台运行已完成'"
-								:aria-label="session.running ? 'running' : 'done'"
+								:class="session.running ? 'running' : session.done ? 'done' : 'idle'"
+								:title="session.running ? '正在后台运行' : session.done ? '后台运行已完成' : '隐私对话'"
+								:aria-label="session.running ? 'running' : session.done ? 'done' : 'idle'"
 							></span>
 							<span class="session-clip">
 								<span class="session-scroll">
@@ -6221,7 +6379,7 @@ onBeforeUnmount(() => {
 
 			<div v-else class="sidebar-foot">
 				<span class="muted ellipsis foot-path">{{ cwdLabel(state.cwd, state.remote) }}</span>
-				<button type="button" class="iconbtn foot-settings" title="Settings" aria-label="Settings" @click.stop="openSettings('general')">
+				<button type="button" class="iconbtn foot-settings" title="设置" aria-label="设置" @click.stop="openSettings('general')">
 					<svg viewBox="0 0 16 16" aria-hidden="true">
 						<path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
 						<circle cx="5.5" cy="4" r="1.3" />
@@ -6382,8 +6540,8 @@ onBeforeUnmount(() => {
 		<!-- Full-text search: centred palette, animated in and out. -->
 		<Teleport to="body">
 			<Transition name="search-pop">
-				<div v-if="searchOpen" class="search-modal" @click.self="closeSearch">
-					<div class="search-panel" role="dialog" aria-modal="true" aria-label="搜索当前工作区的所有项目">
+				<div v-if="searchOpen" :inert="!!dialog" class="search-modal" @click.self="closeSearch">
+					<div class="search-panel" @keydown.tab="trapSettingsFocus" role="dialog" aria-modal="true" aria-label="搜索当前工作区的所有项目">
 						<div class="search-input-row">
 							<svg viewBox="0 0 16 16" aria-hidden="true">
 								<circle cx="7" cy="7" r="4.2" />
@@ -6396,15 +6554,15 @@ onBeforeUnmount(() => {
 								placeholder="搜索当前工作区的所有项目"
 								aria-label="搜索当前工作区的所有项目"
 								@keydown.esc.prevent.stop="closeSearch"
-								@keydown.enter.prevent="openFirstSearchResult"
+								@keydown="onSearchKey"
 							/>
 							<button type="button" class="search-close" title="Close search" @click="closeSearch">
 								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8" /></svg>
 							</button>
 						</div>
 
-						<div class="search-body">
-							<p v-if="!searchQuery.trim()" class="search-hint">搜索当前工作区所有项目的标题和消息内容</p>
+						<div ref="searchBody" class="search-body" aria-live="polite">
+							<p v-if="!searchQuery.trim()" class="search-hint">搜索当前工作区的标题和消息<br />↑ ↓ 选择结果 · Enter 打开 · Esc 关闭</p>
 							<p v-else-if="searchBusy && searchResults.length === 0" class="search-hint">正在搜索…</p>
 							<p v-else-if="searchError" class="search-hint error">{{ searchError }}</p>
 							<p v-else-if="searchResults.length === 0" class="search-hint">没有找到匹配的内容</p>
@@ -6448,7 +6606,7 @@ onBeforeUnmount(() => {
 							<path d="M6.5 3.5v9" />
 						</svg>
 					</button>
-					<button type="button" class="iconbtn" title="Search conversations" @click.stop="openSearch">
+					<button type="button" class="iconbtn" title="Search conversations (Ctrl / ⌘ K)" @click.stop="openSearch">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
 							<circle cx="7" cy="7" r="4.2" />
 							<path d="M10.2 10.2L14 14" />
@@ -6503,7 +6661,7 @@ onBeforeUnmount(() => {
 						:class="{ active: privateMode }"
 						:aria-pressed="privateMode"
 						:disabled="privateBusy"
-						:title="privateMode ? '隐私对话：本次对话不会保存记录 · 点击关闭' : '隐私对话：点击开启，立即开始一个关闭后不保存记录的对话'"
+						:title="privateMode ? '隐私对话 · 点击关闭并丢弃本地会话' : '开启隐私对话 · 本地不保存会话文件，工具操作和上传仍可能留存'"
 						@click="togglePrivateMode"
 					>
 						<svg viewBox="0 0 16 16" aria-hidden="true">
@@ -6513,7 +6671,7 @@ onBeforeUnmount(() => {
 						</svg>
 						<span v-if="privateMode" class="private-toggle-label">隐私对话</span>
 					</button>
-					<button type="button" class="iconbtn top-settings" :title="isAgent ? '语音设置' : 'Settings'" :aria-label="isAgent ? '语音设置' : 'Settings'" @click.stop="openSettings(isAgent ? 'voice' : 'general')">
+					<button type="button" class="iconbtn top-settings" :title="isAgent ? '语音设置' : '设置'" :aria-label="isAgent ? '语音设置' : '设置'" @click.stop="openSettings(isAgent ? 'voice' : 'general')">
 						<svg viewBox="0 0 16 16" aria-hidden="true">
 							<path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
 							<circle cx="5.5" cy="4" r="1.3" />
@@ -6546,7 +6704,9 @@ onBeforeUnmount(() => {
 							{{
 								isChat
 									? "A quieter space for questions, ideas, and thinking out loud."
-									: "This page drives the session running in your terminal. Anything you send here shows up in the CLI too."
+									: isPrivateSession ? "隐私对话不会写入会话历史。关闭后无法恢复。"
+									: state.sid === "host" ? "This page drives the session running in your terminal. Anything you send here shows up in the CLI too."
+									: "Start a task in this project. You can switch conversations while it runs."
 							}}
 						</p>
 						<div class="empty-actions">
@@ -6640,19 +6800,22 @@ onBeforeUnmount(() => {
 							</button>
 						</div>
 						<MessageEdit
-							v-if="row.kind !== 'process' && editing && editing.entryId === row.message?.entryId"
+							v-if="isEditing(row)"
 							:item="row"
 							:data-row="runStart + index"
 							:busy="editing.busy"
+							:interrupt="streaming"
+							:waiting="!editing.entryId || draining || compacting || turnPending"
+							:send-key="appSettings.sendKey"
 							:draft="editing.draft"
 							:chat="isChat"
-							@cancel="cancelEdit"
+							@cancel="dismissEdit"
 							@submit="submitEdit"
 							@draft="keepDraft"
 							@notice="showNotice"
 						/>
 						<MessageItem
-							v-if="row.kind !== 'process' && !(editing && editing.entryId === row.message?.entryId)"
+							v-if="row.kind !== 'process' && !isEditing(row)"
 							:item="row"
 							:data-row="runStart + index"
 							:retryable="row.index === lastAnswerIndex"
@@ -6757,7 +6920,11 @@ onBeforeUnmount(() => {
 			/>
 
 			<form class="composer" @submit.prevent="send">
-				<p v-if="notice" class="composer-notice" :style="noticeStyle">{{ notice }}</p>
+				<div v-if="connectionError || (!online && state.sessionId)" class="connection-warning" role="status">
+					<span>{{ connectionError || "连接中断，正在重连。草稿保留在本页。" }}</span>
+					<button type="button" @click="connect">重新连接</button>
+				</div>
+				<p v-if="notice" role="status" class="composer-notice" :style="noticeStyle">{{ notice }}</p>
 
 				<!-- Opened while every background slot is busy: the transcript is all here, only a new
 				     turn has to wait for one to finish. -->
@@ -6778,7 +6945,7 @@ onBeforeUnmount(() => {
 						>
 							{{ queuePaused ? "Resume" : "Retry" }}
 						</button>
-						<button type="button" class="queue-action" @click="clearQueue">Clear</button>
+						<button type="button" class="queue-action" @click="clearQueue" :disabled="draining">Clear</button>
 					</div>
 					<div v-if="queue.length > 0" class="queue-list">
 						<div v-for="(item, index) in queue" :key="item.id" class="queue-item">
@@ -6786,6 +6953,7 @@ onBeforeUnmount(() => {
 							<button
 								type="button"
 								class="queue-text ellipsis"
+								:disabled="item.id === active.sending"
 								:title="`Edit: ${previewOf(item.text) || metaOf(item) || 'queued item'}`"
 								@click="editQueued(index)"
 							>
@@ -6797,6 +6965,7 @@ onBeforeUnmount(() => {
 							<button
 								type="button"
 								class="queue-remove"
+								:disabled="item.id === active.sending"
 								title="Remove from queue"
 								@click="removeQueued(index)"
 							>
@@ -7174,7 +7343,7 @@ onBeforeUnmount(() => {
 								<span class="workspace-target ellipsis" :title="targetPath">
 									{{ hostAlias ? `${hostAlias}:${targetPath}` : targetPath }}
 								</span>
-								<span v-if="targetIsTemp" class="workspace-temp" title="临时目录里的会话不会被保留">临时</span>
+								<span v-if="!hostAlias && targetIsTemp" class="workspace-temp" title="临时目录里的会话不在最近列表中显示">临时</span>
 								<button type="button" class="workspace-cancel" @click="closeWorkspacePicker()">取消</button>
 								<button
 									type="button"
@@ -7215,8 +7384,9 @@ onBeforeUnmount(() => {
 						ref="inputEl"
 						v-model="text"
 						rows="1"
+						:aria-label="'Message Nife ' + modeLabel"
 						:placeholder="isChat ? 'Message Nife Chat' : isAgent ? '给 Nife 发消息…' : 'Describe a task, or ask a question'"
-						:disabled="compacting"
+						:disabled="compacting || switching || !state.sessionId"
 						@input="onComposerInput"
 						@paste="onPaste"
 						@keydown="onComposerKeydown"
@@ -7393,7 +7563,7 @@ onBeforeUnmount(() => {
 								v-if="!isAgent"
 								class="composer-plus voice-mic"
 								:class="{ recording: voice.state === 'starting' || voice.state === 'listening', busy: voice.state === 'stopping' }"
-								:disabled="compacting || voice.state === 'stopping'"
+								:disabled="!online || switching || compacting || voice.state === 'stopping'"
 								:title="voice.state === 'idle' ? '语音输入：点击开始，Esc 取消' : '停止语音输入'"
 								:aria-label="voice.state === 'idle' ? 'Start voice input' : 'Stop voice input'"
 								:aria-pressed="voice.state !== 'idle'"
@@ -7410,11 +7580,14 @@ onBeforeUnmount(() => {
 							<button type="button" class="composer-plus" title="Attach files" aria-label="Attach files" @click="fileInput?.click()">
 								<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
 							</button>
+							<button v-if="composerStopsTask && hasDraft" type="button" class="enqueue" :disabled="!canSend"
+								title="当前任务结束后发送" @click="send">加入队列</button>
 							<button
 								type="button"
 								class="send"
-								:disabled="compacting || ((Boolean(editing) || preparing) && !composerStopsTask)"
-								:class="{ stop: composerStopsTask, ready: !editing && (text.trim().length > 0 || attachments.length > 0 || files.length > 0) && !composerStopsTask && !compacting }"
+								:disabled="composerStopsTask ? switching || !online || compacting : !canSend"
+								:aria-label="composerStopsTask ? '停止任务' : streaming ? '加入队列' : '发送'"
+								:class="{ stop: composerStopsTask, ready: canSend && !composerStopsTask }"
 								:title="
 									editing
 										? 'Finish the prompt you are editing first'
@@ -7461,16 +7634,20 @@ onBeforeUnmount(() => {
 			</div>
 		</div>
 
-		<div v-if="dialog" class="modal">
-			<div class="modal-card" :class="{ 'approval-card': dialog.approval }">
-				<h2>{{ dialog.title }}</h2>
+		<Teleport to="body">
+		<div v-if="dialog" class="modal bridge-dialog">
+			<div ref="dialogCard" :key="dialog.id" class="modal-card" :class="{ 'approval-card': dialog.approval }"
+				role="alertdialog" aria-modal="true" aria-labelledby="dialog-title" @keydown.tab="trapSettingsFocus">
+				<h2 id="dialog-title">{{ dialog.title }}<small v-if="dialogs.length > 1"> · 另有 {{ dialogs.length - 1 }} 项待处理</small></h2>
+				<p v-if="dialog.workerName" class="dialog-source">{{ dialog.workerName }}</p>
+				<p v-if="dialogError" role="alert">{{ dialogError }}</p>
 				<p v-if="dialog.message">{{ dialog.message }}</p>
 				<pre v-if="dialog.detail" class="approval-command">{{ dialog.detail }}</pre>
 				<div v-if="dialog.kind === 'input' || dialog.kind === 'editor'">
 					<textarea v-if="dialog.kind === 'editor'" v-model="dialogText" rows="8" :placeholder="dialog.placeholder"></textarea>
-					<input v-else v-model="dialogText" type="text" :placeholder="dialog.placeholder" />
+					<input v-else v-model="dialogText" type="text" :placeholder="dialog.placeholder" @keydown.enter="!$event.isComposing && answer(dialogText)" />
 				</div>
-				<div class="modal-actions">
+				<div class="modal-actions" :inert="answering">
 					<template v-if="dialog.kind === 'confirm'">
 						<button type="button" class="ghost" @click="answer(false)">{{ dialog.approval ? "拒绝" : "No" }}</button>
 						<button type="button" class="primary" @click="answer(true)">{{ dialog.approval ? "允许" : "Yes" }}</button>
@@ -7489,14 +7666,16 @@ onBeforeUnmount(() => {
 			</div>
 		</div>
 
+		</Teleport>
+
 	<!-- The model manager: providers on the left, the catalog on the right, forms over models.json. -->
 	<!-- Settings: the one dialog for appearance, chat, models, devices and about. -->
 	<Teleport to="body">
-	<div v-if="settingsOpen" class="settings-modal" @click.self="closeSettings">
+	<div v-if="settingsOpen" :inert="!!dialog" class="settings-modal" @click.self="closeSettings">
 		<div class="settings-card" role="dialog" aria-modal="true" aria-labelledby="settings-title" @keydown.tab="trapSettingsFocus">
 			<aside class="settings-rail">
 				<div class="settings-rail-head">
-					<h2 id="settings-title">Settings</h2>
+					<h2 id="settings-title">设置</h2>
 				</div>
 				<label class="settings-search">
 					<svg viewBox="0 0 16 16" aria-hidden="true">
@@ -7507,16 +7686,16 @@ onBeforeUnmount(() => {
 						ref="settingsSearchEl"
 						v-model="settingsQuery"
 						type="text"
-						placeholder="Search settings"
-						aria-label="Search settings"
+						placeholder="搜索设置"
+						aria-label="搜索设置"
 						@keydown.esc.prevent="settingsQuery = ''"
 					/>
 					<button
 						v-if="settingsQuery"
 						type="button"
 						class="settings-search-clear"
-						title="Clear search"
-						aria-label="Clear search"
+						title="清除搜索"
+						aria-label="清除搜索"
 						@click="settingsQuery = ''"
 					>
 						×
@@ -7537,10 +7716,10 @@ onBeforeUnmount(() => {
 							<small v-if="row.hint" class="ellipsis">{{ row.hint }}</small>
 						</button>
 					</div>
-					<p v-if="settingsSearchGroups.length === 0" class="settings-search-empty">No matches</p>
+					<p v-if="settingsSearchGroups.length === 0" class="settings-search-empty">无匹配结果</p>
 				</div>
 
-				<nav v-else class="settings-nav" aria-label="Settings sections">
+				<nav v-else class="settings-nav" aria-label="设置分区">
 					<div v-for="group in settingsNavGroups" :key="group.label || 'main'" class="settings-nav-group">
 						<div v-if="group.label" class="settings-nav-label">{{ group.label }}</div>
 						<button
@@ -7562,6 +7741,11 @@ onBeforeUnmount(() => {
 							<svg v-else-if="tab.icon === 'mic'" viewBox="0 0 16 16" aria-hidden="true">
 								<rect x="6" y="2.2" width="4" height="7.2" rx="2" />
 								<path d="M3.8 7.6a4.2 4.2 0 0 0 8.4 0M8 11.8v2M5.8 13.8h4.4" />
+							</svg>
+							<svg v-else-if="tab.icon === 'image'" viewBox="0 0 16 16" aria-hidden="true">
+								<rect x="2" y="2.5" width="12" height="11" rx="2" />
+								<circle cx="5.7" cy="6" r="1.1" />
+								<path d="M2.5 12l3.1-3 2.1 2 3.4-4L14 10" />
 							</svg>
 							<svg v-else-if="tab.icon === 'cube'" viewBox="0 0 16 16" aria-hidden="true">
 								<path d="M8 2.2l5 2.8v6L8 13.8l-5-2.8v-6z" />
@@ -7588,7 +7772,7 @@ onBeforeUnmount(() => {
 			</aside>
 
 			<main class="settings-main">
-				<button type="button" class="settings-close" title="Close settings" aria-label="Close settings" @click="closeSettings">
+				<button type="button" class="settings-close" title="关闭设置" aria-label="关闭设置" @click="closeSettings">
 					<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
 				</button>
 				<div
@@ -7600,20 +7784,20 @@ onBeforeUnmount(() => {
 					<section v-if="settingsTab === 'general'" class="settings-panel">
 						<header class="settings-panel-head">
 							<div>
-								<h1>General</h1>
-								<p>How Nife Web looks and feels on this machine.</p>
+								<h1>通用</h1>
+								<p>Nife Web 在这台机器上的外观与交互。</p>
 							</div>
 						</header>
 
-						<div class="settings-section" data-settings-label="Theme">
+						<div class="settings-section" data-settings-label="主题">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Theme</span>
-									<span class="settings-row-desc">Dark, light, or follow the system appearance.</span>
+									<span class="settings-row-label">主题</span>
+									<span class="settings-row-desc">深色、浅色，或跟随系统外观。</span>
 								</div>
 								<div class="settings-segmented">
 									<button
-										v-for="option in [{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }, { value: 'system', label: 'System' }]"
+										v-for="option in [{ value: 'dark', label: '深色' }, { value: 'light', label: '浅色' }, { value: 'system', label: '跟随系统' }]"
 										:key="option.value"
 										type="button"
 										:class="{ on: appSettings.theme === option.value }"
@@ -7625,11 +7809,11 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Accent color">
+						<div class="settings-section" data-settings-label="强调色">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Accent color</span>
-									<span class="settings-row-desc">Used for selection, focus rings and the send button.</span>
+									<span class="settings-row-label">强调色</span>
+									<span class="settings-row-desc">用于选中态、焦点边框和发送按钮。</span>
 								</div>
 								<div class="settings-swatches">
 									<button
@@ -7647,15 +7831,15 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Density">
+						<div class="settings-section" data-settings-label="界面密度">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Density</span>
-									<span class="settings-row-desc">Comfortable adds breathing room; compact fits more rows.</span>
+									<span class="settings-row-label">界面密度</span>
+									<span class="settings-row-desc">舒适模式留白更多；紧凑模式能显示更多内容。</span>
 								</div>
 								<div class="settings-segmented">
 									<button
-										v-for="option in [{ value: 'comfortable', label: 'Comfortable' }, { value: 'compact', label: 'Compact' }]"
+										v-for="option in [{ value: 'comfortable', label: '舒适' }, { value: 'compact', label: '紧凑' }]"
 										:key="option.value"
 										type="button"
 										:class="{ on: appSettings.density === option.value }"
@@ -7667,11 +7851,11 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Reduce motion">
+						<div class="settings-section" data-settings-label="减少动态效果">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Reduce motion</span>
-									<span class="settings-row-desc">Turn off marquee, modal and transcript animations.</span>
+									<span class="settings-row-label">减少动态效果</span>
+									<span class="settings-row-desc">关闭跑马灯、弹窗和对话记录的动画。</span>
 								</div>
 								<button
 									type="button"
@@ -7690,16 +7874,16 @@ onBeforeUnmount(() => {
 					<section v-else-if="settingsTab === 'chat'" class="settings-panel">
 						<header class="settings-panel-head">
 							<div>
-								<h1>Chat</h1>
-								<p>How the composer and the transcript behave while a reply streams.</p>
+								<h1>对话</h1>
+								<p>回复流式输出时，输入框和对话记录的行为。</p>
 							</div>
 						</header>
 
-						<div class="settings-section" data-settings-label="Send shortcut">
+						<div class="settings-section" data-settings-label="发送快捷键">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Send shortcut</span>
-									<span class="settings-row-desc">The other key inserts a new line.</span>
+									<span class="settings-row-label">发送快捷键</span>
+									<span class="settings-row-desc">另一个键用于换行。</span>
 								</div>
 								<div class="settings-segmented">
 									<button type="button" :class="{ on: appSettings.sendKey === 'enter' }" @click="appSettings.sendKey = 'enter'">Enter</button>
@@ -7708,25 +7892,25 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Usage stats">
+						<div class="settings-section" data-settings-label="用量统计">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Usage stats</span>
-									<span class="settings-row-desc">Context, cache hit rate and cost under the composer; hover for token details.</span>
+									<span class="settings-row-label">用量统计</span>
+									<span class="settings-row-desc">在输入框下方显示上下文、缓存命中率和花费；悬停查看 token 详情。</span>
 								</div>
 								<div class="settings-segmented">
-									<button type="button" :class="{ on: appSettings.showStats === 'always' }" @click="appSettings.showStats = 'always'">Always</button>
-									<button type="button" :class="{ on: appSettings.showStats === 'done' }" @click="appSettings.showStats = 'done'">When done</button>
-									<button type="button" :class="{ on: appSettings.showStats === 'off' }" @click="appSettings.showStats = 'off'">Off</button>
+									<button type="button" :class="{ on: appSettings.showStats === 'always' }" @click="appSettings.showStats = 'always'">始终</button>
+									<button type="button" :class="{ on: appSettings.showStats === 'done' }" @click="appSettings.showStats = 'done'">完成时</button>
+									<button type="button" :class="{ on: appSettings.showStats === 'off' }" @click="appSettings.showStats = 'off'">关闭</button>
 								</div>
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Auto-scroll">
+						<div class="settings-section" data-settings-label="自动滚动">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Auto-scroll</span>
-									<span class="settings-row-desc">Follow new text while a reply streams. Manual keeps your reading position.</span>
+									<span class="settings-row-label">自动滚动</span>
+									<span class="settings-row-desc">回复生成时自动跟随新内容。手动模式会保持当前阅读位置。</span>
 								</div>
 								<button
 									type="button"
@@ -7741,12 +7925,12 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Command explanations">
+						<div class="settings-section" data-settings-label="命令说明">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Command explanations</span>
+									<span class="settings-row-label">命令说明</span>
 									<span class="settings-row-desc">
-										{{ isAgent ? "普通对话不使用工具。明确提出操作后，Agent 才可使用工具，语音只汇报关键进展和结果。" : "Background runs write a short sentence before each tool call, instead of running it silently." }}
+										{{ isAgent ? "普通对话不使用工具。明确提出操作后，Agent 才可使用工具，语音只汇报关键进展和结果。" : "后台运行会在每次工具调用前写一句简短说明，而不是静默执行。" }}
 									</span>
 								</div>
 								<button
@@ -7767,7 +7951,7 @@ onBeforeUnmount(() => {
 						<div class="settings-row">
 							<div class="settings-row-copy">
 								<span class="settings-row-label">Codemode</span>
-								<span class="settings-row-desc">The model writes JavaScript that calls other tools in parallel; only the script output reaches the model.</span>
+								<span class="settings-row-desc">模型编写 JavaScript 并行调用其他工具；只有脚本输出会返回给模型。</span>
 							</div>
 							<button
 								type="button"
@@ -7787,105 +7971,105 @@ onBeforeUnmount(() => {
 					<section v-else-if="settingsTab === 'voice'" class="settings-panel">
 						<header class="settings-panel-head">
 							<div>
-								<h1>Voice</h1>
-								<p>Streaming speech-to-text for the composer. The endpoint is stored on the bridge in <code>~/.nife/webui/asr.json</code>.</p>
+								<h1>语音</h1>
+								<p>输入框的流式语音转文字。接口地址保存在 bridge 的 <code>~/.nife/webui/asr.json</code>。</p>
 							</div>
 						</header>
 
 						<p v-if="voiceConfig.fromEnv" class="settings-form-status">
-							Currently overridden by <code>NIFE_WEBUI_ASR_URL</code>: <code>{{ voiceConfig.effectiveUrl }}</code>
+							当前被 <code>NIFE_WEBUI_ASR_URL</code> 覆盖：<code>{{ voiceConfig.effectiveUrl }}</code>
 						</p>
 
-						<div class="settings-form" data-settings-label="Voice input">
+						<div class="settings-form" data-settings-label="语音输入">
 							<div class="settings-form-grid">
 								<label class="settings-field">
-									<span>Protocol</span>
+									<span>协议</span>
 									<select v-model="voiceConfig.protocol">
 										<option v-for="option in VOICE_PROTOCOLS" :key="option.value" :value="option.value">{{ option.label }}</option>
 									</select>
 								</label>
 								<label class="settings-field">
-									<span>Language <em>optional, e.g. zh / en / auto</em></span>
+									<span>语言 <em>可选，例如 zh / en / auto</em></span>
 									<input v-model.trim="voiceConfig.language" spellcheck="false" placeholder="auto" />
 								</label>
 								<label class="settings-field settings-span-2">
-									<span>Endpoint URL</span>
+									<span>接口地址</span>
 									<input v-model.trim="voiceConfig.url" spellcheck="false" :placeholder="voiceEndpointPlaceholder" />
 								</label>
 								<label class="settings-field">
-									<span>Model <em>realtime / OpenAI-compatible only</em></span>
+									<span>模型 <em>仅支持 realtime / OpenAI 兼容</em></span>
 									<input v-model.trim="voiceConfig.model" spellcheck="false" placeholder="whisper-1 / gpt-4o-transcribe" />
 								</label>
 								<label class="settings-field">
-									<span>API key <em>{{ voiceConfig.hasKey ? "saved — leave blank to keep" : "optional" }}</em></span>
-									<input v-model="voiceConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… or $ENV_VAR" />
+									<span>API 密钥 <em>{{ voiceConfig.hasKey ? "已保存——留空则保留" : "可选" }}</em></span>
+									<input v-model="voiceConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… 或 $ENV_VAR" />
 								</label>
 							</div>
 							<p v-if="voiceConfigError" class="settings-form-status bad">{{ voiceConfigError }}</p>
 							<p v-else-if="voiceTestMessage" class="settings-form-status" :class="{ bad: voiceTestBad }">{{ voiceTestMessage }}</p>
 							<div class="settings-form-actions">
-								<button type="button" class="settings-btn primary" :disabled="voiceConfigBusy" @click="saveVoiceSettings()">Save</button>
+								<button type="button" class="settings-btn primary" :disabled="voiceConfigBusy" @click="saveVoiceSettings()">保存</button>
 								<button type="button" class="settings-btn" :disabled="voiceConfigBusy || voiceTestBusy" @click="testVoiceConnection()">
-									{{ voiceTestBusy ? "Testing…" : "Test" }}
+									{{ voiceTestBusy ? "测试中…" : "测试" }}
 								</button>
 								<button v-if="voiceConfig.hasKey" type="button" class="settings-btn ghost" :disabled="voiceConfigBusy" @click="clearVoiceKey()">
-									Remove key
+									移除密钥
 								</button>
 							</div>
 						</div>
 
-						<div class="settings-form tts-form" data-settings-label="Text-to-speech">
+						<div class="settings-form tts-form" data-settings-label="文字转语音">
 							<div class="settings-section-head">
-								<h2 class="settings-form-title">Text-to-speech (TTS)</h2>
+								<h2 class="settings-form-title">文字转语音（TTS）</h2>
 							</div>
 							<p class="settings-form-status">
-								Standard OpenAI-compatible <code>POST /v1/audio/speech</code>. Agent 模式用它朗读回答，未配置时显示文字。
+								标准 OpenAI 兼容接口 <code>POST /v1/audio/speech</code>。Agent 模式用它朗读回答，未配置时显示文字。
 							</p>
 							<div class="settings-form-grid">
 								<label class="settings-field settings-span-2">
-									<span>Endpoint URL</span>
+									<span>接口地址</span>
 									<input v-model.trim="ttsConfig.url" spellcheck="false" placeholder="http://127.0.0.1:8081/v1/audio/speech" />
 								</label>
 								<label class="settings-field">
-									<span>Model</span>
+									<span>模型</span>
 									<input v-model.trim="ttsConfig.model" spellcheck="false" placeholder="tts-1" />
 								</label>
 								<label class="settings-field">
-									<span>Voice</span>
+									<span>音色</span>
 									<input v-model.trim="ttsConfig.voice" spellcheck="false" placeholder="alloy" />
 								</label>
 								<label class="settings-field">
-									<span>Format</span>
+									<span>格式</span>
 									<select v-model="ttsConfig.format">
 										<option v-for="format in TTS_FORMATS" :key="format" :value="format">{{ format }}</option>
 									</select>
 								</label>
 								<label class="settings-field">
-									<span>Speed <em>0.25 – 4</em></span>
+									<span>速度 <em>0.25 – 4</em></span>
 									<input v-model.number="ttsConfig.speed" type="number" min="0.25" max="4" step="0.05" />
 								</label>
 								<label class="settings-field settings-span-2">
-									<span>API key <em>{{ ttsConfig.hasKey ? "saved — leave blank to keep" : "optional" }}</em></span>
-									<input v-model="ttsConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… or $ENV_VAR" />
+									<span>API 密钥 <em>{{ ttsConfig.hasKey ? "已保存——留空则保留" : "可选" }}</em></span>
+									<input v-model="ttsConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… 或 $ENV_VAR" />
 								</label>
 								<label class="settings-field settings-span-2">
 									<span>
-										Reference audio <em>optional — URL or local path for voice cloning</em>
+										参考音频 <em>可选——用于声音克隆的 URL 或本地路径</em>
 										<template v-if="ttsConfig.referenceAudio">
-											· {{ ttsConfig.referenceReady ? "uploaded ✓" : "will upload on first use" }}
+											· {{ ttsConfig.referenceReady ? "已上传 ✓" : "首次使用时上传" }}
 										</template>
 									</span>
-									<input v-model.trim="ttsConfig.referenceAudio" spellcheck="false" placeholder="https://…/clone.wav or ~/voice/ref.wav" />
+									<input v-model.trim="ttsConfig.referenceAudio" spellcheck="false" placeholder="https://…/clone.wav 或 ~/voice/ref.wav" />
 								</label>
 								<label class="settings-field settings-span-2">
-									<span>Reference text <em>what the reference audio says (optional)</em></span>
+									<span>参考文本 <em>参考音频所说的内容（可选）</em></span>
 									<textarea v-model="ttsConfig.referenceText" rows="2" spellcheck="false" placeholder="Okay. Yeah. I resent you. …"></textarea>
 								</label>
 							</div>
 							<div class="settings-row tts-switch-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">x_vector_only_mode</span>
-									<span class="settings-row-desc">Sent as <code>audio_options.x_vector_only_mode</code> with the uploaded reference (Qwen3-TTS style cloning).</span>
+									<span class="settings-row-desc">随上传的参考音频以 <code>audio_options.x_vector_only_mode</code> 发送（Qwen3-TTS 风格的声音克隆）。</span>
 								</div>
 								<button
 									type="button"
@@ -7899,28 +8083,28 @@ onBeforeUnmount(() => {
 								</button>
 							</div>
 							<p v-if="ttsConfig.fromEnv" class="settings-form-status">
-								Overridden by <code>NIFE_WEBUI_TTS_URL</code>: <code>{{ ttsConfig.effectiveUrl }}</code>
+								被 <code>NIFE_WEBUI_TTS_URL</code> 覆盖：<code>{{ ttsConfig.effectiveUrl }}</code>
 							</p>
 							<p v-if="ttsConfigError" class="settings-form-status bad">{{ ttsConfigError }}</p>
 							<p v-else-if="ttsTestMessage" class="settings-form-status" :class="{ bad: ttsTestBad }">{{ ttsTestMessage }}</p>
 							<div class="settings-form-actions">
-								<button type="button" class="settings-btn primary" :disabled="ttsConfigBusy" @click="saveTtsSettings()">Save</button>
+								<button type="button" class="settings-btn primary" :disabled="ttsConfigBusy" @click="saveTtsSettings()">保存</button>
 								<button type="button" class="settings-btn" :disabled="ttsConfigBusy || ttsTestBusy" @click="testTtsConnection()">
-									{{ ttsTestBusy ? "Testing…" : "Test & play" }}
+									{{ ttsTestBusy ? "测试中…" : "测试并播放" }}
 								</button>
 								<button v-if="ttsConfig.hasKey" type="button" class="settings-btn ghost" :disabled="ttsConfigBusy" @click="clearTtsKey()">
-									Remove key
+									移除密钥
 								</button>
 								<button v-if="ttsConfig.referenceReady" type="button" class="settings-btn ghost" :disabled="ttsConfigBusy" @click="clearTtsReference()">
-									Reset reference
+									重置参考
 								</button>
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Speak replies">
+						<div class="settings-section" data-settings-label="在 Agent 模式下朗读回复">
 							<div class="settings-row">
 								<div class="settings-row-copy">
-									<span class="settings-row-label">Speak replies in Agent mode</span>
+									<span class="settings-row-label">在 Agent 模式下朗读回复</span>
 									<span class="settings-row-desc">朗读回复和关键进展。也可以用通话界面顶部的朗读开关。</span>
 								</div>
 								<button
@@ -7936,8 +8120,8 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Agent voice">
-							<div class="settings-section-head"><h2>Agent voice</h2></div>
+						<div class="settings-section" data-settings-label="Agent 语音">
+							<div class="settings-section-head"><h2>Agent 语音</h2></div>
 							<div class="settings-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">语音打断（barge-in）</span>
@@ -7973,48 +8157,49 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="Voice protocol examples">
-							<div class="settings-section-head"><h2>Endpoint examples</h2></div>
+						<div class="settings-section" data-settings-label="接口示例">
+							<div class="settings-section-head"><h2>接口示例</h2></div>
 							<div class="voice-help">
 								<p>
-									<strong>llama.cpp (GGUF streaming):</strong>
-									<code>llama-server -m model.gguf --mmproj mmproj.gguf --port 8081</code>, then use
-									<code>ws://127.0.0.1:8081/v1/realtime?intent=transcription</code> with <em>Realtime</em>.
-									Streaming audio models (Voxtral Realtime, LFM3-Audio live ASR) write text while they listen.
+									<strong>llama.cpp（GGUF 流式）：</strong>
+									<code>llama-server -m model.gguf --mmproj mmproj.gguf --port 8081</code>，然后配合<em>Realtime</em>使用
+									<code>ws://127.0.0.1:8081/v1/realtime?intent=transcription</code>。
+									流式音频模型（Voxtral Realtime、LFM3-Audio live ASR）会在聆听的同时输出文本。
 								</p>
 								<p>
-									<strong>whisper.cpp (GGUF/GGML Whisper):</strong>
-									<code>whisper-server -m ggml-large-v3-turbo.bin --port 8080</code>, then use
-									<code>http://127.0.0.1:8080/inference</code> with <em>Whisper HTTP</em>; the bridge runs VAD
-									segmentation and rolling partials to give a streaming experience.
+									<strong>whisper.cpp（GGUF/GGML Whisper）：</strong>
+									<code>whisper-server -m ggml-large-v3-turbo.bin --port 8080</code>，然后配合<em>Whisper HTTP</em>使用
+									<code>http://127.0.0.1:8080/inference</code>；bridge 会做 VAD 分段和滚动部分结果，带来流式体验。
 								</p>
 								<p>
-									<strong>Custom streaming service:</strong> use <em>Streaming WebSocket</em>. Send binary PCM16 mono frames,
-									answer with JSON <code>{"type":"partial","text":"…"}</code> and <code>{"type":"final","text":"…"}</code>.
+									<strong>自定义流式服务：</strong>使用<em>流式 WebSocket</em>。发送二进制 PCM16 单声道帧，
+									用 JSON <code>{"type":"partial","text":"…"}</code> 和 <code>{"type":"final","text":"…"}</code> 应答。
 								</p>
 								<p>
-									<strong>TTS (OpenAI-compatible):</strong> <code>https://host/v1/audio/speech</code> works with llama.cpp
-									<code>llama-server</code>, Unsloth audio backends, OpenAI, Kokoro and other OpenAI-compatible speech servers.
-									When a reference audio is set, the bridge uploads it once to <code>POST /api/inference/audio/inputs</code> on
-									that host, caches the returned <code>input_id</code> in <code>tts.json</code>, and sends
-									<code>reference</code> + <code>reference_text</code> + <code>audio_options.x_vector_only_mode</code> on synthesis.
+									<strong>TTS（OpenAI 兼容）：</strong><code>https://host/v1/audio/speech</code> 适用于 llama.cpp
+									<code>llama-server</code>、Unsloth 音频后端、OpenAI、Kokoro 及其他 OpenAI 兼容的语音服务。
+									设置了参考音频时，bridge 会先把它上传到该主机的 <code>POST /api/inference/audio/inputs</code> 一次，
+									将返回的 <code>input_id</code> 缓存到 <code>tts.json</code>，并在合成时发送
+									<code>reference</code> + <code>reference_text</code> + <code>audio_options.x_vector_only_mode</code>。
 								</p>
 							</div>
 						</div>
 					</section>
 
+					<ImageSettings v-else-if="settingsTab === 'images'" ref="imageSettings" />
+
 					<section v-else-if="settingsTab === 'devices'" class="settings-panel">
 						<header class="settings-panel-head">
 							<div>
-								<h1>Devices</h1>
-								<p>SSH hosts this page can run a conversation on. Nothing is installed there.</p>
+								<h1>设备</h1>
+								<p>此页面可以在这些 SSH 主机上运行对话。不会在主机上安装任何东西。</p>
 							</div>
 							<div class="settings-panel-actions">
-								<button type="button" class="settings-btn" data-settings-label="Add SSH device" :disabled="deviceBusy" @click="startDeviceForm()">Add device</button>
+								<button type="button" class="settings-btn" data-settings-label="添加 SSH 设备" :disabled="deviceBusy" @click="startDeviceForm()">添加设备</button>
 							</div>
 						</header>
 
-						<div class="settings-section" data-settings-label="SSH devices">
+						<div class="settings-section" data-settings-label="SSH 设备">
 							<div v-for="host in hostRows" :key="host.alias" class="settings-device" :data-settings-label="host.alias">
 								<div class="settings-device-copy">
 									<span class="settings-device-name">{{ host.alias }}</span>
@@ -8022,7 +8207,7 @@ onBeforeUnmount(() => {
 										{{ host.user ? `${host.user}@` : "" }}{{ host.host }}{{ host.port ? `:${host.port}` : "" }}
 									</span>
 									<span v-if="host.profile" class="settings-device-meta">
-										{{ host.profile.os || host.profile.kernel || "unknown" }} · {{ host.profile.user || "" }}
+										{{ host.profile.os || host.profile.kernel || "未知" }} · {{ host.profile.user || "" }}
 									</span>
 									<span v-if="hostTestText[host.alias]" class="settings-device-test">{{ hostTestText[host.alias] }}</span>
 								</div>
@@ -8034,62 +8219,62 @@ onBeforeUnmount(() => {
 									{{ deviceState(host) }}
 								</span>
 								<div class="settings-device-actions">
-									<button type="button" class="settings-icon-btn" title="Test connection" :disabled="Boolean(hostTesting)" @click="testHostAlias(host)">
+									<button type="button" class="settings-icon-btn" title="测试连接" :disabled="Boolean(hostTesting)" @click="testHostAlias(host)">
 										<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" /></svg>
 									</button>
-									<button type="button" class="settings-icon-btn" title="Edit device" @click="startDeviceForm(host)">
+									<button type="button" class="settings-icon-btn" title="编辑设备" @click="startDeviceForm(host)">
 										<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11.2 2.8l2 2L6 12H4v-2z" /></svg>
 									</button>
-									<button type="button" class="settings-icon-btn danger" title="Remove device" @click="removeHostAlias(host)">
+									<button type="button" class="settings-icon-btn danger" title="移除设备" @click="removeHostAlias(host)">
 										<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V2.5h3v2M4.8 4.5l.6 9h5.2l.6-9" /></svg>
 									</button>
 								</div>
 							</div>
-							<p v-if="!hostRows.length" class="settings-empty">No SSH devices yet. Add one to run a conversation on another machine.</p>
+							<p v-if="!hostRows.length" class="settings-empty">还没有 SSH 设备。添加一个即可在另一台机器上运行对话。</p>
 						</div>
 
 						<div v-if="deviceForm" class="settings-section settings-device-form">
 							<div class="settings-section-head">
-								<h2 class="settings-form-title">{{ deviceForm === "new" ? "New device" : `Edit ${deviceForm}` }}</h2>
+								<h2 class="settings-form-title">{{ deviceForm === "new" ? "新建设备" : `编辑 ${deviceForm}` }}</h2>
 							</div>
 							<div class="settings-form-grid">
 								<label class="settings-field">
-									<span>Name</span>
+									<span>名称</span>
 									<input v-model="deviceDraft.alias" type="text" spellcheck="false" placeholder="router" />
 								</label>
 								<label class="settings-field">
-									<span>Host</span>
+									<span>主机</span>
 									<input v-model="deviceDraft.host" type="text" spellcheck="false" placeholder="192.168.1.1" />
 								</label>
 								<label class="settings-field">
-									<span>User</span>
+									<span>用户</span>
 									<input v-model="deviceDraft.user" type="text" spellcheck="false" placeholder="root" />
 								</label>
 								<label class="settings-field">
-									<span>Port</span>
+									<span>端口</span>
 									<input v-model="deviceDraft.port" type="text" inputmode="numeric" placeholder="22" />
 								</label>
 								<label class="settings-field settings-span-2">
-									<span>Identity file</span>
-									<input v-model="deviceDraft.identity" type="text" spellcheck="false" placeholder="~/.ssh/id_ed25519 (empty uses ssh-agent)" />
+									<span>身份文件</span>
+									<input v-model="deviceDraft.identity" type="text" spellcheck="false" placeholder="~/.ssh/id_ed25519（留空使用 ssh-agent）" />
 								</label>
 								<label class="settings-field settings-span-2">
-									<span>Password<template v-if="deviceHasPassword"> (saved — leave blank to keep)</template></span>
-									<input v-model="deviceDraft.password" type="password" autocomplete="new-password" :placeholder="deviceHasPassword ? 'saved' : 'optional when no key is available'" />
+									<span>密码<template v-if="deviceHasPassword">（已保存——留空则保留）</template></span>
+									<input v-model="deviceDraft.password" type="password" autocomplete="new-password" :placeholder="deviceHasPassword ? '已保存' : '没有密钥时可选'" />
 								</label>
 								<label class="settings-field settings-span-2">
-									<span>Proxy jump</span>
-									<input v-model="deviceDraft.proxyJump" type="text" spellcheck="false" placeholder="optional" />
+									<span>代理跳转</span>
+									<input v-model="deviceDraft.proxyJump" type="text" spellcheck="false" placeholder="可选" />
 								</label>
 							</div>
 							<p v-if="deviceStatus" class="settings-form-status" :class="{ bad: deviceBad }">{{ deviceStatus }}</p>
 							<div class="settings-form-actions">
-								<button v-if="deviceForm !== 'new'" type="button" class="settings-btn danger" :disabled="deviceBusy" @click="removeDevice()">Remove</button>
-								<button v-if="deviceHasPassword" type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="clearDevicePassword()">Clear password</button>
+								<button v-if="deviceForm !== 'new'" type="button" class="settings-btn danger" :disabled="deviceBusy" @click="removeDevice()">移除</button>
+								<button v-if="deviceHasPassword" type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="clearDevicePassword()">清除密码</button>
 								<span class="settings-grow"></span>
-								<button type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="deviceForm = null">Cancel</button>
-								<button type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="testDevice()">Test</button>
-								<button type="button" class="settings-btn primary" :disabled="deviceBusy" @click="saveDevice()">Save</button>
+								<button type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="deviceForm = null">取消</button>
+								<button type="button" class="settings-btn ghost" :disabled="deviceBusy" @click="testDevice()">测试</button>
+								<button type="button" class="settings-btn primary" :disabled="deviceBusy" @click="saveDevice()">保存</button>
 							</div>
 						</div>
 					</section>
@@ -8097,50 +8282,50 @@ onBeforeUnmount(() => {
 					<section v-else-if="settingsTab === 'about'" class="settings-panel">
 						<header class="settings-panel-head">
 							<div>
-								<h1>About</h1>
-								<p>What this page is running and where it keeps its files.</p>
+								<h1>关于</h1>
+								<p>此页面正在运行的内容以及文件保存位置。</p>
 							</div>
 						</header>
-						<div class="settings-section" data-settings-label="Version">
-							<div class="settings-about-row"><span>Version</span><strong>{{ state.version || "dev" }}</strong></div>
-							<div class="settings-about-row" v-if="state.update?.current"><span>Commit</span><code>{{ state.update.current }}</code></div>
+						<div class="settings-section" data-settings-label="版本">
+							<div class="settings-about-row"><span>版本</span><strong>{{ state.version || "dev" }}</strong></div>
+							<div class="settings-about-row" v-if="state.update?.current"><span>提交</span><code>{{ state.update.current }}</code></div>
 							<div class="settings-about-row" v-if="state.update?.outOfDate">
-								<span>Update</span>
+								<span>更新</span>
 								<strong>
 									<a href="#" @click.prevent="doUpdate" :class="{ 'update-busy': updateBusy }">
-										{{ updateBusy ? "Updating…" : `→ ${state.update.latest}` }}
+										{{ updateBusy ? "更新中…" : `→ ${state.update.latest}` }}
 									</a>
 								</strong>
 							</div>
-							<div class="settings-about-row"><span>Machine</span><strong>{{ state.machine?.label || "unknown" }}</strong></div>
-							<div class="settings-about-row"><span>Host</span><strong>{{ state.machine?.host || "unknown" }}</strong></div>
+							<div class="settings-about-row"><span>机器</span><strong>{{ state.machine?.label || "未知" }}</strong></div>
+							<div class="settings-about-row"><span>主机</span><strong>{{ state.machine?.host || "未知" }}</strong></div>
 						</div>
-						<div class="settings-section" data-settings-label="Paths">
-							<div class="settings-about-row"><span>Agent directory</span><code>{{ state.paths?.agent || "—" }}</code></div>
+						<div class="settings-section" data-settings-label="路径">
+							<div class="settings-about-row"><span>Agent 目录</span><code>{{ state.paths?.agent || "—" }}</code></div>
 							<div class="settings-about-row"><span>models.json</span><code>{{ state.paths?.models || "—" }}</code></div>
-							<div class="settings-about-row"><span>Sessions</span><code>{{ state.paths?.sessions || "—" }}</code></div>
-							<div class="settings-about-row"><span>Current session</span><code>{{ state.paths?.session || currentFile || "—" }}</code></div>
+							<div class="settings-about-row"><span>会话</span><code>{{ state.paths?.sessions || "—" }}</code></div>
+							<div class="settings-about-row"><span>当前会话</span><code>{{ state.paths?.session || currentFile || "—" }}</code></div>
 						</div>
 					</section>
 
 					<section v-else class="settings-panel settings-models">
 						<header class="settings-panel-head">
 							<div>
-								<h1>Models</h1>
+								<h1>模型</h1>
 								<p data-settings-label="models.json">
-									Providers and models from
-									<code :title="modelManager?.path">{{ modelManager?.path || "models.json" }}</code>.
+									来自以下文件的供应商和模型
+									<code :title="modelManager?.path">{{ modelManager?.path || "models.json" }}</code>。
 								</p>
 							</div>
 							<div v-if="!modelForm" class="settings-panel-actions">
-								<button type="button" class="settings-btn" data-settings-label="Add model" :disabled="modelManagerBusy" @click="startCreateModel">
-									Add model
+								<button type="button" class="settings-btn" data-settings-label="添加模型" :disabled="modelManagerBusy" @click="startCreateModel">
+									添加模型
 								</button>
-								<button type="button" class="settings-btn" data-settings-label="Add provider" :disabled="modelManagerBusy" @click="startCreateProvider">
-									Add provider
+								<button type="button" class="settings-btn" data-settings-label="添加供应商" :disabled="modelManagerBusy" @click="startCreateProvider">
+									添加供应商
 								</button>
 								<button type="button" class="settings-btn ghost" :disabled="modelManagerBusy" @click="loadModelManager">
-									Reload
+									重新载入
 								</button>
 							</div>
 						</header>
@@ -8152,28 +8337,28 @@ onBeforeUnmount(() => {
 			<template v-if="modelForm">
 				<div class="mm-editor">
 					<div class="mm-editor-head">
-						<button type="button" class="mm-back" :disabled="modelManagerBusy" title="Back" @click="cancelModelForm">
+						<button type="button" class="mm-back" :disabled="modelManagerBusy" title="返回" @click="cancelModelForm">
 							<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.8 3.8l-4.2 4.2 4.2 4.2" /></svg>
 						</button>
 						<h3 class="mm-editor-title ellipsis">
 							{{
 								modelForm.mode === "create"
-									? "New model"
+									? "新建模型"
 									: modelForm.mode === "provider"
 										? modelForm.defined
 											? modelForm.provider
-											: "New provider"
+											: "新建供应商"
 										: modelForm.name || modelForm.id
 							}}
 						</h3>
 						<span class="mm-chip ellipsis">
 							{{
 								modelForm.mode === "create"
-									? modelForm.provider || "provider"
+									? modelForm.provider || "供应商"
 									: modelForm.mode === "provider"
 										? modelForm.defined
-											? "provider"
-											: "new provider"
+											? "供应商"
+											: "新建供应商"
 										: `${modelForm.provider} · ${modelForm.id}`
 							}}
 						</span>
@@ -8183,19 +8368,19 @@ onBeforeUnmount(() => {
 						<!-- provider: everything the entry holds except its models and the key's value -->
 						<template v-if="modelForm.mode === 'provider'">
 							<section class="mm-section">
-								<div class="mm-section-head"><h4>{{ modelForm.mode === "provider" ? "Provider" : "Endpoint" }}</h4></div>
+								<div class="mm-section-head"><h4>{{ modelForm.mode === "provider" ? "供应商" : "接口" }}</h4></div>
 								<div class="mm-grid">
 									<label class="mm-field">
-										<span>Id</span>
+										<span>标识</span>
 										<input v-if="modelForm.defined" :value="modelForm.provider" disabled />
-										<input v-else v-model.trim="modelForm.provider" spellcheck="false" placeholder="provider id" />
+										<input v-else v-model.trim="modelForm.provider" spellcheck="false" placeholder="供应商标识" />
 									</label>
 									<label class="mm-field">
-										<span>Name</span>
-										<input v-model="modelForm.name" maxlength="200" placeholder="display name" />
+										<span>名称</span>
+										<input v-model="modelForm.name" maxlength="200" placeholder="显示名称" />
 									</label>
 									<label class="mm-field mm-span-2">
-										<span>Base URL <em>shared by every model without its own</em></span>
+										<span>Base URL <em>未单独设置时由所有模型共用</em></span>
 										<input v-model.trim="modelForm.baseUrl" spellcheck="false" placeholder="https://host/v1" />
 									</label>
 									<label class="mm-field">
@@ -8203,38 +8388,38 @@ onBeforeUnmount(() => {
 										<input v-model.trim="modelForm.api" list="mm-apis" spellcheck="false" placeholder="openai-completions" />
 									</label>
 									<label class="mm-field">
-										<span>Auth header <em>send the key as Authorization</em></span>
+										<span>认证头 <em>将密钥作为 Authorization 发送</em></span>
 										<span class="mm-switch"><input type="checkbox" v-model="modelForm.authHeader" /></span>
 									</label>
 									<label class="mm-field mm-span-2">
-										<span>API key <em>literal, $ENV_VAR or !command</em></span>
+										<span>API 密钥 <em>直接填写、$ENV_VAR 或 !command</em></span>
 										<input
 											v-model="modelForm.apiKey"
 											type="password"
 											autocomplete="off"
 											spellcheck="false"
-											:placeholder="modelForm.hasKey ? 'stored — type to replace' : 'none stored'"
+											:placeholder="modelForm.hasKey ? '已存储——输入以替换' : '未存储'"
 										/>
 									</label>
 									<label v-if="modelForm.hasKey" class="mm-check mm-span-2">
 										<input type="checkbox" v-model="modelForm.clearKey" />
-										<span>Remove the stored key</span>
+										<span>移除已存储的密钥</span>
 									</label>
 								</div>
 							</section>
 							<section class="mm-section">
-								<div class="mm-section-head"><h4>Advanced</h4></div>
-								<p class="mm-label">Headers</p>
+								<div class="mm-section-head"><h4>高级</h4></div>
+								<p class="mm-label">请求头</p>
 								<div class="mm-kv">
 									<div v-for="(header, index) in modelForm.headers" :key="index" class="mm-kv-row">
 										<input v-model="header.key" placeholder="x-header" spellcheck="false" />
-										<input v-model="header.value" placeholder="value" spellcheck="false" />
-										<button type="button" class="mm-kv-remove" title="Remove" @click="modelForm.headers.splice(index, 1)">×</button>
+										<input v-model="header.value" placeholder="值" spellcheck="false" />
+										<button type="button" class="mm-kv-remove" title="移除" @click="modelForm.headers.splice(index, 1)">×</button>
 									</div>
-									<button type="button" class="mm-add-row" @click="modelForm.headers.push({ key: '', value: '' })">+ header</button>
+									<button type="button" class="mm-add-row" @click="modelForm.headers.push({ key: '', value: '' })">+ 请求头</button>
 								</div>
 								<label class="mm-field mm-span-2 mm-textarea">
-									<span>Compat <em>JSON</em></span>
+									<span>兼容性 <em>JSON</em></span>
 									<textarea v-model="modelForm.compatText" rows="5" spellcheck="false" placeholder="{ &quot;supportsStore&quot;: true }"></textarea>
 								</label>
 							</section>
@@ -8246,21 +8431,21 @@ onBeforeUnmount(() => {
 								<div class="mm-grid">
 									<template v-if="modelForm.mode === 'create'">
 										<label class="mm-field">
-											<span>Provider</span>
-											<input v-model.trim="modelForm.provider" list="mm-providers" spellcheck="false" placeholder="provider id" />
+											<span>供应商</span>
+											<input v-model.trim="modelForm.provider" list="mm-providers" spellcheck="false" placeholder="供应商标识" />
 										</label>
 										<label class="mm-field">
-											<span>Model id</span>
-											<input v-model.trim="modelForm.id" maxlength="200" spellcheck="false" placeholder="id sent to the API" />
+											<span>模型标识</span>
+											<input v-model.trim="modelForm.id" maxlength="200" spellcheck="false" placeholder="发送给 API 的 id" />
 										</label>
 									</template>
 									<label class="mm-field mm-span-2">
-										<span>Name</span>
-										<input v-model="modelForm.name" maxlength="200" :placeholder="modelForm.id || 'display name'" />
+										<span>名称</span>
+										<input v-model="modelForm.name" maxlength="200" :placeholder="modelForm.id || '显示名称'" />
 									</label>
 									<template v-if="modelFormEndpoint">
 										<label class="mm-field mm-span-2">
-											<span>Base URL <em>empty inherits the provider</em></span>
+											<span>Base URL <em>留空则继承供应商</em></span>
 											<input
 												v-model.trim="modelForm.baseUrl"
 												spellcheck="false"
@@ -8269,55 +8454,55 @@ onBeforeUnmount(() => {
 										</label>
 										<label class="mm-field">
 											<span>API</span>
-											<input v-model.trim="modelForm.api" list="mm-apis" spellcheck="false" placeholder="inherit" />
+											<input v-model.trim="modelForm.api" list="mm-apis" spellcheck="false" placeholder="继承" />
 										</label>
 										<label v-if="modelFormNeedsEndpoint" class="mm-field">
-											<span>API key <em>stored on the new provider</em></span>
-											<input v-model="modelForm.apiKey" spellcheck="false" placeholder="sk-… or $ENV_VAR" />
+											<span>API 密钥 <em>存储在新的供应商上</em></span>
+											<input v-model="modelForm.apiKey" spellcheck="false" placeholder="sk-… 或 $ENV_VAR" />
 										</label>
 									</template>
 								</div>
 								<p v-if="!modelFormEndpoint && modelForm.mode === 'edit'" class="mm-note">
-									A <code>modelOverrides</code> row has no endpoint of its own — it uses the one from its provider.
+									modelOverrides 条目没有自己的接口——它使用所属供应商的接口。
 									<button type="button" class="mm-link" @click="startEditProvider(modelForm.provider)">
-										Edit {{ modelForm.provider }}
+										编辑 {{ modelForm.provider }}
 									</button>
 								</p>
 							</section>
 							<section class="mm-section">
-								<div class="mm-section-head"><h4>Capabilities</h4></div>
+								<div class="mm-section-head"><h4>能力</h4></div>
 								<div class="mm-grid">
 									<label class="mm-field">
-										<span>Context window</span>
+										<span>上下文窗口</span>
 										<input v-model="modelForm.contextWindow" type="number" min="1" step="1" />
 									</label>
 									<label class="mm-field">
-										<span>Max output tokens</span>
+										<span>最大输出 token</span>
 										<input v-model="modelForm.maxTokens" type="number" min="1" step="1" />
 									</label>
 									<label class="mm-check">
 										<input type="checkbox" v-model="modelForm.reasoning" />
-										<span>Reasoning model</span>
+										<span>推理模型</span>
 									</label>
 									<div class="mm-checks">
-										<span class="mm-label">Input</span>
-										<label class="mm-check"><input type="checkbox" checked disabled /><span>text</span></label>
-										<label class="mm-check"><input type="checkbox" value="image" v-model="modelForm.input" /><span>image</span></label>
+										<span class="mm-label">输入</span>
+										<label class="mm-check"><input type="checkbox" checked disabled /><span>文本</span></label>
+										<label class="mm-check"><input type="checkbox" value="image" v-model="modelForm.input" /><span>图像</span></label>
 									</div>
 								</div>
 							</section>
 
 							<section class="mm-section">
-								<div class="mm-section-head"><h4>Pricing</h4><span class="mm-hint">per 1M tokens</span></div>
+								<div class="mm-section-head"><h4>定价</h4><span class="mm-hint">每 100 万 token</span></div>
 								<div class="mm-grid mm-grid-4">
-									<label class="mm-field"><span>Input</span><input v-model="modelForm.cost.input" type="number" min="0" step="any" /></label>
-									<label class="mm-field"><span>Output</span><input v-model="modelForm.cost.output" type="number" min="0" step="any" /></label>
-									<label class="mm-field"><span>Cache read</span><input v-model="modelForm.cost.cacheRead" type="number" min="0" step="any" /></label>
-									<label class="mm-field"><span>Cache write</span><input v-model="modelForm.cost.cacheWrite" type="number" min="0" step="any" /></label>
+									<label class="mm-field"><span>输入</span><input v-model="modelForm.cost.input" type="number" min="0" step="any" /></label>
+									<label class="mm-field"><span>输出</span><input v-model="modelForm.cost.output" type="number" min="0" step="any" /></label>
+									<label class="mm-field"><span>缓存读取</span><input v-model="modelForm.cost.cacheRead" type="number" min="0" step="any" /></label>
+									<label class="mm-field"><span>缓存写入</span><input v-model="modelForm.cost.cacheWrite" type="number" min="0" step="any" /></label>
 								</div>
 								<div v-if="modelForm.tiers.length > 0" class="mm-tiers">
 									<div class="mm-tier mm-tier-head">
-										<span>Above tokens</span><span>Input</span><span>Output</span><span>Cache read</span><span>Cache write</span><span></span>
+										<span>超过 token</span><span>输入</span><span>输出</span><span>缓存读取</span><span>缓存写入</span><span></span>
 									</div>
 									<div v-for="(tier, index) in modelForm.tiers" :key="index" class="mm-tier">
 										<input v-model="tier.inputTokensAbove" type="number" min="1" step="1" />
@@ -8325,7 +8510,7 @@ onBeforeUnmount(() => {
 										<input v-model="tier.output" type="number" min="0" step="any" />
 										<input v-model="tier.cacheRead" type="number" min="0" step="any" />
 										<input v-model="tier.cacheWrite" type="number" min="0" step="any" />
-										<button type="button" class="mm-kv-remove" title="Remove tier" @click="modelForm.tiers.splice(index, 1)">×</button>
+										<button type="button" class="mm-kv-remove" title="移除档位" @click="modelForm.tiers.splice(index, 1)">×</button>
 									</div>
 								</div>
 								<button
@@ -8333,58 +8518,58 @@ onBeforeUnmount(() => {
 									class="mm-add-row"
 									@click="modelForm.tiers.push({ inputTokensAbove: 200000, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 })"
 								>
-									+ pricing tier
+									+ 定价档位
 								</button>
 							</section>
 
 							<section class="mm-section">
 								<details class="mm-advanced" :open="modelFormBlockCount > 0">
 									<summary>
-										<h4>Advanced</h4>
-										<span class="mm-hint">{{ modelFormBlockCount }} configured</span>
+										<h4>高级</h4>
+										<span class="mm-hint">已配置 {{ modelFormBlockCount }} 项</span>
 									</summary>
 									<div class="mm-adv-body">
-										<p class="mm-label">Thinking levels <em>a value to advertise, <code>null</code> to hide</em></p>
+										<p class="mm-label">思考级别 <em>要展示的值，<code>null</code> 表示隐藏</em></p>
 										<div class="mm-grid mm-grid-7">
 											<label v-for="level in THINKING_LEVELS" :key="level" class="mm-field mm-field-tiny">
 												<span>{{ level }}</span>
 												<input v-model="modelForm.levels[level]" spellcheck="false" placeholder="—" />
 											</label>
 										</div>
-										<p class="mm-label">Input limits</p>
+										<p class="mm-label">输入限制</p>
 										<div class="mm-grid mm-grid-4">
-											<label class="mm-field"><span>Request bytes</span><input v-model="modelForm.limits.maxRequestBytes" type="number" min="1" step="1" /></label>
-											<label class="mm-field"><span>Images / message</span><input v-model="modelForm.limits.maxPerMessage" type="number" min="1" step="1" /></label>
-											<label class="mm-field"><span>Images / request</span><input v-model="modelForm.limits.maxPerRequest" type="number" min="1" step="1" /></label>
-											<label class="mm-field"><span>Resize width</span><input v-model="modelForm.limits.maxWidth" type="number" min="1" step="1" /></label>
-											<label class="mm-field"><span>Resize height</span><input v-model="modelForm.limits.maxHeight" type="number" min="1" step="1" /></label>
-											<label class="mm-field"><span>Resize bytes</span><input v-model="modelForm.limits.maxBytes" type="number" min="1" step="1" /></label>
-											<label class="mm-field"><span>JPEG quality</span><input v-model="modelForm.limits.jpegQuality" type="number" min="1" max="100" step="1" /></label>
+											<label class="mm-field"><span>请求字节数</span><input v-model="modelForm.limits.maxRequestBytes" type="number" min="1" step="1" /></label>
+											<label class="mm-field"><span>图片数 / 消息</span><input v-model="modelForm.limits.maxPerMessage" type="number" min="1" step="1" /></label>
+											<label class="mm-field"><span>图片数 / 请求</span><input v-model="modelForm.limits.maxPerRequest" type="number" min="1" step="1" /></label>
+											<label class="mm-field"><span>缩放宽度</span><input v-model="modelForm.limits.maxWidth" type="number" min="1" step="1" /></label>
+											<label class="mm-field"><span>缩放高度</span><input v-model="modelForm.limits.maxHeight" type="number" min="1" step="1" /></label>
+											<label class="mm-field"><span>缩放字节数</span><input v-model="modelForm.limits.maxBytes" type="number" min="1" step="1" /></label>
+											<label class="mm-field"><span>JPEG 质量</span><input v-model="modelForm.limits.jpegQuality" type="number" min="1" max="100" step="1" /></label>
 										</div>
-										<p class="mm-label">Prompt cache</p>
+										<p class="mm-label">提示词缓存</p>
 										<div class="mm-grid mm-grid-4">
-											<label class="mm-field"><span>Short (minutes)</span><input v-model="modelForm.promptCache.short" type="number" min="1" step="any" /></label>
-											<label class="mm-field"><span>Long (minutes)</span><input v-model="modelForm.promptCache.long" type="number" min="1" step="any" /></label>
+											<label class="mm-field"><span>短（分钟）</span><input v-model="modelForm.promptCache.short" type="number" min="1" step="any" /></label>
+											<label class="mm-field"><span>长（分钟）</span><input v-model="modelForm.promptCache.long" type="number" min="1" step="any" /></label>
 										</div>
-										<p class="mm-label">Headers</p>
+										<p class="mm-label">请求头</p>
 										<div class="mm-kv">
 											<div v-for="(header, index) in modelForm.headers" :key="index" class="mm-kv-row">
 												<input v-model="header.key" placeholder="x-header" spellcheck="false" />
-												<input v-model="header.value" placeholder="value" spellcheck="false" />
-												<button type="button" class="mm-kv-remove" title="Remove" @click="modelForm.headers.splice(index, 1)">×</button>
+												<input v-model="header.value" placeholder="值" spellcheck="false" />
+												<button type="button" class="mm-kv-remove" title="移除" @click="modelForm.headers.splice(index, 1)">×</button>
 											</div>
-											<button type="button" class="mm-add-row" @click="modelForm.headers.push({ key: '', value: '' })">+ header</button>
+											<button type="button" class="mm-add-row" @click="modelForm.headers.push({ key: '', value: '' })">+ 请求头</button>
 										</div>
 										<label class="mm-field mm-textarea">
-											<span>Compat <em>JSON</em></span>
+											<span>兼容性 <em>JSON</em></span>
 											<textarea v-model="modelForm.compatText" rows="5" spellcheck="false" placeholder="{ &quot;supportsStore&quot;: true }"></textarea>
 										</label>
 										<label class="mm-field mm-textarea">
-											<span>Sampling params <em>JSON</em></span>
+											<span>采样参数 <em>JSON</em></span>
 											<textarea v-model="modelForm.samplingText" rows="4" spellcheck="false" placeholder="{ &quot;temperature&quot;: 0.7 }"></textarea>
 										</label>
 										<label class="mm-field mm-textarea">
-											<span>Sampling per thinking level <em>JSON, keyed by level</em></span>
+											<span>按思考级别的采样参数 <em>JSON，按级别键控</em></span>
 											<textarea v-model="modelForm.samplingLevelText" rows="4" spellcheck="false" placeholder="{ &quot;high&quot;: { &quot;temperature&quot;: 1 } }"></textarea>
 										</label>
 									</div>
@@ -8398,21 +8583,21 @@ onBeforeUnmount(() => {
 						<span class="mm-save-state" :class="{ dirty: modelFormDirty }">
 							{{
 								modelForm.mode === "create" || (modelForm.mode === "provider" && !modelForm.defined)
-									? "Not saved yet"
+									? "尚未保存"
 									: modelFormDirty
-										? "Unsaved changes"
-										: "Saved"
+										? "有未保存的改动"
+										: "已保存"
 							}}
 						</span>
 						<span class="settings-grow"></span>
-						<button type="button" class="mm-secondary" :disabled="modelManagerBusy" @click="cancelModelForm">Cancel</button>
+						<button type="button" class="mm-secondary" :disabled="modelManagerBusy" @click="cancelModelForm">取消</button>
 						<button
 							type="button"
 							class="mm-primary"
 							:disabled="modelManagerBusy || !modelManager.writable || (modelForm.mode === 'edit' && !modelFormDirty) || (modelForm.mode === 'provider' && modelForm.defined && !modelFormDirty)"
 							@click="saveModelForm"
 						>
-							{{ modelManagerBusy ? "Saving…" : modelForm.mode === "create" ? "Add model" : "Save" }}
+							{{ modelManagerBusy ? "保存中…" : modelForm.mode === "create" ? "添加模型" : "保存" }}
 						</button>
 					</footer>
 				</div>
@@ -8428,7 +8613,7 @@ onBeforeUnmount(() => {
 							:class="{ active: !modelProviderFilter }"
 							@click="modelProviderFilter = ''"
 						>
-							<span class="mm-rail-name">All models</span>
+							<span class="mm-rail-name">全部模型</span>
 							<span class="mm-rail-count">{{ modelManager.models.length }}</span>
 						</button>
 						<button
@@ -8437,18 +8622,18 @@ onBeforeUnmount(() => {
 							type="button"
 							class="mm-rail-row"
 							:class="{ active: modelProviderFilter === provider.id }"
-							:title="provider.defined ? provider.id : `${provider.id} - registered by an extension`"
+							:title="provider.defined ? provider.id : `${provider.id} — 由扩展注册`"
 							@click="modelProviderFilter = modelProviderFilter === provider.id ? '' : provider.id"
 						>
 							<span class="mm-rail-name ellipsis">{{ provider.id }}</span>
-							<span v-if="!provider.defined" class="mm-rail-ext">ext</span>
+							<span v-if="!provider.defined" class="mm-rail-ext">扩展</span>
 							<span class="mm-rail-count">{{ provider.rows }}</span>
 						</button>
 					</aside>
 
 					<section class="mm-main">
 						<div class="mm-toolbar">
-							<input v-model="modelFilter" class="mm-filter" placeholder="Filter models" />
+							<input v-model="modelFilter" class="mm-filter" placeholder="筛选模型" />
 							<span class="mm-toolbar-count">{{ visibleModels.length }} / {{ modelManager.models.length }}</span>
 						</div>
 
@@ -8457,10 +8642,10 @@ onBeforeUnmount(() => {
 						<div class="mm-rows">
 							<div v-for="group in modelGroups" :key="group.provider" class="mm-group">
 								<div class="mm-group-head" :data-settings-label="group.provider">
-									<span class="mm-group-label">Provider</span>
+									<span class="mm-group-label">供应商</span>
 									<p class="mm-group-name ellipsis" :title="group.provider">{{ group.provider }}</p>
 									<p class="mm-group-url ellipsis" :title="group.info?.entry?.baseUrl">
-										{{ group.info?.entry?.baseUrl || "no endpoint" }}
+										{{ group.info?.entry?.baseUrl || "无接口" }}
 									</p>
 									<button
 										v-if="group.info?.defined"
@@ -8468,9 +8653,9 @@ onBeforeUnmount(() => {
 										class="mm-group-edit"
 										@click="startEditProvider(group.info)"
 									>
-										Edit
+										编辑
 									</button>
-									<span v-else class="mm-group-ext">extension</span>
+									<span v-else class="mm-group-ext">扩展</span>
 								</div>
 							<div
 								v-for="row in group.rows"
@@ -8480,11 +8665,11 @@ onBeforeUnmount(() => {
 								:data-settings-label="row.name || row.id"
 							>
 								<template v-if="modelDelete && modelDelete.provider === row.provider && modelDelete.id === row.id">
-									<p class="mm-row-confirm">Delete “{{ modelDelete.name }}”?</p>
+									<p class="mm-row-confirm">删除“{{ modelDelete.name }}”？</p>
 									<div class="mm-row-actions">
-										<button type="button" class="mm-secondary" :disabled="modelManagerBusy" @click="modelDelete = null">Cancel</button>
+										<button type="button" class="mm-secondary" :disabled="modelManagerBusy" @click="modelDelete = null">取消</button>
 										<button type="button" class="mm-danger" :disabled="modelManagerBusy" @click="confirmDeleteModel">
-											{{ modelManagerBusy ? "Deleting…" : "Delete" }}
+											{{ modelManagerBusy ? "删除中…" : "删除" }}
 										</button>
 									</div>
 								</template>
@@ -8492,25 +8677,25 @@ onBeforeUnmount(() => {
 									<button type="button" class="mm-row-main" @click="startEditModel(row)">
 										<span class="mm-row-line">
 											<span class="mm-row-name ellipsis">{{ row.name || row.id }}</span>
-											<span v-if="row.current" class="mm-tag current">current</span>
-											<span v-if="row.source === 'overrides'" class="mm-tag" title="Stored as a modelOverrides entry">override</span>
-											<span v-if="!row.available" class="mm-tag warn" title="No credentials for this provider yet">no key</span>
+											<span v-if="row.current" class="mm-tag current">当前</span>
+											<span v-if="row.source === 'overrides'" class="mm-tag" title="作为 modelOverrides 条目存储">覆盖</span>
+											<span v-if="!row.available" class="mm-tag warn" title="此供应商还没有凭据">无密钥</span>
 											<span
 												v-if="row.blocks.length > 0"
 												class="mm-tag"
-												:title="`also sets ${row.blocks.join(', ')}`"
+												:title="`还设置了 ${row.blocks.join(', ')}`"
 											>
-												{{ row.blocks.length }} advanced
+												{{ row.blocks.length }} 项高级
 											</span>
 										</span>
 										<span class="mm-row-line mm-row-sub">
 											<span class="mm-row-mono ellipsis">{{ row.id }}</span>
-											<span class="mm-row-mono">{{ compact(row.contextWindow) }} ctx · {{ compact(row.maxTokens) }} out</span>
-											<span class="mm-row-mono ellipsis">{{ row.endpoint || "no endpoint" }}</span>
+											<span class="mm-row-mono">{{ compact(row.contextWindow) }} ctx · {{ compact(row.maxTokens) }} 输出</span>
+											<span class="mm-row-mono ellipsis">{{ row.endpoint || "无接口" }}</span>
 										</span>
 									</button>
 									<div class="mm-row-actions">
-										<button type="button" class="mm-icon" title="Edit this model" @click="startEditModel(row)">
+										<button type="button" class="mm-icon" title="编辑此模型" @click="startEditModel(row)">
 											<svg viewBox="0 0 16 16" aria-hidden="true">
 												<path d="M11.2 2.3l2.5 2.5-8 8-3.4.9.9-3.4 8-8z" />
 												<path d="M9.6 4l2.4 2.4" />
@@ -8520,7 +8705,7 @@ onBeforeUnmount(() => {
 											type="button"
 											class="mm-icon"
 											:disabled="row.source === 'none'"
-											:title="row.source === 'none' ? 'Nothing in models.json to delete' : 'Delete this model'"
+											:title="row.source === 'none' ? 'models.json 中没有可删除的项' : '删除此模型'"
 											@click="askDeleteModel(row)"
 										>
 											<svg viewBox="0 0 16 16" aria-hidden="true">
@@ -8531,7 +8716,7 @@ onBeforeUnmount(() => {
 								</template>
 							</div>
 							</div>
-							<p v-if="visibleModels.length === 0" class="mm-empty">No models</p>
+							<p v-if="visibleModels.length === 0" class="mm-empty">没有模型</p>
 						</div>
 					</section>
 				</div>
@@ -8543,7 +8728,7 @@ onBeforeUnmount(() => {
 				</datalist>
 			</template>
 						</template>
-						<p v-else class="settings-loading">{{ modelManagerError || "Loading models…" }}</p>
+						<p v-else class="settings-loading">{{ modelManagerError || "正在载入模型…" }}</p>
 					</section>
 				</div>
 			</main>

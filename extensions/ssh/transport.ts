@@ -6,9 +6,7 @@
  * script is evaluated from an argument - not from stdin - which leaves stdin free for the frames
  * that follow, so the same connection carries every command the session runs.
  *
- * Requests are serialized. Two conversations on one device therefore queue behind each other
- * instead of interleaving their output, which is the right trade for a shell: the alternative is a
- * protocol with per-request multiplexing and out-of-order output that no tool expects.
+ * The helper multiplexes concurrent requests by their id over the same connection.
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
@@ -115,31 +113,46 @@ export class RemoteHost {
 
 	private async ensure(): Promise<void> {
 		if (this.closed) throw new Error(`ssh ${this.alias}: connection was closed`);
+		if (this.opening) return this.opening;
 		if (this.child) return;
 		this.opening ??= (async () => {
 			const child = spawn(sshBinary(), [...this.sshArgs, this.script], {
 				stdio: ["pipe", "pipe", "pipe"],
 				env: { ...process.env, ...this.sshEnv },
 			});
-			// A dead ssh surfaces through `exit`; the stdin error that follows is noise.
+			// The child reports the failure on error or close.
 			child.stdin.on("error", () => {});
 			child.stdout.setEncoding("utf8");
-			child.stdout.on("data", (chunk: string) => this.read(chunk));
+			child.stdout.on("data", (chunk: string) => {
+				if (this.child === child) this.read(chunk);
+			});
 			child.stderr.setEncoding("utf8");
 			child.stderr.on("data", (chunk: string) => {
-				this.stderr = (this.stderr + chunk).slice(-4000);
+				if (this.child === child) this.stderr = (this.stderr + chunk).slice(-4000);
 			});
-			child.on("exit", (code, signal) => this.died(code, signal));
+			child.on("error", (error) => {
+				if (this.child !== child) return;
+				this.stderr = error.message;
+				this.died(null, null);
+			});
+			child.on("close", (code, signal) => {
+				if (this.child === child) this.died(code, signal);
+			});
 			this.child = child;
 			this.stderr = "";
 			this.buffer = "";
 			// A round trip is the only proof that ssh authenticated and the helper is running: a wrong
 			// key, a closed port or a login shell that refuses the command fails here, once, with the
 			// ssh message, instead of somewhere inside a turn.
-			await this.roundTrip(
-				(id) => `PING ${id}`,
-				60_000,
-			);
+			try {
+				await this.roundTrip((id) => `PING ${id}`, 60_000);
+			} catch (error) {
+				if (this.child === child) {
+					this.child = undefined;
+					child.kill();
+				}
+				throw error;
+			}
 		})().finally(() => {
 			this.opening = undefined;
 		});
@@ -155,8 +168,15 @@ export class RemoteHost {
 			this.frame(line);
 			index = this.buffer.indexOf("\n");
 		}
-		// A device that talks a lot without newlines (a progress bar) must not grow this forever.
-		if (this.buffer.length > 4_000_000) this.buffer = "";
+		// READ returns up to 4,000,000 bytes in one base64 frame (5,333,336 characters).
+		if (this.buffer.length > 6_000_000) {
+			const id = /^OK (\d+) /.exec(this.buffer)?.[1];
+			if (id) {
+				this.pending.get(id)?.fail(new Error("ssh response exceeds frame limit"));
+				this.pending.delete(id);
+			}
+			this.buffer = "";
+		}
 	}
 
 	private frame(line: string): void {
@@ -235,7 +255,7 @@ export class RemoteHost {
 		});
 	}
 
-	/** A short request/response, serialized behind whatever else the device is doing. */
+	/** Short requests share the connection and match replies by frame id. */
 	private async callRaw(frame: (id: string) => string, budgetMs = 60_000): Promise<string> {
 		return this.start(() => this.roundTrip(frame, budgetMs));
 	}
@@ -247,15 +267,14 @@ export class RemoteHost {
 
 	exec(command: string, cwd: string, options: RemoteExecOptions = {}): Promise<{ exitCode: number | null }> {
 		const seconds = options.timeout && options.timeout > 0 ? Math.round(options.timeout) : 0;
-		// The command itself can run for as long as it likes: the timer only notices a dead channel,
-		// and aborts where the signal asked for it. An aborted command keeps running on the device,
-		// which is honest - there is nobody left to read its output.
+		// Leave time for the remote timeout to deliver its exit status.
 		const budget = (seconds > 0 ? seconds * 1000 : 3_600_000) + 30_000;
 		return this.start(
 			() =>
 				new Promise<{ exitCode: number | null }>((resolve, reject) => {
 				const id = `${++this.counter}`;
 				const timer = setTimeout(() => {
+					options.signal?.removeEventListener("abort", onAbort);
 					this.pending.delete(id);
 					reject(new Error(`ssh ${this.alias}: no answer within ${Math.round(budget / 1000)}s`));
 				}, budget);
@@ -303,6 +322,7 @@ export class RemoteHost {
 				try {
 					this.write(`EXEC ${id} ${field(cwd)} ${field(seconds > 0 ? String(seconds) : "")} ${encode(command)}`);
 				} catch (error) {
+					options.signal?.removeEventListener("abort", onAbort);
 					clearTimeout(timer);
 					this.pending.delete(id);
 					reject(error instanceof Error ? error : new Error(messageOf(error)));
@@ -394,8 +414,9 @@ export class RemoteHost {
 			// a temporary directory that is already gone is not a problem
 		}
 		const child = this.child;
-		this.child = undefined;
 		if (!child) return;
+		// No future close event belongs to this transport. Settle pending calls now.
+		this.died(null, null);
 		try {
 			child.stdin.write("BYE\n");
 			child.stdin.end();

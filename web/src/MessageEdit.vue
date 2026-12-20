@@ -17,11 +17,14 @@ const props = defineProps({
 	item: { type: Object, required: true },
 	// the branch is being moved: the card stays, its buttons do not
 	busy: { type: Boolean, default: false },
+	interrupt: Boolean,
+	waiting: Boolean,
 	// what was typed so far, when this card had to be unmounted (the transcript only keeps a window
 	// of rows mounted, so scrolling far enough away would otherwise lose the edit)
 	draft: { type: Object, default: null },
 	// Chat inlines text instead of handing the model a path it has no tool to read.
 	chat: { type: Boolean, default: false },
+	sendKey: { type: String, default: "enter" },
 });
 
 // `notice` is the composer's toast: the card is too small for its own error line
@@ -40,7 +43,7 @@ const images = ref(
 );
 const files = ref(initial.files.map((file, index) => ({ ...file, id: index })));
 // dropped-but-not-yet-uploaded files and pasted images share one id space with the restored ones
-let seq = 0;
+let seq = Math.max(images.value.length, files.value.length);
 const dragging = ref(false);
 
 const box = ref(null);
@@ -178,20 +181,28 @@ function onDrop(event) {
 }
 
 /** Split a drop into pictures and files; a type the browser forgot is read from the header. */
+const pendingDrops = ref(0);
 async function attachDropped(dropped) {
-	const pictures = [];
-	const rest = [];
-	for (const file of dropped) {
-		const picture = await asImageFile(file);
-		if (picture) pictures.push(picture);
-		else rest.push(file);
+	pendingDrops.value++;
+	try {
+		const pictures = [];
+		const rest = [];
+		for (const file of dropped) {
+			const picture = await asImageFile(file);
+			if (picture) pictures.push(picture);
+			else rest.push(file);
+		}
+		if (pictures.length > 0) await addImages(pictures);
+		if (rest.length > 0) await addFiles(rest);
+	} catch (error) {
+		emit("notice", error.message || "无法读取附件");
+	} finally {
+		pendingDrops.value--;
 	}
-	if (pictures.length > 0) await addImages(pictures);
-	if (rest.length > 0) await addFiles(rest);
 }
 
 const uploading = computed(() => files.value.some((file) => !file.path && typeof file.text !== "string"));
-const preparing = computed(() => images.value.some((image) => image.loading));
+const preparing = computed(() => pendingDrops.value > 0 || images.value.some((image) => image.loading));
 const fileSize = (file) => {
 	if (file.reading) return "Reading…";
 	if (typeof file.text === "string") return formatBytes(file.size ?? file.text.length);
@@ -218,6 +229,7 @@ watch([text, images, files], () => emit("draft", draftOf()));
 
 function submit() {
 	if (props.busy || empty.value) return;
+	if (props.waiting) return emit("notice", "原消息正在保存或处理，请稍后发送");
 	if (uploading.value) {
 		emit("notice", "still uploading, try again in a moment");
 		return;
@@ -229,10 +241,10 @@ function submit() {
 	emit("submit", draftOf());
 }
 
-/** Enter sends, Shift+Enter is a newline - the composer's own rule. */
 function onKeydown(event) {
-	if (event.key !== "Enter" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-	if (event.isComposing) return;
+	if (event.key !== "Enter" || event.altKey || event.isComposing || event.keyCode === 229) return;
+	const modifier = event.ctrlKey || event.metaKey;
+	if (props.sendKey === "ctrl-enter" ? !modifier : modifier || event.shiftKey) return;
 	event.preventDefault();
 	submit();
 }
@@ -266,22 +278,23 @@ function onKeydown(event) {
 				ref="box"
 				v-model="text"
 				rows="1"
-				placeholder="Edit this prompt"
+				aria-label="编辑消息内容"
+				placeholder="编辑消息"
 				:disabled="busy"
 				@input="resize"
 				@paste="onPaste"
 				@keydown="onKeydown"
 			></textarea>
 			<div class="edit-foot">
-				<button type="button" class="edit-cancel" :disabled="busy" @click="emit('cancel')">Cancel</button>
+				<button type="button" class="edit-cancel" :disabled="busy" @click="emit('cancel')">取消</button>
 				<button
 					type="button"
 					class="edit-send"
-					:disabled="busy || empty || uploading || preparing"
-					:title="uploading ? 'Uploading…' : preparing ? 'Preparing the image…' : 'Send'"
+					:disabled="busy || waiting || empty || uploading || preparing"
+					:title="interrupt ? '停止当前回复，从这条消息重新开始' : '从这条消息重新开始'"
 					@click="submit"
 				>
-					{{ busy ? "Sending…" : uploading ? "Uploading…" : preparing ? "Preparing…" : "Send" }}
+					{{ busy ? "处理中…" : uploading ? "上传中…" : preparing ? "准备中…" : waiting ? "等待保存…" : interrupt ? "停止并重新发送" : "重新发送" }}
 					<svg v-if="!busy" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12V4M4 8l4-4 4 4" /></svg>
 				</button>
 			</div>

@@ -9,6 +9,8 @@
  * /webui off    stop
  */
 
+import { sweepCacheTmp } from "./cache/temporary.ts";
+import { ImageConfigError, loadImageConfig, publicImageConfig, saveImageConfig } from "./config/image.ts";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, rmSync, type Dirent } from "node:fs";
@@ -183,8 +185,7 @@ const PROJECTS_ROOT = join(dirname(getAgentDir()), "project");
 /** Upper bound on the folders one directory read returns to the picker. */
 const BROWSE_DIR_MAX = 200;
 /**
- * Temp locations are sandbox runs (tests, throwaway agents), never projects: their sessions stay
- * out of every list and the files are removed the moment a scan reads them. The OS temp dir and
+ * Keep local temporary projects out of the sidebar without removing files. The OS temp dir and
  * TMPDIR/TEMP/TMP cover Windows (%LOCALAPPDATA%\Temp, C:\Windows\Temp) and the Unix roots; a
  * drive letter or "/" on its own is dropped, so one bad value cannot match every session.
  */
@@ -254,59 +255,12 @@ interface ProjectGroupInfo {
 const trackedUploadDirs = new Set<string>();
 
 function trackUploadDir(dir: string): void {
+	if (trackedUploadDirs.has(dir)) return;
 	trackedUploadDirs.add(dir);
 	if (trackedUploadDirs.size !== 1) return;
 	process.once("exit", () => {
 		for (const path of trackedUploadDirs) rmSync(path, { recursive: true, force: true });
 	});
-}
-
-function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** A stray with no pid to ask: give it a day before a start may delete it. */
-const STRAY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** Real process ids stay below this; a date-like name (`20261216-...`) is a stray, not an owner. */
-const MAX_PLAUSIBLE_PID = 4_194_304;
-
-/** The pid whose run owns a cache-tmp entry, or undefined when the name carries none. */
-function ownerPid(name: string): number | undefined {
-	const head = name.startsWith("askpass-") ? name.split("-")[1] : name.split("-")[0];
-	const pid = Number(head);
-	return Number.isInteger(pid) && pid > 0 && pid <= MAX_PLAUSIBLE_PID ? pid : undefined;
-}
-
-/**
- * Empty the cache tmp of what dead runs left: `<pid>-<token>` upload dirs and
- * `askpass-<pid>-<random>` dirs go at once when their pid is dead. Everything else - stray temp
- * now that TMPDIR points here - goes only once it is a day old, so a concurrent nife's fresh
- * files survive.
- */
-async function sweepCacheTmp(): Promise<void> {
-	const entries = await readdir(UPLOAD_ROOT).catch(() => [] as string[]);
-	const cutoff = Date.now() - STRAY_MAX_AGE_MS;
-	for (const name of entries) {
-		const pid = ownerPid(name);
-		if (pid !== undefined && pidAlive(pid)) continue;
-		const path = join(UPLOAD_ROOT, name);
-		if (pid === undefined) {
-			const mtime = await stat(path)
-				.then((s) => s.mtimeMs)
-				.catch(() => Date.now());
-			if (Date.now() - mtime < STRAY_MAX_AGE_MS) continue; // a fresh stray may be in use
-		}
-		try {
-			await rm(path, { recursive: true, force: true });
-		} catch {
-			// another process may have removed it first
-		}
-	}
 }
 
 async function ensureUploadDir(b: Bridge): Promise<string> {
@@ -363,7 +317,12 @@ interface Bridge {
 	port: number;
 	token: string;
 	clients: Set<ServerResponse>;
-	pending: Map<string, (value: unknown) => void>;
+	eventId?: number;
+	pinWrite?: Promise<void>;
+	pending: Map<string, ((value: unknown) => void) & { request?: Record<string, unknown> }>;
+	dialogFallback?: ReturnType<typeof setTimeout>;
+	sweep?: ReturnType<typeof setInterval>;
+	stopped?: boolean;
 	patchedUI: ExtensionUIContext | undefined;
 	orig: OriginalUI | undefined;
 	/** Subagent dispatches currently running, keyed by tool call id. */
@@ -429,6 +388,7 @@ interface Bridge {
 	hostLive: { text: string; thinking: string } | null;
 	/** The terminal session's run state, so its sidebar row shows the same dot as a background one. */
 	hostRunning?: boolean;
+	hostAbortId?: string;
 	hostDone?: boolean;
 	/** Shared auth/model catalogue for workers; created on the first background run. */
 	modelRuntime?: Promise<ModelRuntime>;
@@ -471,8 +431,22 @@ const SWITCH_COMMAND = "webui-session";
 const store = globalThis as unknown as { __nifeWebui?: Bridge };
 const PATCHED = Symbol.for("nife-webui.patched");
 
+/** nife's delta can carry the entire partial message. The browser only consumes these fields. */
+function displayDelta(event: { type?: unknown; delta?: unknown; error?: unknown } | undefined) {
+	if (!event) return;
+	if (event.type === "text_delta" || event.type === "thinking_delta") {
+		return { type: event.type, delta: String(event.delta ?? "") };
+	}
+	if (event.type === "error") {
+		const error = event.error as { errorMessage?: string } | undefined;
+		return { type: "error", error: { errorMessage: error?.errorMessage ?? "request failed" } };
+	}
+}
+
 function broadcast(b: Bridge, payload: unknown): void {
-	const line = `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+	if (b.clients.size === 0) return;
+	b.eventId = (b.eventId ?? 0) + 1;
+	const line = `id: ${b.eventId}\nevent: message\ndata: ${JSON.stringify(payload)}\n\n`;
 	for (const client of b.clients) client.write(line);
 }
 
@@ -523,51 +497,28 @@ function rememberCurrent(b: Bridge): void {
 	if (file) b.workspaceFiles[workspaceKey(currentWorkspace(b), b.ctx.cwd)] = file;
 }
 
-/** A header-only session file: enough for switchSession, invisible in Recents until it has a message. */
-async function writeSessionHeader(path: string, cwd: string, device?: string): Promise<void> {
-	// nife names files `<timestamp>_<session-id>.jsonl`; keep the header id in step with it.
-	const name = basename(path);
-	const at = name.lastIndexOf("_");
-	const id = (at >= 0 ? name.slice(at + 1, -".jsonl".length) : "") || randomUUID();
-	// `webui.device` is the only record of "this conversation runs on that machine": the cwd stays the
-	// real remote path, so every tool, every path in the transcript and every project label is honest.
-	const header = {
-		type: "session",
-		version: SESSION_VERSION,
-		id,
-		timestamp: new Date().toISOString(),
-		cwd,
-		...(device ? { webui: { device } } : {}),
-	};
-	await mkdir(dirname(path), { recursive: true });
-	try {
-		await writeFile(path, `${JSON.stringify(header)}\n`, { encoding: "utf8", flag: "wx" });
-	} catch (error) {
-		// Another process created it between existsSync and here; keep its contents.
-		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-	}
-}
-
+/** Create only files owned by this bridge. Nife reserves its own path before
+ * the first prompt and must be the first writer to that path (exclusive create). */
 async function createSessionFile(dir: string, cwd: string, device?: string): Promise<string> {
 	const timestamp = new Date().toISOString();
-	const path = join(dir, `${timestamp.replace(/[:.]/g, "-")}_${randomUUID()}.jsonl`);
-	await writeSessionHeader(path, cwd, device);
+	const id = randomUUID();
+	const path = join(dir, `${timestamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
+	const header = { type: "session", version: SESSION_VERSION, id, timestamp, cwd, ...(device ? { webui: { device } } : {}) };
+	await mkdir(dir, { recursive: true });
+	await writeFile(path, `${JSON.stringify(header)}\n`, { encoding: "utf8", flag: "wx" });
 	return path;
 }
 
 /** The session the selector should land on for this project: last active, recent, or a fresh one. */
 async function workspaceSessionPath(b: Bridge, workspace: Workspace, cwd: string, device?: string): Promise<string> {
 	const remembered = b.workspaceFiles[workspaceKey(workspace, cwd, device)];
-	if (remembered) {
-		if (existsSync(remembered)) return remembered;
-		// nife only writes a new session on its first message. We already left that manager behind, so
-		// writing the header now lets the selector return to the same empty New Work / New Chat.
-		await writeSessionHeader(remembered, cwd);
-		return remembered;
-	}
+	const host = hostFile(b);
+	// attachSession recognizes the live terminal path even before it exists.
+	// A missing file from a former session may have been deleted intentionally.
+	if (remembered && ((host && samePath(host, remembered)) || existsSync(remembered))) return remembered;
 	const sessions = await projectSessionsForCwd(b, workspace, cwd, device);
-	const recent = sessions.find((session) => session.messageCount > 0);
-	return recent?.path ?? createSessionFile(workspaceDir(b, workspace), cwd);
+	const recent = sessions.find((session) => session.messageCount > 0 && (!device || session.cwd === cwd));
+	return recent?.path ?? createSessionFile(workspaceDir(b, workspace), cwd, device);
 }
 
 /** Create a header for a project and move the runtime there. */
@@ -598,12 +549,27 @@ function forward(payload: Record<string, unknown>): void {
 }
 
 /** Ask the browser. Returns "tui" when no browser is attached so the caller falls back. */
-function ask<T>(b: Bridge, kind: DialogKind, payload: Record<string, unknown>): Promise<T | "tui"> {
+type DialogOptions = { signal?: AbortSignal; timeout?: number };
+
+function ask<T>(b: Bridge, kind: DialogKind, payload: Record<string, unknown>, opts?: DialogOptions): Promise<T | "tui"> {
 	if (b.clients.size === 0) return Promise.resolve("tui");
 	const id = randomBytes(6).toString("hex");
 	return new Promise<T | "tui">((done) => {
-		b.pending.set(id, (value) => done(value as T | "tui"));
-		broadcast(b, { type: "dialog", id, kind, ...payload });
+		const request = { type: "dialog", id, kind, ...payload };
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cancel = () => finish(undefined);
+		const finish = (value: unknown) => {
+			if (!b.pending.delete(id)) return;
+			clearTimeout(timer);
+			opts?.signal?.removeEventListener("abort", cancel);
+			broadcast(b, { type: "dialog_closed", id });
+			done(value as T | "tui");
+		};
+		b.pending.set(id, Object.assign(finish, { request }));
+		if (opts?.signal?.aborted) return cancel();
+		opts?.signal?.addEventListener("abort", cancel, { once: true });
+		if (opts?.timeout && opts.timeout > 0) timer = setTimeout(cancel, opts.timeout);
+		broadcast(b, request);
 	});
 }
 
@@ -623,15 +589,15 @@ function patchDialogs(ctx: ExtensionContext, b: Bridge): void {
 	b.orig = orig;
 
 	ui.confirm = async (title, message, opts) => {
-		const answer = await ask<boolean>(b, "confirm", { title, message });
+		const answer = await ask<boolean>(b, "confirm", { title, message }, opts);
 		return answer === "tui" ? orig.confirm(title, message, opts) : answer === true;
 	};
 	ui.select = async (title, options, opts) => {
-		const answer = await ask<string>(b, "select", { title, options });
+		const answer = await ask<string>(b, "select", { title, options }, opts);
 		return answer === "tui" ? orig.select(title, options, opts) : answer;
 	};
 	ui.input = async (title, placeholder, opts) => {
-		const answer = await ask<string>(b, "input", { title, placeholder });
+		const answer = await ask<string>(b, "input", { title, placeholder }, opts);
 		return answer === "tui" ? orig.input(title, placeholder, opts) : answer;
 	};
 	ui.editor = async (title, prefill) => {
@@ -701,19 +667,16 @@ function availableModels(ctx: ExtensionContext): AnyModel[] {
  * it to offer "edit and rerun" on a prompt the reader just sent (before this, the pencil only showed
  * up after a reload, because only a snapshot carried ids).
  */
-function entryIdOfMessage(b: Bridge, message: unknown): string | undefined {
+function entryIdOfMessage(manager: TargetManager, message: unknown): string | undefined {
 	// a prompt was appended at the leaf a moment ago: the id is within the last few entries
-	const tail = b.ctx.sessionManager.getBranch().slice(-8);
-	let newest: { id: string; message: unknown } | undefined;
+	const tail = manager.getBranch().slice(-8);
+	const timestamp = (message as { timestamp?: unknown }).timestamp;
 	for (let index = tail.length - 1; index >= 0; index -= 1) {
 		const entry = tail[index];
 		if (entry.type !== "message") continue;
 		if (entry.message === message) return entry.id;
-		newest ??= { id: entry.id, message: entry.message };
+		if (timestamp !== undefined && entry.message.timestamp === timestamp && sameMessageContent(entry.message, message)) return entry.id;
 	}
-	// the manager may hold a copy rather than the event's object: compare with the newest message,
-	// which is the one just written (a prompt can be large, so this runs at most once)
-	if (newest && sameMessageContent(newest.message, message)) return newest.id;
 	return undefined;
 }
 
@@ -728,39 +691,27 @@ function sameMessageContent(left: unknown, right: unknown): boolean {
 	}
 }
 
-/**
- * Tell every open tab which entry a prompt just landed in. Persistence happens a microtask after the
- * extension handler returns, so the lookup is retried briefly rather than guessed.
- */
-function announceMessageEntry(b: Bridge, message: unknown): void {
-	const role = (message as { role?: string } | undefined)?.role;
-	// only prompts can be edited, so nothing else is worth an id on the wire
-	if (role !== "user") return;
-	announceSessionFile(b);
+/** Both the CLI and worker emit message_end before appending the prompt.
+ * Correlate its eventual ID with this exact bubble, even for repeated text. */
+function publishPrompt(b: Bridge, target: Target, message: object): void {
+	const manager = targetManager(b, target);
+	const key = randomUUID();
+	const sid = target.sid;
+	const path = target.kind === "worker" ? target.worker.path : hostFile(b);
+	const tag = { sid, path, ...(target.kind === "worker" && target.worker.private ? { private: true } : {}) };
+	broadcast(b, { ...tag, type: "message_end", message: { ...message, promptKey: key } });
+	if (target.kind === "host") announceSessionFile(b);
 	const attempt = (left: number) => {
 		if (store.__nifeWebui !== b) return;
-		const entryId = entryIdOfMessage(b, message);
+		if (target.kind === "host" ? b.ctx.sessionManager !== manager : b.workers.get(sid) !== target.worker) return;
+		const entryId = entryIdOfMessage(manager, message);
 		if (entryId) {
-			broadcast(b, { type: "entry_id", entryId, sid: "host", path: b.ctx.sessionManager.getSessionFile() ?? undefined });
-			return;
+			broadcast(b, { ...tag, type: "entry_id", entryId, promptKey: key });
+		} else if (left > 0) {
+			setTimeout(() => attempt(left - 1), 100).unref();
 		}
-		// Persistence is a microtask, but a slow disk (Windows, a large prompt) can take longer than
-		// the first few tries. Keep asking for a few seconds; the page falls back to this on settle.
-		if (left > 0) setTimeout(() => attempt(left - 1), 150);
 	};
-	setTimeout(() => attempt(40), 0);
-}
-
-/** Last-resort id announcement once a turn settles: the newest prompt is the one that was just written. */
-function announceNewestUserEntry(b: Bridge): void {
-	if (store.__nifeWebui !== b) return;
-	const messages = contextMessages(b.ctx.sessionManager);
-	for (let index = messages.length - 1; index >= 0; index -= 1) {
-		const message = messages[index];
-		if (message.role !== "user" || !message.entryId) continue;
-		broadcast(b, { type: "entry_id", entryId: message.entryId, sid: "host", path: b.ctx.sessionManager.getSessionFile() ?? undefined });
-		return;
-	}
+	setTimeout(() => attempt(30), 0).unref();
 }
 
 /** A new session file is created with its first prompt, a microtask after `message_end`. Tell the
@@ -837,7 +788,7 @@ async function autoTitle(b: Bridge): Promise<void> {
 	b.titleTried.add(id);
 	const title = await suggestTitle(b, model, contextMessages(manager));
 	// The live context may have moved on while the title request ran: never name a different session.
-	if (!title || manager.getSessionId() !== id || manager.getSessionName()) return;
+	if (!title || b.ctx.sessionManager.getSessionId() !== id || manager.getSessionId() !== id || manager.getSessionName()) return;
 	b.api.setSessionName(title);
 	invalidateSessions(b);
 	broadcast(b, { type: "sessions_changed" });
@@ -845,14 +796,14 @@ async function autoTitle(b: Bridge): Promise<void> {
 
 /** Same naming rule for a background session, written through the worker's own manager. */
 async function autoTitleWorker(b: Bridge, worker: Worker): Promise<void> {
-	if (worker.running || worker.titleTried) return;
+	if (worker.private || worker.running || worker.titleTried) return;
 	const id = worker.manager.getSessionId();
 	if (worker.manager.getSessionName()) return;
 	const model = worker.session?.model;
 	if (!model) return;
 	worker.titleTried = true;
 	const title = await suggestTitle(b, model, contextMessages(worker.manager));
-	if (!title || worker.manager.getSessionId() !== id || worker.manager.getSessionName()) return;
+	if (!title || b.workers.get(worker.sid) !== worker || worker.manager.getSessionId() !== id || worker.manager.getSessionName()) return;
 	worker.manager.appendSessionInfo(title);
 	invalidateSessions(b);
 	broadcast(b, { type: "sessions_changed" });
@@ -1043,12 +994,12 @@ function promptLabel(message: { content?: unknown }): string {
 
 function taskIndex(messages: { role: string; content?: unknown }[]): { index: number; label: string }[] {
 	const tasks: { index: number; label: string }[] = [];
-	for (let index = 0; index < messages.length; index += 1) {
+	for (let index = messages.length - 1; index >= 0 && tasks.length < TASK_MAX; index -= 1) {
 		const message = messages[index];
 		if (message.role !== "user") continue;
 		tasks.push({ index, label: promptLabel(message) });
 	}
-	const trimmed = tasks.slice(-TASK_MAX);
+	const trimmed = tasks.reverse();
 	// The rail has to cover the whole transcript, or the top mark leaves rows above it that no mark
 	// points at. After compaction the first row is the summary, not a prompt, so label it as such.
 	const head = messages[0];
@@ -1136,10 +1087,10 @@ function statsOf(messages: TranscriptMessage[]) {
 		}
 		const usage = message.role === "assistant" || message.role === "toolResult" ? message.usage : undefined;
 		if (usage) {
-			stats.input += usage.input;
-			stats.output += usage.output;
-			stats.cacheRead += usage.cacheRead;
-			stats.cacheWrite += usage.cacheWrite;
+			stats.input += usage.input ?? 0;
+			stats.output += usage.output ?? 0;
+			stats.cacheRead += usage.cacheRead ?? 0;
+			stats.cacheWrite += usage.cacheWrite ?? 0;
 			stats.cost += usage.cost?.total ?? 0;
 		}
 	}
@@ -1174,9 +1125,8 @@ interface Worker {
 	device?: string;
 	workspace: Workspace;
 	/**
-	 * 隐私对话: the conversation lives only in this process's memory. Nothing is ever written to
-	 * disk - no session file, no listing, no search - so closing it, or ending this process, leaves
-	 * no record behind. `path` is a synthetic label (`private:<session id>`), never a real file.
+	 * Private transcripts stay in memory. Tools and providers can still have external effects.
+	 * The synthetic path is a row identifier only.
 	 */
 	private?: boolean;
 	manager: SessionManager;
@@ -1186,6 +1136,7 @@ interface Worker {
 	opening?: Promise<{ ok: true; session: AgentSession } | { ok: false; message: string }>;
 	unsub?: () => void;
 	running: boolean;
+	lastAbortId?: string;
 	/** Page setting: make this run explain each tool call before executing it. */
 	explainCommands: boolean;
 	/** The turn finished while the page was looking at another session: the sidebar shows a dot. */
@@ -1232,7 +1183,7 @@ function runningSessionRows(b: Bridge): Record<string, unknown>[] {
 		});
 	}
 	for (const worker of [...b.workers.values()].sort((left, right) => right.lastUsed - left.lastUsed)) {
-		if ((!worker.running && !worker.done) || seen.has(pathKey(worker.path))) continue;
+		if ((!worker.private && !worker.running && !worker.done) || seen.has(pathKey(worker.path))) continue;
 		seen.add(pathKey(worker.path));
 		rows.push({
 			sid: worker.sid,
@@ -1339,9 +1290,10 @@ function entryThinking(manager: TargetManager): string | undefined {
 	return undefined;
 }
 
-/** The session the page is looking at: what the sidebar marks as current and what a new turn joins. */
-function viewedTarget(b: Bridge): Target {
-	return targetOf(b, b.viewSid) ?? { kind: "host", sid: "host" };
+/** Older clients omitted sid. A tab that supplies one must never inherit another tab's focus. */
+function pageTarget(b: Bridge, url: URL): Target | null {
+	const sid = url.searchParams.get("sid");
+	return sid === null ? targetOf(b, b.viewSid) ?? { kind: "host", sid: "host" } : requestTarget(b, sid);
 }
 
 function broadcastStatus(b: Bridge, worker: Worker): void {
@@ -1415,9 +1367,11 @@ function closeRuntime(worker: Worker): void {
 
 function disposeWorker(b: Bridge, worker: Worker): void {
 	b.workers.delete(worker.sid);
+	for (const finish of b.pending.values()) if (finish.request?.sid === worker.sid) finish(undefined);
 	// a private conversation was never in the path index: its `path` is a label, not a file
 	if (!worker.private && b.workersByPath.get(pathKey(worker.path)) === worker.sid) b.workersByPath.delete(pathKey(worker.path));
 	closeRuntime(worker);
+	if (worker.private) broadcast(b, { type: "private_closed", sid: worker.sid, path: worker.path });
 	if (b.viewSid === worker.sid) focusSession(b, "host");
 	// after the removal above, so the worker itself is not counted as still using the device
 	releaseRemote(b, worker.device);
@@ -1601,8 +1555,7 @@ async function createAttachedSession(
 /**
  * 隐私对话 (private conversation): the same background runtime as any new Work session, but the
  * session manager keeps everything in memory. No session file is ever written, so the conversation
- * cannot be listed, resumed, renamed, searched or restored - when the page closes it, walks away
- * from it, or this process ends, no record remains anywhere. The synthetic path is a row key for
+ * cannot be restored from disk or indexed for search. The synthetic path is a row key for
  * the sidebar and the event stream, not a file.
  */
 function createPrivateSession(b: Bridge, cwd: string): AttachOutcome & { path?: string; cwd?: string; workspace?: Workspace } {
@@ -1718,16 +1671,16 @@ function workerModelRuntime(b: Bridge): Promise<ModelRuntime> {
 function workerUI(b: Bridge, worker: Worker): ExtensionUIContext {
 	const tag = () => ({ sid: worker.sid, path: worker.path, workerName: workerName(worker) });
 	const base: Record<string, unknown> = {
-		confirm: async (title: string, message: string) => {
-			const answer = await ask<boolean>(b, "confirm", { title, message, ...tag() });
+		confirm: async (title: string, message: string, opts?: DialogOptions) => {
+			const answer = await ask<boolean>(b, "confirm", { title, message, ...tag() }, opts);
 			return answer === true;
 		},
-		select: async (title: string, options: string[]) => {
-			const answer = await ask<string>(b, "select", { title, options, ...tag() });
+		select: async (title: string, options: string[], opts?: DialogOptions) => {
+			const answer = await ask<string>(b, "select", { title, options, ...tag() }, opts);
 			return answer === "tui" ? undefined : answer;
 		},
-		input: async (title: string, placeholder?: string) => {
-			const answer = await ask<string>(b, "input", { title, placeholder, ...tag() });
+		input: async (title: string, placeholder?: string, opts?: DialogOptions) => {
+			const answer = await ask<string>(b, "input", { title, placeholder, ...tag() }, opts);
 			return answer === "tui" ? undefined : answer;
 		},
 		editor: async (title: string, prefill?: string) => {
@@ -1903,6 +1856,7 @@ async function askApproval(
 		detail: approval.detail,
 		approval: true,
 		toolName: approval.tool,
+		workerName: target.device ? `${target.device}:${target.cwd}` : target.cwd,
 		sid: target.sid,
 		path: target.path,
 	});
@@ -2043,6 +1997,10 @@ function openWorkerSession(
 				}
 				if (saved) await session.setModel(saved as never);
 			}
+			if (b.workers.get(worker.sid) !== worker) {
+				session.dispose();
+				return { ok: false as const, message: "session gone" };
+			}
 			worker.session = session;
 			// The page owns codemode for every runtime it drives: a conversation started while the switch
 			// was on must come up with the same tools, not nife's bare default.
@@ -2088,20 +2046,16 @@ function workerEvent(b: Bridge, worker: Worker, event: { type: string } & Record
 					worker.live.text += `\n${error?.errorMessage ?? "request failed"}`;
 				}
 			}
-			push({ type: "message_update", delta });
+			const update = displayDelta(delta);
+			if (update) push({ type: "message_update", delta: update });
 			break;
 		}
 		case "message_end": {
 			const message = event.message as { role?: string; display?: boolean } | undefined;
 			if (!message) return;
-			if (!isHiddenMessage(message as never)) push({ type: "message_end", message });
-			break;
-		}
-		case "entry_appended": {
-			const entry = event.entry as { id?: string; type?: string; message?: { role?: string } } | undefined;
-			if (entry?.type === "message" && entry.message?.role === "user" && entry.id) {
-				push({ type: "entry_id", entryId: entry.id });
-			}
+			if (message.role === "assistant") worker.live = null;
+			if (message.role === "user") publishPrompt(b, { kind: "worker", worker, sid: worker.sid }, message);
+			else if (!isHiddenMessage(message as never)) push({ type: "message_end", message });
 			break;
 		}
 		case "agent_start":
@@ -2115,10 +2069,12 @@ function workerEvent(b: Bridge, worker: Worker, event: { type: string } & Record
 			worker.live = null;
 			worker.lastUsed = Date.now();
 			worker.done = b.viewSid !== worker.sid;
-			push({ type: "agent_settled", aborted: Boolean(event.aborted) });
+			if (event.aborted) worker.lastAbortId = randomUUID();
+			push({ type: "agent_settled", aborted: Boolean(event.aborted), lastAbortId: worker.lastAbortId });
 			invalidateSessions(b);
 			broadcastStatus(b, worker);
-			void autoTitleWorker(b, worker);
+			if (b.stopped) disposeWorker(b, worker);
+			else void autoTitleWorker(b, worker);
 			break;
 		case "turn_end":
 			broadcastStats(b, { kind: "worker", sid: worker.sid, worker });
@@ -2169,11 +2125,13 @@ async function promptWorker(
 	explainCommands: boolean,
 ): Promise<{ ok: true } | { ok: false; message: string }> {
 	if (worker.running) return { ok: false, message: "busy" };
-	// The setting travels with the prompt: a worker can outlive the page setting that created it.
-	worker.explainCommands = explainCommands;
 	// The model check needs the runtime, and a worker is built on its first prompt anyway.
 	const opened = await ensureWorkerSession(b, worker);
 	if (!opened.ok) return { ok: false, message: opened.message };
+	// Concurrent requests can both have waited for the same cold runtime.
+	if (b.workers.get(worker.sid) !== worker) return { ok: false, message: "session gone" };
+	if (worker.running) return { ok: false, message: "busy" };
+	worker.explainCommands = explainCommands;
 	const model = opened.session.model;
 	if (images.length > 0 && !model?.input?.includes("image")) {
 		return { ok: false, message: `${model?.id ?? "this model"} does not accept images` };
@@ -2188,8 +2146,11 @@ async function promptWorker(
 			.catch((error: unknown) => {
 				worker.running = false;
 				worker.live = null;
+				if (b.stopped) return disposeWorker(b, worker);
+				if (b.workers.get(worker.sid) !== worker) return;
 				broadcast(b, {
 					type: "agent_settled",
+					private: worker.private,
 					sid: worker.sid,
 					path: worker.path,
 					aborted: false,
@@ -2872,11 +2833,12 @@ function applyCodemodePreference(b: Bridge): void {
 function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 	const manager = targetManager(b, target);
 	const messages = contextMessages(manager);
-	const page = pageOf(messages, messages.length);
+	const page = metaOnly ? undefined : pageOf(messages, messages.length);
 	const model = displayModel(b, target);
 	const stats = statsOf(messages);
 	return {
 		sid: target.sid,
+		eventId: b.eventId ?? 0,
 		kind: target.kind,
 		version: WEBUI_VERSION,
 		machine: MACHINE,
@@ -2905,6 +2867,7 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 			name: model.name,
 		})),
 		streaming: targetRunning(b, target),
+		lastAbortId: target.kind === "host" ? b.hostAbortId : target.worker.lastAbortId,
 		// Reading never needs a runtime, so a conversation opened while all the slots are busy is still
 		// fully viewable - the composer just cannot start a turn until one finishes.
 		runtime: target.kind === "host" ? true : usableWorkerRuntime(target.worker),
@@ -2914,7 +2877,7 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		// one, and saying so is cheaper than letting the model discover it by failing.
 		tools: toolSnapshot(b, target),
 		// what the assistant has streamed so far, so switching back mid-turn is not a blank bubble
-		live: target.kind === "host" ? b.hostLive : target.worker.live,
+		...(!metaOnly && { live: target.kind === "host" ? b.hostLive : target.worker.live }),
 		usage: targetUsage(b, target),
 		proxy: proxyState(b),
 		// the footer button only exists when a tunnel can actually be made
@@ -2932,9 +2895,9 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		update: b.updateInfo ?? null,
 		// the transcript reads `messages` and asks for older pages with `loadedFrom` as the cursor;
 		// the reasoning inside a collapsed row arrives when that row is opened
-		messages: metaOnly ? [] : page.messages.map(slimMessage),
+		messages: page?.messages.map(slimMessage) ?? [],
 		messageCount: messages.length,
-		loadedFrom: page.from,
+		...(page && { loadedFrom: page.from }),
 		tasks: taskIndex(messages),
 	};
 }
@@ -3021,7 +2984,12 @@ async function serveStatic(pathname: string, res: ServerResponse, title = pageTi
 				.replace(/<title>[^<]*<\/title>/, () => `<title>${escapeHtml(title)}</title><link rel="icon" href="${FAVICON}">`);
 			return send(res, 200, html, "text/html; charset=utf-8");
 		}
-		send(res, 200, body, CONTENT_TYPES[extname(file)] ?? "application/octet-stream");
+		res.writeHead(200, {
+			"content-type": CONTENT_TYPES[extname(file)] ?? "application/octet-stream",
+			"cache-control": /^assets\/.+-[\w-]{8}\.[\w]+$/.test(relative) ? "private, max-age=31536000, immutable" : "no-store",
+			"x-content-type-options": "nosniff",
+		});
+		res.end(body);
 	} catch {
 		send(res, 404, `not found: ${pathname}`);
 	}
@@ -3058,7 +3026,7 @@ async function readSessionRef(path: string): Promise<SessionRef | null> {
 		try {
 			const info = await handle.stat();
 			if (!info.isFile()) return null;
-			const buffer = Buffer.alloc(64 * 1024);
+			const buffer = Buffer.allocUnsafe(Math.min(info.size, 64 * 1024));
 			const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
 			const chunk = buffer.subarray(0, bytesRead);
 			const newline = chunk.indexOf(0x0a);
@@ -3123,20 +3091,42 @@ async function nifeSessionDirs(): Promise<string[]> {
 	}
 }
 
+// Requests share a scan only within one cache generation. Invalidation replaces the
+// cache object, so an older scan cannot repopulate the new cache after a turn or delete.
+const scans = new WeakMap<object, Map<string, Promise<unknown>>>();
+function sharedScan<T>(cache: object, key: string, scan: () => Promise<T>): Promise<T> {
+	let pending = scans.get(cache);
+	if (!pending) scans.set(cache, (pending = new Map()));
+	const active = pending.get(key);
+	if (active) return active as Promise<T>;
+	const job = scan().finally(() => pending.delete(key));
+	pending.set(key, job);
+	return job;
+}
+
 async function workspaceRefs(b: Bridge, workspace: Workspace): Promise<SessionRef[]> {
 	const cached = b.sessionIndexCache[workspace];
 	if (cached && Date.now() - cached.at < INDEX_CACHE_MS) return cached.refs;
+	const cache = b.sessionIndexCache;
+	return sharedScan(cache, workspace, async () => {
+		const refs = await scanWorkspace(b, workspace);
+		cache[workspace] = { at: Date.now(), refs };
+		return refs;
+	});
+}
+
+async function scanWorkspace(b: Bridge, workspace: Workspace): Promise<SessionRef[]> {
 	const dirs = new Set<string>();
 	const add = (dir: string) => dirs.add(resolve(dir));
 	const currentDir = b.ctx.sessionManager.getSessionDir();
 	if (workspace === "work") {
 		add(WORK_SESSION_DIR);
 		if (b.legacyWorkDir) add(b.legacyWorkDir);
-		if (targetWorkspace(b, viewedTarget(b)) === "work" && currentDir) add(currentDir);
+		if (currentWorkspace(b) === "work" && currentDir) add(currentDir);
 		for (const dir of await nifeSessionDirs()) add(dir);
 	} else if (workspace === "agent") {
 		add(AGENT_SESSION_DIR);
-		if (targetWorkspace(b, viewedTarget(b)) === "agent" && currentDir) add(currentDir);
+		if (currentWorkspace(b) === "agent" && currentDir) add(currentDir);
 	} else {
 		add(CHAT_SESSION_DIR);
 		if (b.legacyWorkDir) add(join(b.legacyWorkDir, LEGACY_CHAT_DIR));
@@ -3147,37 +3137,14 @@ async function workspaceRefs(b: Bridge, workspace: Workspace): Promise<SessionRe
 		for (const dir of await nifeSessionDirs()) add(join(dir, LEGACY_CHAT_DIR));
 	}
 	const groups = await mapLimit([...dirs], 8, sessionRefsIn);
-	// Files a running runtime is writing to: temp cleanup must never pull one of those out from under it.
-	const live = new Set<string>();
-	const hostSession = b.ctx.sessionManager.getSessionFile();
-	if (hostSession) live.add(resolve(hostSession));
-	for (const worker of b.workers.values()) live.add(resolve(worker.path));
+	// Discovery cannot tell if another process is writing a session, or if a
+	// project called "temp" holds valuable history. Only filter the sidebar.
 	const byPath = new Map<string, SessionRef>();
-	let dropped = false;
 	for (const ref of groups.flat()) {
-		// A session whose project or file lives under a temp path is a throwaway run: forget the row
-		// and delete the file, so neither this scan nor the next one has to look at it again. The
-		// session this process is running is never deleted, even when it happens to live there.
-		//
-		// `ref.device` is the exception that matters: its cwd is a path *on another machine*, where
-		// `/tmp/build` is a perfectly ordinary place to work. Judging it by this machine's temp roots
-		// deleted device conversations the moment the sidebar scanned for them.
-		if (!ref.device && (isTempPath(ref.cwd) || isTempPath(ref.path))) {
-			if (!live.has(resolve(ref.path))) {
-				await rm(ref.path, { force: true }).catch(() => {});
-				dropped = true;
-			}
-			for (const [key, path] of Object.entries(b.workspaceFiles)) {
-				if (path === ref.path) delete b.workspaceFiles[key];
-			}
-			continue;
-		}
+		if (!ref.device && (isTempPath(ref.cwd) || isTempPath(ref.path))) continue;
 		byPath.set(ref.path, ref);
 	}
-	// The per-project cache may still hold the sessions that were just removed with their files.
-	if (dropped) b.projectSessionCache = {};
 	const refs = [...byPath.values()].sort((left, right) => right.modified.getTime() - left.modified.getTime());
-	b.sessionIndexCache[workspace] = { at: Date.now(), refs };
 	return refs;
 }
 
@@ -3253,17 +3220,15 @@ async function sessionInfoFromPath(path: string): Promise<SidebarSession | null>
 		if (!header) return null;
 		let messageCount = 0;
 		let firstMessage = "";
-		const texts: string[] = [];
 		for (const entry of manager.getEntries()) {
 			if (entry.type !== "message") continue;
 			messageCount += 1;
+			if (firstMessage) continue;
 			for (const message of sessionEntryToContextMessages(entry)) {
 				const role = (message as { role?: string }).role;
-				if (role !== "user" && role !== "assistant") continue;
-				const text = searchableText(message);
-				if (!text) continue;
-				texts.push(text);
-				if (!firstMessage && role === "user") firstMessage = text;
+				if (role !== "user") continue;
+				firstMessage = searchableText(message).replace(/\s+/g, " ").trim().slice(0, SESSION_TITLE_MAX);
+				if (firstMessage) break;
 			}
 		}
 		const created = new Date(header.timestamp);
@@ -3271,7 +3236,7 @@ async function sessionInfoFromPath(path: string): Promise<SidebarSession | null>
 		return {
 			path,
 			id: manager.getSessionId(),
-			cwd: manager.getCwd(),
+			cwd: device && typeof header.cwd === "string" ? header.cwd : manager.getCwd(),
 			...(typeof device === "string" && device ? { device } : {}),
 			name: manager.getSessionName(),
 			parentSessionPath: header.parentSession,
@@ -3279,7 +3244,7 @@ async function sessionInfoFromPath(path: string): Promise<SidebarSession | null>
 			modified: info.mtime,
 			messageCount,
 			firstMessage: firstMessage || "(no messages)",
-			allMessagesText: texts.join(" "),
+			allMessagesText: "", // search reads its own index, sidebar caches only a label
 		};
 	} catch {
 		return null;
@@ -3291,6 +3256,15 @@ async function projectSessionsForCwd(b: Bridge, workspace: Workspace, cwd: strin
 	const key = `${workspace}\n${device ? `ssh:${device.toLowerCase()}` : projectKey(undefined, cwd)}`;
 	const cached = b.projectSessionCache[key];
 	if (cached && Date.now() - cached.at < SESSION_CACHE_MS) return cached.sessions;
+	const cache = b.projectSessionCache;
+	return sharedScan(cache, key, async () => {
+		const sessions = await scanProject(b, workspace, cwd, device);
+		cache[key] = { at: Date.now(), sessions };
+		return sessions;
+	});
+}
+
+async function scanProject(b: Bridge, workspace: Workspace, cwd: string, device?: string): Promise<SessionInfo[]> {
 	const refs = (await workspaceRefs(b, workspace)).filter((ref) => {
 		if (!ref.hasMessage) return false;
 		// a device group is every path on that device; everything else is one local project
@@ -3302,7 +3276,6 @@ async function projectSessionsForCwd(b: Bridge, workspace: Workspace, cwd: strin
 	const sessions = infos
 		.filter((session): session is SessionInfo => session !== null && session.messageCount > 0)
 		.sort((left, right) => right.modified.getTime() - left.modified.getTime());
-	b.projectSessionCache[key] = { at: Date.now(), sessions };
 	return sessions;
 }
 
@@ -3317,12 +3290,13 @@ async function allSessionPaths(b: Bridge): Promise<Set<string>> {
 }
 
 /** `~` is the user's home; relative names are resolved from the current project, not this process. */
-function projectPath(b: Bridge, value: string): string {
+function projectPath(b: Bridge, viewed: Target, value: string): string {
 	const input = value.trim();
 	if (!input) return PROJECTS_ROOT;
 	if (input === "~") return homedir();
 	if (input.startsWith("~/") || input.startsWith("~\\")) return resolve(homedir(), input.slice(2));
-	return resolve(b.ctx.cwd || PROJECTS_ROOT, input);
+	const cwd = viewed.kind === "worker" && viewed.worker.device ? b.ctx.cwd : targetCwd(b, viewed);
+	return resolve(cwd || PROJECTS_ROOT, input);
 }
 
 /** The device list as the page sees it: what this extension saved, plus what was probed. */
@@ -3389,7 +3363,7 @@ async function listProjects(b: Bridge) {
 			workspaceRefs(b, "agent"),
 		]);
 		const recent = [...work, ...chat, ...agent].sort((left, right) => right.modified.getTime() - left.modified.getTime());
-		for (const ref of recent) if (ref.cwd && ref.hasMessage) add(ref.cwd, "recent");
+		for (const ref of recent) if (!ref.device && ref.cwd && ref.hasMessage) add(ref.cwd, "recent");
 	} catch {
 		// the picker still works with the default path and the current project
 	}
@@ -3397,8 +3371,7 @@ async function listProjects(b: Bridge) {
 }
 
 /** Sidebar metadata: every project, but no transcript bodies. */
-async function listGroups(b: Bridge): Promise<unknown> {
-	const viewed = viewedTarget(b);
+async function listGroups(b: Bridge, viewed: Target): Promise<unknown> {
 	const refs = await workspaceRefs(b, targetWorkspace(b, viewed));
 	const groups = projectGroups(b, refs, { cwd: targetCwd(b, viewed), device: viewed.kind === "worker" ? viewed.worker.device : undefined });
 	// Only projects with a saved conversation are listed. The current project is not injected as an
@@ -3440,8 +3413,7 @@ function sessionRow(b: Bridge, session: SidebarSession): Record<string, unknown>
 	};
 }
 
-async function listSessions(b: Bridge, cwd: string, device?: string): Promise<unknown> {
-	const viewed = viewedTarget(b);
+async function listSessions(b: Bridge, viewed: Target, cwd: string, device?: string): Promise<unknown> {
 	// Header-only sessions are the empty target of a workspace switch; they join Recents with their
 	// first message, not before.
 	const sessions = await projectSessionsForCwd(b, targetWorkspace(b, viewed), cwd, device);
@@ -3722,6 +3694,7 @@ async function deleteSessionFile(
 
 function requestSwitch(b: Bridge, args: string): Promise<SwitchOutcome> {
 	if (!b.ctx.isIdle()) return Promise.resolve({ ok: false, message: "stop the current turn first" });
+	if (b.switchRequest) return Promise.resolve({ ok: false, message: "会话正在切换，请稍后重试" });
 	const api = b.api;
 	return new Promise<SwitchOutcome>((resolve) => {
 		const timer = setTimeout(() => {
@@ -3734,8 +3707,39 @@ function requestSwitch(b: Bridge, args: string): Promise<SwitchOutcome> {
 		};
 		b.switchRequest = settle;
 		// Dispatch through the runtime so the command handler receives a real command context.
-		api.sendUserMessage(`/${SWITCH_COMMAND} ${args}`, { expandPromptTemplates: true });
+		try {
+			api.sendUserMessage(`/${SWITCH_COMMAND} ${args}`, { expandPromptTemplates: true });
+		} catch (error) {
+			if (b.switchRequest === settle) b.switchRequest = undefined;
+			settle({ ok: false, message: error instanceof Error ? error.message : "切换失败" });
+		}
 	});
+}
+
+/** Older WebUI versions wrote a header into the terminal's reserved path.
+ * Reopen only a matching, header-only file through the CLI. Never truncate,
+ * remove, or append to a file the terminal did not load. */
+async function recoverEmptyHost(b: Bridge, file: string): Promise<SwitchOutcome> {
+	const manager = b.ctx.sessionManager;
+	const header = manager.getHeader();
+	if (!header || hasMessages(b.ctx)) return { ok: true };
+	const conflict = { ok: false, message: "会话文件与终端状态不一致。请在终端重新打开该会话，原文件已保留。" };
+	let disk;
+	try {
+		if ((await stat(file)).size > 16_384) return conflict;
+		disk = JSON.parse(await readFile(file, "utf8"));
+	} catch {
+		return conflict;
+	}
+	if (disk?.type !== "session" || disk.id !== header.id || typeof disk.cwd !== "string" ||
+		!samePath(disk.cwd, header.cwd) || manager !== b.ctx.sessionManager) return conflict;
+	if (disk.timestamp === header.timestamp) return { ok: true };
+	if (basename(file) !== `${header.timestamp.replace(/[:.]/g, "-")}_${header.id}.jsonl` ||
+		disk.version !== SESSION_VERSION || disk.webui || disk.parentSession || header.parentSession) return conflict;
+	const resumed = await requestSwitch(b, `resume ${file}`);
+	if (!resumed.ok) return resumed;
+	return b.ctx.sessionManager.getSessionId() === header.id &&
+		b.ctx.sessionManager.getHeader()?.timestamp === disk.timestamp ? { ok: true } : conflict;
 }
 
 /**
@@ -3803,7 +3807,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	const url = new URL((req.url ?? "/").replace(/^\/+/, "/"), `http://127.0.0.1:${b.port}`);
 	const { path, mount } = routePath(req, url.pathname);
 	// NIFE_WEBUI_DEBUG=1 shows what a tunnel actually forwarded, prefix included.
-	if (DEBUG && (mount || req.url !== path)) console.error(`webui ${req.method} ${req.url} -> ${path}`);
+	if (DEBUG && (mount || req.url !== path)) console.error(`webui ${req.method} ${url.pathname} -> ${path}`);
 
 	// Static assets carry no session data and are requested without the token.
 	if (req.method === "GET" && !path.startsWith("/api/")) {
@@ -3964,7 +3968,9 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	}
 
 	if (req.method === "GET" && path === "/api/dirs") {
-		const target = projectPath(b, url.searchParams.get("path") ?? "~");
+		const viewed = pageTarget(b, url);
+		if (!viewed) return send(res, 404, "unknown session");
+		const target = projectPath(b, viewed, url.searchParams.get("path") ?? "~");
 		try {
 			if (!(await stat(target)).isDirectory()) return send(res, 400, `不是文件夹：${target}`);
 		} catch {
@@ -4075,16 +4081,20 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	}
 
 	if (req.method === "GET" && path === "/api/groups") {
-		return send(res, 200, JSON.stringify(await listGroups(b)), "application/json");
+		const viewed = pageTarget(b, url);
+		if (!viewed) return send(res, 404, "unknown session");
+		return send(res, 200, JSON.stringify(await listGroups(b, viewed)), "application/json");
 	}
 
 	if (req.method === "GET" && path === "/api/sessions") {
+		const viewed = pageTarget(b, url);
+		if (!viewed) return send(res, 404, "unknown session");
 		const cwd = url.searchParams.get("cwd");
 		const device = url.searchParams.get("device") || undefined;
 		return send(
 			res,
 			200,
-			JSON.stringify(await listSessions(b, cwd ?? targetCwd(b, viewedTarget(b)), device)),
+			JSON.stringify(await listSessions(b, viewed, cwd ?? targetCwd(b, viewed), device)),
 			"application/json",
 		);
 	}
@@ -4108,20 +4118,24 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!mode) return send(res, 400, "mode must be work, chat or agent");
 		const paths = normalizePinnedPaths(body.paths);
 		if (!paths.ok) return send(res, 400, paths.error);
-		const store = await loadPinnedStore();
-		store[mode] = paths.value;
-		await savePinnedStore(store);
-		return send(res, 200, JSON.stringify({ mode, paths: store[mode] }), "application/json");
+		const entries = paths.value;
+		// A single file holds all workspaces. Serialize the read/modify/rename sequence.
+		b.pinWrite = (b.pinWrite ?? Promise.resolve()).catch(() => {}).then(async () => {
+			const store = await loadPinnedStore();
+			store[mode] = entries;
+			await savePinnedStore(store);
+		});
+		await b.pinWrite;
+		return send(res, 200, JSON.stringify({ mode, paths: entries }), "application/json");
 	}
 
-	if (req.method === "GET" && path === "/api/sessions/pins") {
+	if ((req.method === "POST" || req.method === "GET") && path === "/api/sessions/pins") {
 		// Pins are the page's own list of paths, so they can span projects, devices and workspaces.
 		// One request answers "what is in the pinned section" without expanding their groups.
-		const wanted = (url.searchParams.get("paths") ?? "")
-			.split(",")
-			.map((entry) => entry.trim())
-			.filter((entry) => entry.length > 0)
-			.slice(0, 200);
+		const raw = req.method === "POST" ? (await readJson(req, 64 * 1024)).paths : (url.searchParams.get("paths") ?? "").split(",").filter(Boolean);
+		const normalized = normalizePinnedPaths(raw);
+		if (!normalized.ok) return send(res, 400, normalized.error);
+		const wanted = normalized.value;
 		const infos = await mapLimit(wanted, 8, (entry) => sessionInfoFromPath(resolve(entry)));
 		return send(
 			res,
@@ -4139,7 +4153,10 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!raw) return send(res, 200, JSON.stringify({ results: [] }), "application/json");
 		if (raw.length > SEARCH_QUERY_MAX) return send(res, 400, "query too long");
 		const query = raw.toLowerCase();
-		const refs = await workspaceRefs(b, targetWorkspace(b, viewedTarget(b)));
+		const viewed = pageTarget(b, url);
+		if (!viewed) return send(res, 404, "unknown session");
+		const refs = await workspaceRefs(b, targetWorkspace(b, viewed));
+		if (res.destroyed) return;
 		const results: unknown[] = [];
 		const prefetch = rawSearchSafe(query);
 		const candidatesJob = prefetch ? startRgCandidates(refs, query) : null;
@@ -4184,8 +4201,20 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		});
 		res.write(": connected\n\n");
 		b.clients.add(res);
-		req.on("close", () => {
+		clearTimeout(b.dialogFallback);
+		const dialogs = [...b.pending.values()].map((finish) => finish.request).filter(Boolean);
+		res.write(`data: ${JSON.stringify({ type: "dialogs", dialogs })}\n\n`);
+		const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), 20000);
+		res.on("close", () => {
+			clearInterval(heartbeat);
 			b.clients.delete(res);
+			if (b.clients.size || !b.pending.size) return;
+			// Allow EventSource to reconnect. Once all browsers leave, return terminal prompts
+			// to the TUI and decline background approvals that nobody can answer.
+			b.dialogFallback = setTimeout(() => {
+				if (!b.clients.size) for (const finish of b.pending.values()) finish("tui");
+			}, 10000);
+			b.dialogFallback.unref();
 		});
 		return;
 	}
@@ -4229,11 +4258,15 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!text && images.length === 0) return send(res, 400, "empty prompt");
 		const target = requestTarget(b, body.sid ?? url.searchParams.get("sid"));
 		if (!target) return send(res, 404, "unknown session");
+		// "host" can have changed sessions in the terminal while a browser was composing or uploading.
+		if (body.sessionId !== undefined && body.sessionId !== targetManager(b, target).getSessionId()) {
+			return send(res, 409, "会话已切换，消息没有发送。请返回原会话后重试");
+		}
 		// A background session runs its own loop: the page's queue is per session, so "busy" here only
 		// concerns the conversation the reader is looking at.
 		if (target.kind === "worker") {
 			const outcome = await promptWorker(b, target.worker, text, images, explainCommands);
-			return send(res, outcome.ok ? 200 : outcome.message === "busy" ? 409 : 409, outcome.ok ? "ok" : outcome.message);
+			return send(res, outcome.ok ? 200 : 409, outcome.ok ? "ok" : outcome.message);
 		}
 		if (images.length > 0 && !b.ctx.model?.input?.includes("image")) {
 			return send(res, 409, `${b.ctx.model?.id ?? "this model"} does not accept images`);
@@ -4243,6 +4276,14 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// still waiting. A busy session is a 409 and the page keeps the item, sending it after the
 		// turn settles.
 		if (!b.ctx.isIdle()) return send(res, 409, "busy");
+		const hostId = b.ctx.sessionManager.getSessionId();
+		const file = hostFile(b);
+		if (file && b.persistedFile !== file && existsSync(file)) {
+			const recovered = await recoverEmptyHost(b, file);
+			if (!recovered.ok) return send(res, 409, recovered.message ?? "无法重新打开会话");
+			if (hostId !== b.ctx.sessionManager.getSessionId() || hostFile(b) !== file) return send(res, 409, "会话已切换，消息没有发送");
+		}
+		if (b.switchRequest || !b.ctx.isIdle()) return send(res, 409, "busy");
 		// Text-only prompts stay a string so slash commands and prompt templates keep working.
 		const content: string | (TextBlock | ImageBlock)[] =
 			images.length === 0 ? text : text ? [{ type: "text", text }, ...images] : images;
@@ -4252,6 +4293,24 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, 409, error instanceof Error ? error.message : "send failed");
 		}
 		return send(res, 200, "ok");
+	}
+
+	if (path === "/api/image-gen/config" && (req.method === "GET" || req.method === "POST")) {
+		let patch: Record<string, unknown> | undefined;
+		if (req.method === "POST") {
+			try {
+				patch = await readJson(req, 16 * 1024);
+			} catch {
+				return send(res, 400, "图像配置格式无效或超过 16 KB");
+			}
+		}
+		try {
+			const config = patch === undefined ? await loadImageConfig() : await saveImageConfig(patch);
+			return send(res, 200, JSON.stringify(publicImageConfig(config)), "application/json");
+		} catch (error) {
+			if (error instanceof ImageConfigError) return send(res, 400, error.message);
+			return send(res, 500, "无法读写 image-gen.json，请检查 Nife 配置目录权限");
+		}
 	}
 
 	// Voice input (ASR). The bridge owns the endpoint config; the page only handles the microphone
@@ -4319,7 +4378,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	if (req.method === "GET" && path === "/api/asr/events") {
 		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
 		if (!session) return send(res, 404, "unknown ASR session");
-		session.attach(res);
+		session.attach(res, Number(req.headers["last-event-id"]) || 0);
 		return;
 	}
 
@@ -4391,11 +4450,11 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			if (config.referenceAudio && !config.referenceInputId) {
 				const uploaded = await uploadTtsReference(config);
 				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
-				if (config.referenceAudio === stored.referenceAudio) {
+				if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
 					stored = await saveTtsConfig(TTS_CONFIG_FILE, {
 						referenceInputId: uploaded.id,
 						referenceExpiresAt: uploaded.expiresAt,
-					}).catch(() => stored);
+					}, config).catch(() => stored);
 				}
 			}
 			let result;
@@ -4408,11 +4467,11 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				if (!expiredReference || !config.referenceAudio) throw error;
 				const uploaded = await uploadTtsReference(config);
 				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
-				if (config.referenceAudio === stored.referenceAudio) {
+				if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
 					stored = await saveTtsConfig(TTS_CONFIG_FILE, {
 						referenceInputId: uploaded.id,
 						referenceExpiresAt: uploaded.expiresAt,
-					}).catch(() => stored);
+					}, config).catch(() => stored);
 				}
 				result = await synthesizeTts(config, input);
 			}
@@ -4519,8 +4578,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const id = typeof body.id === "string" ? body.id : "";
 		const resolve = b.pending.get(id);
 		if (!resolve) return send(res, 404, "unknown dialog");
-		b.pending.delete(id);
 		resolve(body.value);
+		b.pending.delete(id); // older handlers can survive /reload
 		return send(res, 200, "ok");
 	}
 
@@ -4819,12 +4878,16 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!mode) return send(res, 400, "mode must be work, chat or agent");
 		// The workspace belongs to the conversation, not to the process: open the other workspace's
 		// session for this project instead of switching the terminal's runtime.
-		const viewed = viewedTarget(b);
-		const cwd = targetCwd(b, viewed);
-		const sessionPath = await workspaceSessionPath(b, mode, cwd);
+		const viewed = pageTarget(b, url);
+		if (!viewed) return send(res, 404, "unknown session");
+		const device = viewed.kind === "worker" ? viewed.worker.device : undefined;
+		// Chat has no device tools. Never reinterpret a device directory as a local directory.
+		const cwd = device && mode === "chat" ? b.ctx.cwd : targetCwd(b, viewed);
+		const nextDevice = mode === "chat" ? undefined : device;
+		const sessionPath = await workspaceSessionPath(b, mode, cwd, nextDevice);
 		const outcome = attachSession(b, sessionPath);
 		if (!outcome.ok) return send(res, 409, outcome.message);
-		b.workspaceFiles[workspaceKey(mode, cwd)] = sessionPath;
+		b.workspaceFiles[workspaceKey(mode, cwd, nextDevice)] = sessionPath;
 		broadcast(b, { type: "session_switch", sid: outcome.sid });
 		return send(res, 200, JSON.stringify({ mode, sid: outcome.sid, path: sessionPath }), "application/json");
 	}
@@ -4884,6 +4947,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// Never delete arbitrary paths: every target has to be a session either workspace lists.
 		const known = await allSessionPaths(b);
 		if (targets.some((target) => !known.has(target))) return send(res, 404, "unknown session");
+		const active = b.ctx.sessionManager.getSessionFile();
+		if (active && targets.includes(active) && !b.ctx.isIdle()) return send(res, 409, "stop the current turn first");
 		// A background runtime holds the file it writes to: stop it before the file goes away.
 		for (const target of targets) {
 			const sid = b.workersByPath.get(pathKey(target));
@@ -4898,7 +4963,6 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			}
 			disposeWorker(b, worker);
 		}
-		const active = b.ctx.sessionManager.getSessionFile();
 		if (active && targets.includes(active)) {
 			// The active session can go too, but not while it is being written to. Move the runtime to
 			// a fresh session in the same project first, then remove the old file.
@@ -4937,6 +5001,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const sid = typeof body.sid === "string" ? body.sid : "";
 		const worker = sid && sid !== "host" ? b.workers.get(sid) : undefined;
 		if (!worker || !worker.private) return send(res, 404, "unknown private session");
+		// An abort can itself be waiting for an unanswered tool confirmation.
+		for (const finish of b.pending.values()) if (finish.request?.sid === worker.sid) finish(undefined);
 		if (worker.running) {
 			try {
 				await worker.session?.abort();
@@ -4945,8 +5011,6 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			}
 		}
 		disposeWorker(b, worker);
-		// every tab watching this conversation lands somewhere real again
-		broadcast(b, { type: "session_switch", sid: "host" });
 		return send(res, 200, "ok");
 	}
 
@@ -4980,7 +5044,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 
 	if (req.method === "POST" && path === "/api/new") {
 		const body = await readJson(req, 16 * 1024);
-		const viewed = viewedTarget(b);
+		const viewed = pageTarget(b, url);
+		if (!viewed) return send(res, 404, "unknown session");
 		const mode: Workspace = parseWorkspace(body.mode) ?? targetWorkspace(b, viewed);
 		const device = typeof body.host === "string" ? body.host.trim() : "";
 		// 隐私模式: a Work conversation that is never written to disk. Chat, Agent and device
@@ -5008,7 +5073,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				return send(res, 400, error instanceof Error ? error.message : `could not use ${asked}`);
 			}
 		} else {
-			cwd = projectPath(b, typeof body.cwd === "string" ? body.cwd : "");
+			cwd = projectPath(b, viewed, typeof body.cwd === "string" ? body.cwd : "");
 			try {
 				await mkdir(cwd, { recursive: true });
 				if (!(await stat(cwd)).isDirectory()) return send(res, 400, "working directory is not a directory");
@@ -5049,13 +5114,30 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!entryId) return send(res, 400, "missing entryId");
 		const target = requestTarget(b, body.sid ?? url.searchParams.get("sid"));
 		if (!target) return send(res, 404, "unknown session");
+		const manager = targetManager(b, target);
+		if (body.sessionId !== undefined && body.sessionId !== manager.getSessionId()) return send(res, 409, "会话已切换，编辑内容未发送");
 		// Only a prompt the transcript shows can be rerun: the entry has to be a user message on the
 		// current branch, which is exactly what the page offers the button for.
 		const found = contextMessages(targetManager(b, target)).find((message) => message.entryId === entryId);
 		if (!found) return send(res, 404, "unknown entry");
 		if (found.role !== "user") return send(res, 400, "only a prompt can be rerun");
+		if (targetRunning(b, target)) {
+			// Opening an editor never interrupts work. Only an explicit stop-and-resend
+			// on a verified prompt is allowed to cancel the current response.
+			if (body.interrupt !== true || body.sessionId !== manager.getSessionId()) return send(res, 409, "回复正在生成，请选择停止并重新发送");
+			if (target.kind === "host") b.ctx.abort();
+			else void target.worker.session?.abort().catch(() => {});
+			const deadline = Date.now() + 10_000;
+			while (targetRunning(b, target) && Date.now() < deadline) await new Promise(done => setTimeout(done, 25));
+			if (targetRunning(b, target)) return send(res, 409, "任务仍在停止中，编辑内容已保留，请稍后重试");
+			if (manager !== targetManager(b, target) || (target.kind === "worker" && b.workers.get(target.sid) !== target.worker) ||
+				!manager.getBranch().some(entry => entry.id === entryId)) return send(res, 409, "对话分支已变化，编辑内容未发送");
+		}
 		const outcome = await navigateTarget(b, target, entryId);
 		if (!outcome.ok) return send(res, 409, outcome.message ?? "navigation failed");
+		// Some CLI versions treat navigation to the current leaf as a no-op.
+		// Never append the replacement behind the original in that case.
+		if (manager.getBranch().some(entry => entry.id === entryId)) return send(res, 409, "原消息仍在当前分支，已保留编辑内容，请重试");
 		// every open tab is now reading a different branch
 		broadcast(b, { type: "session_tree", sid: target.sid });
 		return send(res, 200, "ok");
@@ -5838,7 +5920,7 @@ function openBrowser(url: string): void {
 
 async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> {
 	// Whatever crashed runs left under the cache tmp goes at every start.
-	await sweepCacheTmp();
+	await sweepCacheTmp(UPLOAD_ROOT);
 	const token = randomBytes(16).toString("hex");
 	const server = createServer();
 	const sessionFile = ctx.sessionManager.getSessionFile();
@@ -5884,11 +5966,11 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 		handle: (req, res) => handle(b, req, res),
 	};
 
-	const sweep = setInterval(() => {
+	b.sweep = setInterval(() => {
 		sweepWorkers(b);
 		sweepRemotes(b);
 	}, 5 * 60 * 1000);
-	sweep.unref?.();
+	b.sweep.unref?.();
 
 	server.on("request", (req, res) => {
 		// Read through the bridge: a reloaded module replaces `handle`, so routing fixes apply without
@@ -5915,11 +5997,17 @@ function stop(): void {
 	if (!b) return;
 	store.__nifeWebui = undefined;
 	clearTunnelTimer(b);
+	b.stopped = true;
+	clearInterval(b.sweep);
+	clearTimeout(b.dialogFallback);
 	unpatchDialogs(b);
 	for (const resolve of b.pending.values()) resolve(undefined);
 	b.pending.clear();
 	for (const client of b.clients) client.end();
 	b.clients.clear();
+	// Let existing turns finish. Their settle handler releases the remaining workers.
+	for (const worker of b.workers.values()) if (!worker.running) disposeWorker(b, worker);
+	for (const alias of remoteState(b).hosts.keys()) releaseRemote(b, alias);
 	if (b.asrSessions) {
 		for (const session of [...b.asrSessions.values()]) session.cancel();
 		b.asrSessions.clear();
@@ -6075,6 +6163,7 @@ export default function webui(api: ExtensionAPI) {
 		b.viewSid ??= "host";
 		b.hostLive ??= null;
 		b.hostRunning ??= false;
+		if (event.reason !== "reload") b.hostAbortId = undefined;
 		b.hostDone ??= false;
 		invalidateSessions(b);
 		b.legacyWorkDir ??= legacyWorkDirOf(ctx.sessionManager.getSessionDir());
@@ -6143,13 +6232,14 @@ export default function webui(api: ExtensionAPI) {
 			else if (delta.type === "thinking_delta") b.hostLive.thinking += delta.delta;
 			else if (delta.type === "error") b.hostLive.text += `\n${delta.error?.errorMessage ?? "request failed"}`;
 		}
-		forward({ type: "message_update", delta });
+		const update = displayDelta(delta);
+		if (update) forward({ type: "message_update", delta: update });
 	});
 	api.on("message_end", (event) => {
 		const b = store.__nifeWebui;
 		if (b) b.hostLive = null;
-		if (!isHiddenMessage(event.message)) forward({ type: "message_end", message: event.message });
-		if (b) announceMessageEntry(b, event.message);
+		if (b && event.message.role === "user") publishPrompt(b, { kind: "host", sid: "host" }, event.message);
+		else if (!isHiddenMessage(event.message)) forward({ type: "message_end", message: event.message });
 	});
 	api.on("agent_start", () => {
 		const b = store.__nifeWebui;
@@ -6163,18 +6253,17 @@ export default function webui(api: ExtensionAPI) {
 	api.on("agent_settled", (event) => {
 		// `aborted` matters to the page: an interrupted turn is a deliberate stop, and the UI queue
 		// must hold the next task instead of starting it.
-		forward({ type: "agent_settled", aborted: Boolean(event?.aborted) });
+		const b = store.__nifeWebui;
+		if (b && event?.aborted) b.hostAbortId = randomUUID();
+		forward({ type: "agent_settled", aborted: Boolean(event?.aborted), lastAbortId: b?.hostAbortId });
 		// Name the conversation once, after the first completed turn. It is a separate model call,
 		// never part of the session transcript.
-		const b = store.__nifeWebui;
 		if (b) {
 			b.hostRunning = false;
 			b.hostLive = null;
 			b.hostDone = b.viewSid !== "host";
 			hostStatus(b);
-			// A slow disk can still be writing the prompt when `message_end` fired: settle is the
-			// last safe moment to repeat the entry id, so the pencil does not need a page refresh.
-			announceNewestUserEntry(b);
+			announceSessionFile(b);
 			void autoTitle(b);
 		}
 	});

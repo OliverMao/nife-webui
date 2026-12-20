@@ -31,7 +31,9 @@ extensions/voice/asr.ts  voice input: streaming ASR clients (ws / realtime / whi
 extensions/voice/tts.ts  text-to-speech proxy: POST /v1/audio/speech, reference upload + cloning
 extensions/nife-image-gen.ts  the image_gen tool: generate / edit / reference pictures -> .gen/image
 extensions/cache-policy.ts   temp policy: TMPDIR/TEMP/TMP -> ~/.nife/cache/tmp, start sweep, prompt line
+extensions/cache/temporary.ts  shared cleanup for temporary uploads and SSH credentials
 web/src/App.vue       transcript, composer, dialog modal
+web/src/conversations.js  per-conversation drafts and task queues
 web/src/MessageItem.vue  one transcript row; BlockItem.vue one content block
 web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
 web/src/LiveMessage.vue  the streaming turn: `Working` row (LiveThinking.vue) + answer
@@ -95,20 +97,17 @@ several tabs at once.
 
 ## Private conversations (隐私对话)
 
-Work mode carries a privacy switch beside the settings icon in the top bar. It controls the
-conversation you are in *now*: switching it on starts a private conversation in the current
-project right away - no New Work press needed - the button then says 隐私对话 in words, and
-switching it off asks before throwing the conversation away. The bridge runs a private conversation
-as a background runtime - same tools, same model, same event stream - but its session is an
-in-memory `SessionManager`: no `.jsonl` file is ever created, the conversation never appears in
-Recents or in search, and there is nothing to resume, rename or restore. The one switch is the
-whole story: it reads 隐私对话 while a private conversation is open and asks before closing it -
-no separate badge or ✕ says the same thing twice. Walk away until the idle sweeper disposes the
-runtime, or end the nife process, and no record remains anywhere - there was never a file to
-delete. While one is open, conversations newly created from the page (New Work, the directory
-picker, the project menu) are private too, like an incognito window; its row in the Running list
-carries a struck-through eye, and switching away and back works like any other conversation while
-the runtime lives - after that the page says the conversation has ended and was not saved.
+Use the privacy switch in the Work toolbar to open a private conversation in the current local
+project. It uses the usual tools and model. The session manager keeps its transcript in memory,
+creates no session JSONL and skips automatic title generation. Recents and search exclude it.
+Its row in Running stays available even between turns. New local Work conversations created
+from this view inherit the private setting. Turn the switch off and confirm to discard the
+current conversation. Other connected tabs receive a close event.
+
+A private transcript cannot be restored once the bridge discards its session, including idle
+eviction, or when nife exits. The switch controls local session storage only. Model providers
+can receive prompts, uploads can create temporary files and tools can still change files or
+contact external services.
 
 Chat, Agent and device conversations are always recorded, and the bridge rejects a `private`
 request for them instead of quietly saving it. A bridge started before this feature existed
@@ -208,12 +207,12 @@ second one lists the devices, has `添加 SSH 设备` / edit, and after a device
 folder browser walks *its* filesystem - `in this directory` then starts a conversation whose tools
 run there.
 
-- **Nothing is written to the device.** A POSIX helper is passed as an argument to
+- **No helper installation.** A POSIX helper is passed as an argument to
   `ssh host sh -c 'eval "$(...)"'`, so it lives only in that process's memory, and the frames that
   follow travel on the same stdin. No node, no download, no cleanup, no root.
-- **One connection per device.** A fresh ssh per tool call costs a handshake every time, and
-  Windows' OpenSSH cannot multiplex; here the connection stays open and requests are serialized on
-  it. Requests are `EXEC` / `READ` / `WRITE` / `STAT` / `LIST` with base64 payloads, so a path with
+- **One connection per device.** Concurrent callers share the initial handshake. Each command
+  carries a request ID so the helper can route replies and output on a single connection.
+  Requests are `EXEC` / `READ` / `WRITE` / `STAT` / `LIST` with base64 payloads, so a path with
   spaces or a file with a NUL never has to survive shell quoting.
 - **The tools are nife's tools.** `bash`, `read`, `write`, `edit`, `ls` and `find` are the built-in
   definitions with their operations pointed at the device, so the model sees the same schemas and
@@ -242,9 +241,8 @@ disappears instead of lingering as "0 / No sessions".
 
 A device conversation records the device in its session header (`webui.device`) and keeps the real
 remote path as its `cwd`, so the tab reads `ssh:router · etc`, and
-re-opening the conversation after a reload still runs on the device. That cwd is a path *on the
-device*: the "temporary session" cleanup (a cwd or file under `tmp`/`temp` is thrown away) only ever
-looks at this machine, never at a device path.
+re-opening the conversation after a reload still runs on the device. The temporary-project filter
+applies only to local conversations. It never interprets a device path as a local directory.
 
 The connection has a life of its own. It opens on the first tool call (or a `测试连接`), is shared by
 every conversation on that device, and is closed the moment the last of them is closed; one that no
@@ -383,12 +381,10 @@ From the browser:
   the directory nife was started from; each header records the project `cwd`, and opening it makes
   nife rebuild the runtime (and its tools) for that directory. Every nife project directory and
   every old `webui-chat/` directory is discovered, but only session headers are read during
-  discovery; transcript bodies wait until the project is expanded. Sessions that belong to a temp
-  location are throwaway sandbox runs: any path segment named `tmp` or `temp` (case-insensitive),
-  `os.tmpdir()`, `TMPDIR`/`TEMP`/`TMP`, `%LOCALAPPDATA%\Temp` and `%SystemRoot%\Temp` on Windows,
-  `/tmp` and `/var/tmp` on Unix - for the project `cwd` or for the session file itself. They never
-  show up as projects, and discovery deletes the file instead of remembering it (the session this
-  process is running is the one exception - hidden from the lists, never deleted from under itself)
+  discovery. Transcript bodies wait until the project is expanded. Local sessions whose project
+  or session file lies under a system temporary directory or contains a `tmp` or `temp` path
+  component are hidden from the sidebar and search. Discovery leaves their JSONL files intact
+  because another process may still be writing them.
 - `New Work` / `New Chat` starts the empty session immediately in the last directory used and puts
   the project chip in the composer, because the directory is part of the prompt. Clicking it opens
   a picker that works without knowing any paths: the folders of the current project with a
@@ -436,7 +432,7 @@ From the browser:
   patched in its own copy of the list, and a reconnected stream re-reads the list instead of waiting
   for a refresh. A running conversation can still be aborted, or
   deleted (which stops it first). Idle runtimes are rebuilt from the session file on the next visit,
-  and the page remembers which conversation it was on across reloads A trash button on each
+  and the page remembers which conversation it was on across reloads. A trash button on each
   project header deletes that workspace's conversations after one confirmation; the project
   directory and its files are left untouched, and the header disappears with its last conversation
   instead of lingering as an empty group. A project only appears once it has a saved conversation:
@@ -454,9 +450,10 @@ From the browser:
   messages, tools, `in`/`out` tokens, cache reads and the full price.
 - the mode selector switches workspace but keeps the current project directory: it opens that
   project's last session in the target workspace, or an empty New Work / New Chat for it. Each
-  workspace has its own Recents, pins and search; the page queue belongs to the conversation, so it
-  is parked (not delivered into the other session) when the view moves. The terminal is never moved
-  by the page: it keeps whatever session it had
+  workspace has its own Recents, pins and search. Within a tab, each conversation has its own
+  draft, paste markers, attachments and queue. Switching back restores them. Choosing a different
+  local directory for an empty conversation moves its draft once within the same privacy mode.
+  The terminal keeps its current session.
 - Chat workspace sessions always declare no tools and use nife's chat system prompt. The workspace
   is derived from the session file location, so `/new`, `/resume` and `/fork` stay inside it.
   Dropped images attach as image content for vision models; text, code, CSV, Markdown, JSON and
@@ -478,8 +475,8 @@ From the browser:
   user/assistant text of every conversation in this workspace and all its projects: results group
   matching snippets under their session title and highlight the query. Clicking a snippet switches
   to that session (and its project) and
-  jumps to the matching message. Escape or the X closes the palette; the compact pill opens the
-  same one
+  jumps to the matching message. Ctrl/Cmd+K opens search, the arrow keys move between results,
+  Enter opens the selection and Escape closes the palette.
 - entering `多选` from a row's `⋯` menu turns rows into circular
   checkboxes, the header counts the selection, and the footer offers `置顶` plus `删除`. Bulk pin
   toggles all checked rows; bulk delete asks once in the same centred modal. The active session can
@@ -498,36 +495,25 @@ From the browser:
   would drain the queue first. Pausing stops the *automatic* continuation only: sending while the
   session is idle and the queue is paused runs that message immediately and resumes the queue, so
   the parked items follow that turn. `Resume` continues without a new message, `Clear` drops them; failures stay at the head with a
-  `Retry` action instead of silently disappearing
-- `+` starts a fresh session (`/new`). A new conversation gets its file only when the first prompt is
-  persisted; the bridge watches for that file and broadcasts `sessions_changed`, so the row appears
-  in Recents immediately instead of after a manual refresh
+  `Retry` action. During a running turn, mobile users can queue a draft beside the Stop button.
+- The terminal reserves its own session path and creates the file on the first persisted prompt.
+  Switching workspaces can reattach to that path without creating it. A matching empty header
+  written prematurely by an older WebUI can be reopened through the CLI on the first send.
+  Background sessions created by the page use their own files.
 - a worker runtime is only counted while its AgentSession is still live; a disposed session is
   probed, closed for real and frees its slot instead of filling the pool with ghosts. Background
   runtime errors are forwarded as `worker_error` events, and a restored transcript without a model
   gets its last `model_change` model back before the first prompt.
-- hovering a user prompt reveals two icons in the row's own bottom margin - copy, and edit (the
-  DeepSeek row). Edit happens **in place**: the bubble is replaced by an editor card at the same
-  spot (`web/src/MessageEdit.vue`) holding its attachments, its text and its own `Cancel` / `Send`,
-  so the composer is never touched and nothing is destroyed. The card takes images and files the
-  same way the composer does, and shows them with the composer's own `.attachments` row: 56px
-  thumbnails with the corner remove badge, `file-chip`s with name and size, a progress bar while an
-  upload runs. Paste goes through `prepareImage` (a clipboard item's type is trusted, and a File that
-  arrives with an empty type is re-typed before it - a screenshot otherwise looked like a plain
-  file, with no preview and no image block for the model), drop uploads non-images in Work and
-  inlines them in Chat, and `Send` waits while a file is still being read or uploaded. `Cancel` (or
-  Escape) puts the bubble
-  back. `Send` first posts the prompt's session entry id to `POST /api/tree` - which runs
-  `ctx.navigateTree` for that prompt, no branch summary, exactly like `/tree` - reloads the
-  truncated branch, and only then posts the edited prompt, so it lands on the branch it edits and
-  becomes a new branch of the same session file. The TUI editor is filled with the same prompt, so
-  both screens agree. The composer refuses to send while a prompt is being edited (`send or cancel
-  the prompt you are editing first`), and a prompt in a session that is still running is refused
-  with `stop the current turn first`. Under the hood the transcript rows carry `entryId`/`parentId`,
-  and - because nife persists a prompt *after* emitting `message_end` - the bridge announces the id
-  in a follow-up `entry_id` event that the page stamps on the prompt it just received, retrying for
-  a few seconds on slow disks and again when the turn settles; without that, the newest prompt only
-  became editable after a reload. Only a user message on the current branch can be edited.
+- Copy and edit controls stay visible under each user prompt. Press ↑ in an empty composer
+  to edit the latest prompt. The inline editor keeps attachments and accepts pastes and drops.
+  Opening it during generation leaves the current answer running. Escape or 取消 closes it.
+  While an edit is open, queued follow-ups wait. 停止并重新发送 stops the active answer, waits
+  for the runtime to become idle, and then runs the replacement ahead of the queue.
+- Both terminal and background conversations emit a temporary `promptKey` with a user
+  `message_end`. Editing can start immediately. The bridge sends a matching `entry_id` once
+  the prompt is persisted. The page waits for that ID before submitting. `POST /api/tree`
+  checks the session and prompt before interrupting or moving the branch. The original branch
+  remains in the session history.
 - every answer carries two icons in its own bottom margin, right where the text ends (the DeepSeek
   row): **copy** takes the answer's text alone - never the reasoning, the tool output or the
   Markdown source of a code block - and **retry** regenerates that turn. Retry is offered only on
@@ -570,8 +556,8 @@ From the browser:
   session so the terminal switches too; models without credentials are reported, not switched
 - one **Settings** dialog holds the page's preferences. Open it from the gear in the sidebar footer,
   the gear in the topbar, the gear beside the composer stats, `Ctrl/Cmd+,`, or `Manage models` in the
-  model menu. The left rail groups `General`, `Chat`, `About`, and the `Workspace` tabs `Models` and
-  `Devices`; the search field indexes tab names, every setting row, model names, provider ids and
+  model menu. The left rail includes `General`, `Chat`, `Voice`, `图像生成` (image generation),
+  `About`, and the `Workspace` tabs `Models` and `Devices`. Search indexes setting names, model names, provider ids and
   device names, and clicking a result switches tab and flashes the row. On narrow windows the rail
   becomes a horizontal tab row and the dialog goes full-screen.
 - **General** stores appearance in `localStorage` (`nife-webui.settings.v1`): theme (`Dark`, `Light`,
@@ -689,7 +675,7 @@ From the browser:
   (`Preparing the attachments…`), and `Cancel`/`×` drops the placeholder too
 - files can be dropped anywhere on the page: the composer outline turns into the drop target, and
   dropped images land in the same thumbnail row as pasted ones. In Work, any other file is uploaded
-  to `$TMPDIR/nife-webui/<pid>-<token>/` (`POST /api/upload`, 25MB cap) under a **generated** name,
+  to `~/.nife/cache/tmp/<pid>-<token>/` (`POST /api/upload`, 25MB cap) under a **generated** name,
   `<16 hex><sanitized extension>`; the uploaded name is only a label and never picks a path, a
   length or a collision. The endpoint returns `{ path, name }`, and the chip shows the name with a
   type icon (`web/src/files.js`: pdf, image, doc, sheet, slides, archive, code, text, audio,
@@ -736,9 +722,8 @@ use (`$…$` and `\(…\)` inline, `$$…$$` and `\[…\]` as their own block, o
 `$` only becomes math when it looks like a formula - no space just inside the delimiters and no digit
 right after the closing one - so "$5 for this and $12 for that" stays a sentence, and a formula inside
 backticks stays code. Bad TeX degrades to red text in place rather than blanking the message, the
-rendered markup is cached by source (a streaming answer re-renders on every token), and the build
-keeps only the woff2 copies of KaTeX's fonts: `vite.config.ts` rewrites its `@font-face` rules, which
-name all three formats and would ship 1.2 MB for the 292 KB a browser actually fetches.
+rendered markup is cached by source, and the browser loads KaTeX and its stylesheet on the first
+formula. Text remains readable while the module downloads. The build ships only woff2 fonts.
 
 Two KaTeX details cost an afternoon and are easy to reintroduce: it uses the class `text` for the
 contents of `\text{}`, which collides with the transcript's `.text { white-space: pre-wrap }` and
@@ -808,12 +793,17 @@ with `DELETE .../gallery/{image_id}`. Cleanup runs on its own 30s timeout, never
 and is silent on success (`galleryPruned` in the result details); a record the backend refuses to
 delete - or none found where one was expected - is reported in the result text instead of hidden.
 
-Configuration is conversational, as specified: a call that finds no endpoint or key answers with
-what to ask the user for, and the values the user then types in chat travel back as tool parameters -
-the same call that carries them already generates the image. Parameters are merged into
-`image-gen.json` in the agent directory (written `0600`, never inside a project, so a key cannot be
-committed by accident) and every later call reads them from there; parameters always win over the
-saved file. Keys are never echoed back in a result.
+Open **Settings → 图像生成** (search for `image_gen` or `生图`). Enter the OpenAI-compatible base
+URL (for example `https://api.openai.com/v1`) and API key. Optionally set the model and a default
+size such as `1024x1024` or `auto`. Leaving size blank lets the provider decide. Click **保存设置**.
+The next tool call reads the new defaults. Saving settings does not generate a picture.
+
+The terminal and local Work sessions share `image-gen.json` in the Nife agent directory. This
+file contains the key in plain text and is created with mode `0600` where supported. Keep it private.
+The settings API reports only whether a key is present. Leave the key blank to retain it, enter a
+replacement, or choose **移除密钥** to remove it. To change the endpoint, supply the key for the
+new service or remove the old key first. Use Settings to keep credentials out of chat history.
+Explicit tool parameters remain supported and update the corresponding saved defaults.
 
 ## Cache and temporary files (cache-policy)
 
@@ -823,9 +813,10 @@ makes that the rule rather than the exception - when the extension loads it poin
 `TEMP` and `TMP` at `cache/tmp/`, so `os.tmpdir()` and every child process nife spawns follow
 from then on - and puts one line in every turn's system prompt: scratch (test scripts, probes,
 intermediate data) is created under that directory and deleted when done, because the redirect
-cannot catch a hard-coded `/tmp/...`. The cache tmp is swept at every session start: dirs a dead
-run left go at once, a live pid keeps its files, and ownerless strays go once they are a day old,
-so a concurrent nife's fresh temp is never taken out from under it.
+cannot catch a hard-coded `/tmp/...`. Session startup schedules a shared asynchronous sweep.
+Only upload and askpass directory names in the extension's own formats count as PID-owned.
+Dead processes lose their directories, while live or inaccessible ones keep them. Other entries
+under the dedicated temporary cache are eligible for cleanup after a day.
 
 ## UI
 
@@ -842,6 +833,10 @@ page reloads the transcript of the newly active session. That is why the bridge 
 - `extensions/webui.ts` starts a `node:http` server on `127.0.0.1` when `/webui` runs.
 - Events come from the extension API: `message_start`, `message_update` (deltas only),
   `message_end`, `agent_start`, `agent_settled`, `session_info_changed`, `tool_execution_*`.
+- The page subscribes before fetching state. SSE IDs and the snapshot cursor let it skip messages
+  already present in the response. Text deltas omit the provider's growing partial message.
+  Metadata refreshes omit the transcript page and live text. The latest abort ID lets a queue
+  recognize a terminal stop that happened while the browser was disconnected.
 - Initial transcript: `ctx.sessionManager.getBranch()` projected through
   `sessionEntryToContextMessages()`, i.e. the whole active branch. Compaction only removes messages
   from the model's context - the reader can still scroll through them - so a `compaction` entry
@@ -855,7 +850,10 @@ page reloads the transcript of the newly active session. That is why the bridge 
   inserts as text. The same token and `Origin` checks guard it, and cleanup is described above.
 - Dialogs: all extensions in a session share one mutable `ctx.ui` object, so the bridge wraps
   `confirm` / `select` / `input` / `editor`. With no browser attached, calls fall through to the
-  terminal dialog unchanged.
+  terminal dialog unchanged. The page queues simultaneous requests, restores them after a short
+  disconnect and dismisses answered requests in every tab. Supported dialogs honor abort signals
+  and timeouts. If all browsers stay disconnected for ten seconds, terminal prompts fall back
+  to the CLI and unanswered background approvals are declined.
 - Extensions are reloaded on `/new`, `/resume`, `/fork`; the bridge rebinds on `session_start`
   and is *not* torn down on `session_shutdown`, so the URL keeps working across switches.
 - Publishing asks nifetun over nife's event bus (`nifetun:request` / `nifetun:reply`) instead of
@@ -871,9 +869,10 @@ No build step for the extension itself: plain `node:http` + SSE, no runtime depe
 ## Security
 
 - Binds `127.0.0.1` only.
-- Every request needs `?t=<token>`; the token is per bridge, 32 hex chars, regenerated each start.
+- API calls require the per-bridge token. The HTML shell and API responses use `no-store`.
+  Fingerprinted static assets can be cached across reloads.
 - `Origin` is checked on requests that carry it, so another page cannot POST to the port.
-- Uploaded bytes always land under a generated name inside `$TMPDIR/nife-webui/<pid>-<token>/`: the
+- Uploaded bytes always land under a generated name inside `~/.nife/cache/tmp/<pid>-<token>/`: the
   request's file name is reduced to a label (directory parts dropped, `<>:"|?*` and control
   characters replaced, 80 chars max) and only a `[a-z0-9]` extension is carried over, so a header
   cannot choose a directory, overwrite another drop, or smuggle a name into a shell command.
@@ -989,8 +988,8 @@ task, so opening the page shows the current prompt rather than something from th
 - The rail marks user prompts only: a jump lands on what you asked, not on a particular answer, and
   it carries the newest 300 prompts (older ones fall out of `state.tasks`). A window parked inside
   the history shows an approximate scroll height until those rows are rendered again.
-- The task queue lives in the page, not on the bridge: a reload or a closed tab drops it, and there
-  is no background draining (a paused queue stays paused until you resume it in that tab).
+- Unsent drafts, attachment lists and queues live in tab memory. Refreshing or closing the tab
+  discards them. Only the currently viewed conversation sends queued tasks automatically.
 - Work files are temporary: the path in the prompt only resolves while that nife process is
   alive, so a session resumed later sees a dead path. Chat's inlined text is part of the message
   and survives.
@@ -1006,9 +1005,8 @@ task, so opening the page shows the current prompt rather than something from th
   controls; the `Nife Chat` workspace uses the active-tool and system-prompt hooks, and typing
   `/chat` alone in the composer switches workspace instead of sending it. Terminal `/chat` still
   toggles nife's in-session flag; it does not move the web selector between workspaces.
-- Dialog timeouts (`opts.timeout`) are not forwarded; a browser dialog waits until answered.
-- If a browser tab closes while a dialog is open, the terminal dialog takes over on the next turn.
-- Markdown is rendered as plain pre-wrapped text. No syntax highlighting yet.
+- Markdown supports fenced code and optional math rendering. Nested lists and reference links
+  have limited support.
 - One bridge per CLI process; no landing page listing sessions across directories.
 - A device session has no `subagent` tool: a subagent would run on this machine with local tools.
 - `grep` on a device ignores `.gitignore` unless the device has `rg`; the built-in one always
@@ -1016,8 +1014,8 @@ task, so opening the page shows the current prompt rather than something from th
 - A device form covers host/user/port/key/password/jump host; anything else (extra `-o` options) is
   still edited in `webui-hosts.json` by hand.
 - A stored password is plain text in that file (mode `0600`). Keys avoid the question entirely.
-- One connection per device, serialized requests: two conversations on the same router wait for each
-  other's commands rather than interleaving their output.
+- Concurrent commands on a device share the same filesystem. Changes to the same file still
+  require coordination.
 - `/webui off` is the only way to close the port; quitting the CLI closes it with the process.
 - A published URL needs a nifetun whose extension answers the event bus (the current `main`); an
   older install simply gets no public URL. Reloading the page keeps the token in the address bar,
@@ -1027,12 +1025,15 @@ task, so opening the page shows the current prompt rather than something from th
 
 ## Dev check
 
-`tsconfig.check.json` type-checks the extension against a nife source checkout; the `paths`
-entry points at `/root/nife`, edit it for your layout:
+Use a modern Node.js release with TypeScript transformation and `node:module.registerHooks`
+(tested on Node 25.1). Run `npm test` for unit and loopback HTTP/SSE checks. The integration
+suite uses a temporary data directory and stubs browser launches and child processes.
+Set `NIFE_WEBUI_TEST_ENTRY` to the absolute path of a compatible installed
+`nife-coding-agent/dist/index.js` to run against that CLI without the older dependency shim.
 
-```bash
-/root/nife/node_modules/.bin/tsgo -p tsconfig.check.json
-```
+`tsconfig.check.json` expects a sibling `../nife` source checkout. With its TypeScript tools
+installed, run `../nife/node_modules/.bin/tsgo -p tsconfig.check.json`. For a different layout,
+use a local configuration pointing at your CLI types and Node type roots.
 
 ## Next steps if you keep going
 

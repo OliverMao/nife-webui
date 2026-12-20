@@ -31,6 +31,7 @@ body {
 #app,
 .app {
 	height: 100vh;
+	height: 100dvh;
 }
 
 .app {
@@ -1130,6 +1131,13 @@ svg {
 
 .msg.user .msg-actions {
 	right: 0;
+	opacity: .8;
+	z-index: 1;
+}
+
+.msg.user .msg-action {
+	width: 30px;
+	height: 26px;
 }
 
 .msg.assistant .msg-actions {
@@ -2519,7 +2527,31 @@ img {
 	z-index: 30;
 }
 
+.bridge-dialog { z-index: 110; }
+.dialog-source { overflow-wrap: anywhere; }
+.connection-warning {
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 12px;
+	margin: 0 auto 8px;
+	font-size: 13px;
+	color: var(--muted);
+}
+.connection-warning button, .enqueue {
+	padding: 5px 9px;
+	border-radius: 9px;
+	color: var(--accent);
+	background: var(--hover);
+	font-size: 12px;
+	white-space: nowrap;
+}
+.enqueue:disabled { opacity: .5; }
 .modal-card {
+	min-width: 0;
+	max-height: calc(100dvh - 48px);
+	overflow: auto;
+	overflow-wrap: anywhere;
 	background: #232323;
 	border: 1px solid var(--line);
 	border-radius: 14px;
@@ -2756,6 +2788,11 @@ img {
 	background: #2c2c2c;
 }
 
+.search-body button.selected {
+	background: var(--active);
+	box-shadow: inset 3px 0 var(--accent);
+}
+.search-body button { overflow-wrap: anywhere; }
 .search-match .hit {
 	color: #8fb0ff;
 	background: rgb(77 147 248 / 18%);
@@ -6397,6 +6434,31 @@ html[data-theme="light"] .approval-command {
 }
 .settings-form-status.bad {
 	color: var(--error);
+}
+.settings-form-note {
+	display: flex;
+	align-items: flex-start;
+	gap: 8px;
+	margin: 16px 0 0;
+	padding: 9px 12px;
+	border-radius: 10px;
+	background: var(--surface-2);
+	color: var(--muted);
+	font-size: 12px;
+	line-height: 1.55;
+}
+.settings-form-note > svg {
+	flex: 0 0 auto;
+	width: 15px;
+	height: 15px;
+	margin-top: 2px;
+	color: var(--dim);
+}
+.settings-form-note code {
+	font-family: var(--mono);
+	font-size: 11px;
+	color: var(--text);
+	white-space: nowrap;
 }
 .settings-form-actions {
 	display: flex;

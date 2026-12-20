@@ -32,18 +32,16 @@
  * runs on its own short timeout: best effort, never fatal, and a record that will not go is
  * reported instead of hidden.
  *
- * Configuration is conversational. The endpoint and the key may arrive as tool parameters, and
- * are then persisted to `image-gen.json` in the agent directory, so every later call needs
- * neither. A call that finds no configuration answers with what to ask the user for, and the
- * same call that carries the configuration already generates the image.
+ * WebUI Settings and explicit tool parameters share image-gen.json in the
+ * agent directory. Every call reads the latest settings.
  */
-import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { ImageConfigError, loadImageConfig, saveImageConfig, type ImageGenConfig } from "./config/image.ts";
+import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "nife-coding-agent";
 import { Type } from "typebox";
 
 const TOOL_NAME = "image_gen";
-const CONFIG_FILE = join(getAgentDir(), "image-gen.json");
 /** Image generation is slow but bounded; a hung relay must not hold the turn open forever. */
 const REQUEST_TIMEOUT_MS = 300_000;
 /** Gallery cleanup is small bounded work on its own clock: the picture is already safe locally. */
@@ -60,30 +58,7 @@ const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  */
 const INBOX_DIR = join(dirname(getAgentDir()), "cache", "image-inbox");
 
-interface ImageGenConfig {
-	endpoint?: string;
-	apiKey?: string;
-	model?: string;
-	size?: string;
-}
-
-const NOT_CONFIGURED = `${TOOL_NAME} is not fully configured: it needs an image API endpoint and a key. Ask the user for: 1) endpoint - the base URL of an OpenAI-compatible image API (for example https://api.openai.com/v1); 2) apiKey - the API key for that endpoint; 3) optionally the model name and the image size. When the user replies, call ${TOOL_NAME} again with the same prompt plus the endpoint and apiKey parameters (and model/size if given): the values are saved for all later calls, and that call generates the image.`;
-
-async function loadConfig(): Promise<ImageGenConfig> {
-	try {
-		const parsed = JSON.parse(await readFile(CONFIG_FILE, "utf8")) as unknown;
-		return parsed && typeof parsed === "object" ? (parsed as ImageGenConfig) : {};
-	} catch {
-		return {};
-	}
-}
-
-async function saveConfig(config: ImageGenConfig): Promise<void> {
-	await mkdir(dirname(CONFIG_FILE), { recursive: true });
-	await writeFile(CONFIG_FILE, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-	// best effort: the key should not be world readable, but a platform without chmod is not a failure
-	await chmod(CONFIG_FILE, 0o600).catch(() => {});
-}
+const NOT_CONFIGURED = "请先在 WebUI 的「设置 → 图像生成」填写图像接口地址和 API Key，保存后再试。请勿在聊天中发送密钥。";
 
 /** The generations endpoint: the base URL as given, or `/images/generations` appended to it. */
 function generationsUrl(endpoint: string): string {
@@ -332,14 +307,14 @@ export default function imageGen(api: ExtensionAPI): void {
 		name: TOOL_NAME,
 		label: TOOL_NAME,
 		description:
-			"Generate an image from a text prompt with an OpenAI-compatible image API, or edit/reference input pictures. The picture is saved under .gen/image in the project and returned as an image. Pass images (local file paths or data: URLs) with mode \"edit\" to change a picture per the prompt, or mode \"reference\" to draw a new picture from them - pictures the user attaches in chat are banked under ~/.nife/cache/image-inbox and their paths are listed in a note. The endpoint and apiKey can be passed as parameters - they are then saved and every later call works without them. If the tool reports it is not configured, ask the user for the endpoint and the key and call it again with those parameters.",
+			"Generate an image from a text prompt with an OpenAI-compatible image API, or edit/reference input pictures. The picture is saved under .gen/image in the project and returned as an image. Pass images (local file paths or data: URLs) with mode \"edit\" to change a picture per the prompt, or mode \"reference\" to draw a new picture from them - pictures the user attaches in chat are banked under ~/.nife/cache/image-inbox and their paths are listed in a note. Use the saved image settings by default. If configuration is missing, direct the user to WebUI Settings → 图像生成. Never ask for keys in chat.",
 		promptSnippet: "Generate an image from a prompt, or edit/reference input pictures (saved under .gen/image in the project)",
 		promptGuidelines: [
 			"When the user asks to draw, generate or create an image or picture, call image_gen with their description as the prompt.",
 			"When the user asks to modify a picture - one they attached, one generated earlier under .gen/image, or a file they name - pass its path in images with mode \"edit\" and the requested change as the prompt.",
 			"When the user supplies pictures as references for a new image, pass them in images with mode \"reference\"; refer to the inputs as Image 1, Image 2 in the prompt.",
 			"Pictures attached to the user's message are banked under ~/.nife/cache/image-inbox automatically and listed in a note - use those paths in the images parameter.",
-			"If image_gen reports that it is not configured, ask the user for the API endpoint and the key, then call image_gen again with the endpoint and apiKey parameters - they are saved for later calls.",
+			"Use the configured model and size unless the user explicitly requests other values. Missing keys should be entered in Settings → 图像生成.",
 		],
 		parameters: Type.Object({
 			prompt: Type.String({
@@ -364,27 +339,36 @@ export default function imageGen(api: ExtensionAPI): void {
 			size: Type.Optional(Type.String({ description: "Image size, for example 1024x1024. Saved as the default when given." })),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const saved = await loadConfig();
-			const provided: ImageGenConfig = {};
+			const provided: Record<string, string> = {};
 			for (const key of ["endpoint", "apiKey", "model", "size"] as const) {
 				const value = typeof params[key] === "string" ? (params[key] as string).trim() : "";
 				if (value) provided[key] = value;
 			}
-			const config: ImageGenConfig = { ...saved, ...provided };
-			// the note below may claim the settings were saved, so only claim it when they were
-			const settingsSaved =
-				Object.keys(provided).length === 0 || (await saveConfig(config).then(() => true).catch(() => false));
+			const changed = Object.keys(provided).length > 0;
+			let config: ImageGenConfig;
+			try {
+				config = changed ? await saveImageConfig(provided) : await loadImageConfig();
+			} catch (error) {
+				return failure(error instanceof ImageConfigError ? error.message : "无法读写图像生成配置，请检查 image-gen.json 的权限");
+			}
 			if (!config.endpoint || !config.apiKey) return failure(NOT_CONFIGURED);
 			// captured as plain consts: the narrowing does not survive into the send() closure
 			const endpoint = config.endpoint;
 			const apiKey = config.apiKey;
+			// Some providers include the submitted credential in their error messages.
+			// Redact before truncation so a key crossing the display limit is also hidden.
+			const redact = (text: string) => text.replaceAll(apiKey, "[redacted]");
+			const apiFailure = async (response: Response) => {
+				const detail = errorDetail(redact(await response.text().catch(() => "")));
+				return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
+			};
 
 			const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 			const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-			const savedNote = settingsSaved && Object.keys(provided).length > 0 ? " The endpoint and key are saved for later calls." : "";
+			const savedNote = changed ? " Image settings saved." : "";
 			/** One sentence for every network failure, timeouts included. */
 			const unreachable = (error: unknown) => {
-				const reason = combined.aborted && !signal?.aborted ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : errorMessage(error);
+				const reason = combined.aborted && !signal?.aborted ? `timed out after ${REQUEST_TIMEOUT_MS / 1000}s` : redact(errorMessage(error));
 				return failure(`The image API could not be reached: ${reason}`);
 			};
 			/** Save the picture and shape the one result shape every path returns. */
@@ -455,25 +439,23 @@ export default function imageGen(api: ExtensionAPI): void {
 						signal: combined,
 					});
 				let response: Response;
-				let detail = "";
 				try {
 					response = await send();
 					if (!response.ok) {
-						detail = (await response.text().catch(() => "")).slice(0, 400);
 						// A download URL is often unreachable from here - a proxy exposes the API path
 						// but not the backend's link host - which is why the request asks for inline
 						// base64. A provider that does not know the field (its message may not even
 						// name it) gets one retry without it; the URL branch below covers that shape.
 						if (response.status < 500 && "response_format" in body) {
+							await response.body?.cancel().catch(() => {});
 							delete body.response_format;
 							response = await send();
-							if (!response.ok) detail = (await response.text().catch(() => "")).slice(0, 400);
 						}
 					}
 				} catch (error) {
 					return unreachable(error);
 				}
-				if (!response.ok) return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
+				if (!response.ok) return apiFailure(response);
 				let json: { data?: { b64_json?: string; url?: string }[]; error?: { message?: string } };
 				try {
 					json = (await response.json()) as typeof json;
@@ -496,12 +478,12 @@ export default function imageGen(api: ExtensionAPI): void {
 						bytes = Buffer.from(await download.arrayBuffer());
 						mimeType = sniffMime(bytes) ?? download.headers.get("content-type")?.split(";")[0]?.trim() ?? "image/png";
 					} catch (error) {
-						return failure(`The generated image URL could not be downloaded: ${errorMessage(error)}`);
+						return failure(`The generated image URL could not be downloaded: ${redact(errorMessage(error))}`);
 					}
 				}
 				if (!bytes || bytes.length === 0) {
 					const reason = json?.error?.message ?? "the response carried no image";
-					return failure(`The image API returned no picture: ${reason}`);
+					return failure(`The image API returned no picture: ${redact(String(reason)).slice(0, 300)}`);
 				}
 				// the bytes are in hand: drop the gallery copy the backend persisted alongside them
 				const pruned = await pruneGallery(root, apiKey, { prompt: params.prompt, since: startedAt });
@@ -536,10 +518,7 @@ export default function imageGen(api: ExtensionAPI): void {
 				return unreachable(error);
 			}
 			if (response.status !== 404 && response.status !== 405) {
-				if (!response.ok) {
-					const detail = errorDetail(await response.text().catch(() => ""));
-					return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
-				}
+				if (!response.ok) return apiFailure(response);
 				let json: { images?: { id?: unknown; url?: string; workflow?: string }[]; grid?: { id?: unknown } | null; detail?: unknown };
 				try {
 					json = (await response.json()) as typeof json;
@@ -551,15 +530,16 @@ export default function imageGen(api: ExtensionAPI): void {
 				let bytes: Buffer;
 				let mimeType: string;
 				try {
-					const download = await fetch(galleryUrl(root, record.url), {
-						headers: { authorization: `Bearer ${apiKey}` },
+					const downloadUrl = galleryUrl(root, record.url);
+					const download = await fetch(downloadUrl, {
+						headers: new URL(downloadUrl).origin === new URL(root).origin ? { authorization: `Bearer ${apiKey}` } : {},
 						signal: combined,
 					});
 					if (!download.ok) return failure(`The generated image could not be downloaded: the gallery answered ${download.status}.`);
 					bytes = Buffer.from(await download.arrayBuffer());
 					mimeType = sniffMime(bytes) ?? "image/png";
 				} catch (error) {
-					return failure(`The generated image could not be downloaded: ${errorMessage(error)}`);
+					return failure(`The generated image could not be downloaded: ${redact(errorMessage(error))}`);
 				}
 				if (bytes.length === 0) return failure("The image API returned no picture.");
 				const workflow = record.workflow ?? mode;
@@ -578,6 +558,7 @@ export default function imageGen(api: ExtensionAPI): void {
 			const form = new FormData();
 			form.append("prompt", params.prompt);
 			if (config.model) form.append("model", config.model);
+			if (config.size) form.append("size", config.size);
 			form.append("n", "1");
 			try {
 				if (dataUrls.length === 1) form.append("image", dataUrlBlob(dataUrls[0]), "image.png");
@@ -595,10 +576,7 @@ export default function imageGen(api: ExtensionAPI): void {
 			} catch (error) {
 				return unreachable(error);
 			}
-			if (!response.ok) {
-				const detail = errorDetail(await response.text().catch(() => ""));
-				return failure(`The image API answered ${response.status}${detail ? `: ${detail}` : ""}`);
-			}
+			if (!response.ok) return apiFailure(response);
 			let json: { data?: { b64_json?: string; url?: string }[]; error?: { message?: string } };
 			try {
 				json = (await response.json()) as typeof json;
@@ -618,12 +596,12 @@ export default function imageGen(api: ExtensionAPI): void {
 					bytes = Buffer.from(await download.arrayBuffer());
 					mimeType = sniffMime(bytes) ?? download.headers.get("content-type")?.split(";")[0]?.trim() ?? "image/png";
 				} catch (error) {
-					return failure(`The generated image URL could not be downloaded: ${errorMessage(error)}`);
+					return failure(`The generated image URL could not be downloaded: ${redact(errorMessage(error))}`);
 				}
 			}
 			if (!bytes || bytes.length === 0) {
 				const reason = json?.error?.message ?? "the response carried no image";
-				return failure(`The image API returned no picture: ${reason}`);
+				return failure(`The image API returned no picture: ${redact(String(reason)).slice(0, 300)}`);
 			}
 			// same hygiene as the other paths: a backend with a gallery loses the record right away
 			const pruned = await pruneGallery(root, apiKey, { prompt: params.prompt, since: startedAt });

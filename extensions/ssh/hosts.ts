@@ -20,6 +20,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { getAgentDir } from "nife-coding-agent";
+import { ownerPid, pidAlive } from "../cache/temporary.ts";
 import type { HostProfile } from "./transport.ts";
 
 export interface HostEntry {
@@ -142,15 +143,6 @@ const quoteOption = (value: string): string => (/\s/.test(value) ? `"${value}"` 
 /** Every temporary file and script nife writes lives under the cache, in one place a start can sweep. */
 const cacheTmpDir = (): string => join(dirname(getAgentDir()), "cache", "tmp");
 
-function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 /**
  * A password file that outlived its process is a secret on disk, so a dir whose pid is dead goes
  * the next time a password is used. A live pid keeps its dir however old: the connection may
@@ -162,8 +154,8 @@ function sweepAskpass(): void {
 		const base = cacheTmpDir();
 		for (const name of readdirSync(base)) {
 			if (!name.startsWith("askpass-")) continue;
-			const pid = Number(name.split("-")[1]);
-			if (Number.isInteger(pid) && pid > 0 && pidAlive(pid)) {
+			const pid = ownerPid(name);
+			if (pid === undefined || pidAlive(pid)) {
 				// a live connection keeps its dir, however old: the password may still be asked
 				continue;
 			}

@@ -1,15 +1,16 @@
-import { renderMarkdown } from "./markdown.js";
+import { mathRenderer, renderMarkdown } from "./markdown.js";
 
 const htmlCache = new WeakMap();
 
 /** Markdown is rendered once per block; committed blocks never change. */
 export const mdOf = (block) => {
+	const renderer = mathRenderer.value;
 	let cached = htmlCache.get(block);
-	if (cached === undefined) {
-		cached = renderMarkdown(block.text);
+	if (!cached || cached.renderer !== renderer) {
+		cached = { renderer, html: renderMarkdown(block.text) };
 		htmlCache.set(block, cached);
 	}
-	return cached;
+	return cached.html;
 };
 
 export const blocksOf = (message) => (Array.isArray(message.content) ? message.content : []);

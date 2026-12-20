@@ -14,53 +14,13 @@
  * pid keeps its files, and stray files with no owner to ask are kept while they are fresh (a day)
  * so a concurrent nife's temp is never taken out from under it.
  */
-import { mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { mkdirSync } from "node:fs";
+import { sweepCacheTmp } from "./cache/temporary.ts";
 import { dirname, join } from "node:path";
 import { getAgentDir, type ExtensionAPI } from "nife-coding-agent";
 
 /** The cache tmp beside the agent directory: `~/.nife/cache/tmp`, shared by uploads and askpass. */
 const CACHE_TMP = join(dirname(getAgentDir()), "cache", "tmp");
-/** A stray with no pid to ask: give it a day before a start may delete it. */
-const STRAY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-/** Real process ids stay below this; a date-like name (`20261216-...`) is a stray, not an owner. */
-const MAX_PLAUSIBLE_PID = 4_194_304;
-
-/** The pid whose run owns a cache-tmp entry, or undefined when the name carries none. */
-function ownerPid(name: string): number | undefined {
-	const head = name.startsWith("askpass-") ? name.split("-")[1] : name.split("-")[0];
-	const pid = Number(head);
-	return Number.isInteger(pid) && pid > 0 && pid <= MAX_PLAUSIBLE_PID ? pid : undefined;
-}
-
-function pidAlive(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** Remove what dead runs left at once; remove ownerless strays only once they are a day old. */
-function sweepCacheTmp(): void {
-	let entries: string[];
-	try {
-		entries = readdirSync(CACHE_TMP);
-	} catch {
-		return; // nothing there yet
-	}
-	for (const name of entries) {
-		const pid = ownerPid(name);
-		if (pid !== undefined && pidAlive(pid)) continue; // this run or a concurrent one owns it
-		const path = join(CACHE_TMP, name);
-		try {
-			if (pid === undefined && Date.now() - statSync(path).mtimeMs < STRAY_MAX_AGE_MS) continue;
-			rmSync(path, { recursive: true, force: true });
-		} catch {
-			// vanished between listing and stat
-		}
-	}
-}
 
 export default function cachePolicy(api: ExtensionAPI): void {
 	// Point the whole process tree at the cache temp before anything spawns: os.tmpdir(),
@@ -68,14 +28,14 @@ export default function cachePolicy(api: ExtensionAPI): void {
 	try {
 		mkdirSync(CACHE_TMP, { recursive: true });
 	} catch {
-		// a cache that cannot be created must not stop the session; writers cope on their own
+		return; // Leave the original temp environment usable.
 	}
 	process.env.TMPDIR = CACHE_TMP;
 	process.env.TEMP = CACHE_TMP;
 	process.env.TMP = CACHE_TMP;
 
 	api.on("session_start", () => {
-		sweepCacheTmp();
+		void sweepCacheTmp(CACHE_TMP);
 	});
 
 	api.on("before_agent_start", (event) => ({

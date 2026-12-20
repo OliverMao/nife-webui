@@ -1,7 +1,7 @@
 <script setup>
 import { onBeforeUnmount, ref, watch } from "vue";
 import LiveThinking from "./LiveThinking.vue";
-import { renderMarkdown } from "./markdown.js";
+import { mathRenderer, renderMarkdown } from "./markdown.js";
 import { stepLabel } from "./transcript.js";
 
 // The turn that is still streaming. The reasoning goes inside the row that will commit as
@@ -13,7 +13,7 @@ const props = defineProps({
 	hosted: { type: Boolean, default: false },
 });
 
-const html = ref("");
+const html = ref(renderMarkdown(props.live.text));
 // the row is this component's own element, so its expanded state lives here until the turn commits
 const opened = ref(false);
 let lastRender = 0;
@@ -26,11 +26,14 @@ function render() {
 }
 
 watch(
-	() => props.live.text,
+	[() => props.live.text, mathRenderer],
 	() => {
 		// markdown is O(length); cap it at ~8fps while tokens arrive
 		const wait = 120 - (performance.now() - lastRender);
-		if (wait <= 0) render();
+		if (wait <= 0) {
+			clearTimeout(timer);
+			render();
+		}
 		else if (!timer) timer = setTimeout(render, wait);
 	},
 );

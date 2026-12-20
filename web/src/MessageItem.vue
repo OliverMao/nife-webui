@@ -17,9 +17,9 @@ const props = defineProps({
 
 const emit = defineEmits(["edit", "retry"]);
 
-// Only a committed prompt of the current branch can be edited: the session entry id is what moves
-// the leaf back (see /api/tree), and a live turn has no entry yet.
-const editable = computed(() => props.item.message?.role === "user" && Boolean(props.item.message?.entryId));
+// A live prompt can be edited while its permanent entry ID is on the way.
+const editable = computed(() => props.item.message?.role === "user" &&
+	Boolean(props.item.message.entryId || props.item.message.promptKey));
 
 const copied = ref(false);
 let copyTimer;
@@ -142,8 +142,8 @@ const noticeText = (message) => {
 			<button
 				type="button"
 				class="msg-action"
-				title="Edit this prompt and run it again from here"
-				aria-label="Edit this prompt"
+				title="编辑这条消息并从这里重新发送"
+				aria-label="编辑消息"
 				@click="emit('edit', item)"
 			>
 				<svg viewBox="0 0 16 16" aria-hidden="true">
