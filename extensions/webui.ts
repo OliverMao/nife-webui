@@ -4717,13 +4717,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!config.url || !config.username || !config.password) {
 			return send(res, 409, "请先填写服务器地址、账号和密码");
 		}
-		// Each settings page syncs only its own document(s); omit `docs` for all of them.
-		let requested: string[] = [];
-		try {
-			const body = await readJson(req, 4096);
-			if (Array.isArray(body.docs)) requested = body.docs.filter((doc) => ["models", "image-gen", "asr", "tts"].includes(doc));
-		} catch { /* empty body means all documents */ }
-		const want = (doc: string) => requested.length === 0 || requested.includes(doc);
+
 		let response: Response;
 		try {
 			response = await fetchModelhub(config, "/api/models.json");
@@ -4757,10 +4751,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const sha256 = response.headers.get("x-models-sha256") ?? "";
 		const results: Record<string, unknown>[] = [];
 		const applied: { doc: string; version: number | null; sha256: string }[] = [];
-		const { content, error: loadError } = want("models") ? await readModelsJson() : { content: null, error: undefined };
-		if (!want("models")) {
-			results.push({ doc: "models", status: "skipped", error: "本次未请求同步" });
-		} else if (loadError) {
+		const { content, error: loadError } = await readModelsJson();
+		if (loadError) {
 			results.push({ doc: "models", status: "failed", error: `本地 models.json 无法读取，未覆盖：${loadError}` });
 		} else {
 			try {
@@ -4786,10 +4778,6 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			{ doc: "tts", key: "tts", file: () => TTS_CONFIG_FILE, apply: (value) => replaceTtsConfig(TTS_CONFIG_FILE, value) },
 		];
 		for (const section of sections) {
-			if (!want(section.doc)) {
-				results.push({ doc: section.doc, status: "skipped", error: "本次未请求同步" });
-				continue;
-			}
 			const value = remoteRecord[section.key];
 			if (value === undefined) {
 				results.push({ doc: section.doc, status: "skipped", error: "服务器的 models.json 里没有这一节" });

@@ -24,7 +24,7 @@ function allowLeave() {
 	if (busy.value && saved.value) return false;
 	return !dirty.value || window.confirm("放弃尚未保存的图像生成配置？");
 }
-defineExpose({ allowLeave, reload: () => request() });
+defineExpose({ allowLeave });
 
 function clearFeedback() {
 	error.value = "";
