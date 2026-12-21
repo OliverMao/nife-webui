@@ -11,6 +11,8 @@ const props = defineProps({
 	live: { type: Object, required: true },
 	// the trailing "Worked" row is hosting the reasoning (see App.vue): only the answer is left here
 	hosted: { type: Boolean, default: false },
+	// how long the current turn has been running (see App.vue): ticks next to the "Working" label
+	elapsed: { type: String, default: "" },
 });
 
 const html = ref(renderMarkdown(props.live.text));
@@ -56,6 +58,7 @@ onBeforeUnmount(() => {
 					<path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" />
 				</svg>
 				<span class="tool-verb">Working</span>
+				<span v-if="elapsed" class="work-elapsed">{{ elapsed }}</span>
 				<span class="tool-arg ellipsis">{{ stepLabel({ tools: 0, thoughts: 1 }) }}</span>
 			</summary>
 			<div class="process-body">

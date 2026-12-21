@@ -7,7 +7,7 @@ import MessageEdit from "./MessageEdit.vue";
 import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
 import ImageSettings from "./ImageSettings.vue";
-import { api, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
+import { api, base, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
 import { createConversations, observeAbort, sendHead } from "./conversations.js";
 import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
@@ -535,6 +535,7 @@ const settingsNavGroups = computed(() => {
 const settingsTabLabel = (id) => settingsTabs.find((tab) => tab.id === id)?.label ?? id;
 const SETTINGS_INDEX = [
 	{ tab: "general", label: "主题", keywords: "theme dark light system appearance color 深色 浅色 系统 外观 颜色" },
+	{ tab: "general", label: "退出登录", keywords: "logout sign out password access 退出 登录 密码 访问" },
 	{ tab: "general", label: "强调色", keywords: "accent color highlight 颜色 高亮" },
 	{ tab: "general", label: "界面密度", keywords: "density compact comfortable spacing 紧凑 舒适 间距" },
 	{ tab: "general", label: "减少动态效果", keywords: "motion animation accessibility 动效 动画 无障碍" },
@@ -555,7 +556,8 @@ const SETTINGS_INDEX = [
 	{ tab: "about", label: "路径", keywords: "paths models.json sessions agent directory 目录 会话" },
 ];
 const settingsSearchRows = computed(() => {
-	const rows = [...SETTINGS_INDEX];
+	// "log out" only exists while a password gates the bridge; in token mode the row would dangle
+	const rows = SETTINGS_INDEX.filter((row) => row.label !== "退出登录" || state.value.auth === "password");
 	for (const model of state.value.models ?? []) {
 		rows.push({
 			tab: "models",
@@ -637,6 +639,20 @@ async function openSettings(tab = "general") {
 	else void loadHosts();
 	await nextTick();
 	settingsContentEl.value?.focus?.({ preventScroll: true });
+}
+
+const loggingOut = ref(false);
+
+/** Drop this browser's saved login and hand the reader back to the password gate. */
+async function logout() {
+	if (loggingOut.value) return;
+	loggingOut.value = true;
+	try {
+		await post("logout");
+	} catch {
+		// the bridge may already be gone; the gate asks for the password either way
+	}
+	location.replace(`${base}/`);
 }
 
 function closeSettings() {
@@ -1677,6 +1693,60 @@ const waitingForModel = computed(() => {
 	if (liveHasText.value || Boolean(live.value?.thinking)) return false;
 	if (workingRowKey.value || liveRowKey.value) return false;
 	return true;
+});
+
+/**
+ * How long the current turn has been running. Every "Working" label ticks it, so a long run shows
+ * what it has cost so far instead of an endless spinner. The clock is anchored to the prompt's own
+ * timestamp - the moment the user sent it - not to an event boundary: tool calls inside the run
+ * never reset it, and after a refresh the snapshot rebuilds the same anchor from the transcript,
+ * so the page resumes counting from the send instead of from zero.
+ */
+// The last committed prompt: while a run is in flight this is the prompt being answered, so its
+// timestamp is the one honest start time (it is written by the agent when the prompt lands).
+const lastUserStamp = computed(() => {
+	for (let i = messages.value.length - 1; i >= 0; i -= 1) {
+		const message = messages.value[i];
+		if (message?.role === "user" && typeof message.timestamp === "number" && Number.isFinite(message.timestamp)) {
+			return message.timestamp;
+		}
+	}
+	return null;
+});
+// First busy sighting of the current run; only fills the gap before the prompt itself commits.
+const runAnchor = ref(null);
+const nowTick = ref(0);
+let elapsedTimer = null;
+watch([streaming, turnPending], () => {
+	const busy = streaming.value || turnPending.value;
+	if (busy) {
+		if (runAnchor.value === null) {
+			runAnchor.value = Date.now();
+			nowTick.value = runAnchor.value;
+		}
+		if (!elapsedTimer) elapsedTimer = setInterval(() => (nowTick.value = Date.now()), 1000);
+	} else {
+		runAnchor.value = null;
+		clearInterval(elapsedTimer);
+		elapsedTimer = null;
+	}
+}, { immediate: true });
+onBeforeUnmount(() => clearInterval(elapsedTimer));
+
+const turnStartedAt = computed(() => {
+	if (!streaming.value && !turnPending.value) return null;
+	return lastUserStamp.value ?? runAnchor.value;
+});
+
+/** "42s" under a minute, "3:05" under an hour, "1:02:07" beyond - tabular, so it only ticks in place. */
+const elapsedLabel = computed(() => {
+	if (turnStartedAt.value === null) return "";
+	const total = Math.max(0, Math.floor((nowTick.value - turnStartedAt.value) / 1000));
+	const pad = (n) => String(n).padStart(2, "0");
+	if (total < 60) return `${total}s`;
+	const minutes = Math.floor(total / 60);
+	if (minutes < 60) return `${minutes}:${pad(total % 60)}`;
+	return `${Math.floor(minutes / 60)}:${pad(minutes % 60)}:${pad(total % 60)}`;
 });
 
 // Which committed rows the reader has open. Bound back onto <details> so a row that the live turn
@@ -2867,6 +2937,25 @@ const transcriptEvents = new Set(["message_start", "message_update", "message_en
 let snapshotId = 0;
 let syncing;
 let firstConnection = true;
+
+/**
+ * A 401 has two faces: a stale ?t= link (token mode) or a browser without the login cookie
+ * (password mode). The probe names the mode; in password mode the way back is the login page at
+ * the root, so send the reader there instead of leaving a dead page behind.
+ */
+async function passwordGate() {
+	try {
+		const probe = await fetch(`${base}/api/ping`);
+		if (probe.ok && (await probe.json())?.auth === "password") {
+			location.replace(`${base}/`);
+			return true;
+		}
+	} catch {
+		// the bridge is unreachable: the retry loop will say so
+	}
+	return false;
+}
+
 function connect() {
 	source?.close();
 	online.value = false;
@@ -2876,10 +2965,13 @@ function connect() {
 		if (source !== stream) return;
 		await loadState();
 	};
-	source.onerror = () => {
+	source.onerror = async () => {
 		if (source !== stream) return;
 		online.value = false;
-		if (stream.readyState === EventSource.CLOSED) connectionError.value = "连接失败，请检查终端里的 /webui 链接和凭证";
+		if (stream.readyState === EventSource.CLOSED) {
+			if (await passwordGate()) return;
+			connectionError.value = "连接失败，请检查终端里的 /webui 链接和凭证";
+		}
 		else if (!state.value.sessionId) connectionError.value = "无法连接 Nife，正在重试";
 	};
 	source.onmessage = (event) => {
@@ -2940,7 +3032,10 @@ async function loadState(destination, moveDraft = false) {
 			buffer.events.length = 0;
 			response = await fetch(api("state", target));
 		}
-		if (!response.ok) throw new Error(response.status === 401 ? "连接凭证已失效，请打开终端里最新的 /webui 链接" : `无法载入会话（${response.status}）`);
+		if (!response.ok) {
+			if (response.status === 401 && (await passwordGate())) return false;
+			throw new Error(response.status === 401 ? "连接凭证已失效，请打开终端里最新的 /webui 链接" : `无法载入会话（${response.status}）`);
+		}
 		loaded = await response.json();
 		if (request !== stateRequest) return false;
 		if (loaded.sid !== target) throw new Error("会话已变化，请重试");
@@ -6578,6 +6673,7 @@ onBeforeUnmount(() => {
 									<path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" />
 								</svg>
 								<span class="tool-verb">{{ rowWorking(row) ? "Working" : "Worked" }}</span>
+								<span v-if="rowWorking(row) && elapsedLabel" class="work-elapsed">{{ elapsedLabel }}</span>
 								<span class="tool-arg ellipsis">{{
 									rowKey(row) === liveRowKey
 										? stepLabel({ tools: row.counts.tools, thoughts: row.counts.thoughts + 1 })
@@ -6658,6 +6754,7 @@ onBeforeUnmount(() => {
 						v-if="live && (liveHasText || (!liveHosted && live.thinking))"
 						:live="live"
 						:hosted="liveHosted"
+						:elapsed="elapsedLabel"
 					/>
 
 					<!-- The send landed but the run has nothing to show yet: hold the "Working" line for it. -->
@@ -6670,6 +6767,7 @@ onBeforeUnmount(() => {
 							/>
 						</svg>
 						<span class="tool-verb">Working</span>
+						<span v-if="elapsedLabel" class="work-elapsed">{{ elapsedLabel }}</span>
 					</div>
 
 					<div v-if="tailPad > 0" class="window-pad" :style="{ height: `${tailPad}px` }" aria-hidden="true"></div>
@@ -7697,6 +7795,19 @@ onBeforeUnmount(() => {
 									@click="appSettings.reduceMotion = !appSettings.reduceMotion"
 								>
 									<span></span>
+								</button>
+							</div>
+						</div>
+
+						<!-- Only while a password gates the bridge: in token mode there is no login to drop. -->
+						<div v-if="state.auth === 'password'" class="settings-section" data-settings-label="退出登录">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">退出登录</span>
+									<span class="settings-row-desc">清除这个浏览器记住的登录状态；下次打开需要重新输入密码。</span>
+								</div>
+								<button type="button" class="settings-logout" :disabled="loggingOut" @click="logout">
+									{{ loggingOut ? "退出中…" : "退出登录" }}
 								</button>
 							</div>
 						</div>

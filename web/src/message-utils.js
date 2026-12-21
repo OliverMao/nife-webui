@@ -15,6 +15,29 @@ export const mdOf = (block) => {
 
 export const blocksOf = (message) => (Array.isArray(message.content) ? message.content : []);
 
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/**
+ * The message's own timestamp (epoch ms, set by the agent when it was appended), ready for display:
+ * a short label for the row - time today, date+time earlier - and the full value for the tooltip.
+ * A message without a usable timestamp renders no label at all.
+ */
+export function stampOf(message) {
+	const value = message?.timestamp;
+	if (typeof value !== "number" || !Number.isFinite(value)) return null;
+	const date = new Date(value);
+	if (Number.isNaN(date.getTime())) return null;
+	const hm = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+	const full = `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hm}:${pad2(date.getSeconds())}`;
+	const now = new Date();
+	const label = date.toDateString() === now.toDateString()
+		? hm
+		: date.getFullYear() === now.getFullYear()
+			? `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${hm}`
+			: full.slice(0, 16);
+	return { label, full };
+}
+
 export const imagesOf = (content) => (Array.isArray(content) ? content.filter((b) => b?.type === "image") : []);
 
 export const dataUrl = (image) => `data:${image.mimeType};base64,${image.data}`;

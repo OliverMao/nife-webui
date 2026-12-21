@@ -73,11 +73,25 @@ The extension is plain `node:http` + SSE; the UI is prebuilt into `web/dist`.
 In the CLI session:
 
 ```
-/webui                 -> webui: http://127.0.0.1:51234/?t=...
+/webui                 -> webui: http://127.0.0.1:54321/   (clean URL once a password is set)
 /webui off                stop the bridge and free the port
 /webui auto on|off        autostart + auto-open on the next launch (default on)
 /webui auto               print the current setting
+/webui pass <password>    set the access password (asks on the first start if unset)
+/webui pass off           remove it again; the link falls back to a ?t= token
+/webui pass               print whether a password is set
 ```
+
+### Access password (访问密码)
+
+The first interactive start asks for an access password once (empty skips; `/webui pass` sets one
+any time). With a password the page URL carries no credential at all, so it can be shared as-is:
+an unauthenticated visitor meets a one-field login page, and logging in once remembers the browser
+for a year (HttpOnly cookie). **设置 → 通用 → 退出登录** ends the current browser's session for
+good - other logged-in browsers stay logged in. Wrong passwords are rate-limited (5 tries, then a
+minute of waiting). Without a password the old behaviour stays: the printed link carries a random
+`?t=` token. Changing or removing the password restarts the bridge and retires every logged-in
+browser at once.
 
 Several windows are usually open at once, so the tab is named after what makes it different:
 `<machine> · <project>`. The machine half is `WSL:<distro>` inside WSL, `Windows`, `macOS`,
@@ -92,8 +106,10 @@ binding. Autostart is skipped for headless runs (`nife --print`, subagents) and 
 three ways: `/webui auto off` (persisted in `~/.nife/agent/webui.json`, honors
 `NIFE_CODING_AGENT_DIR`), `NIFE_WEBUI=0` for a single launch, or `/webui off` for the current one.
 
-Each running CLI process gets its own port and its own token, so several sessions can be open in
-several tabs at once.
+The bridge listens on a fixed high port (54321 by default; `NIFE_WEBUI_PORT` pins another) and
+walks upward while it is taken, so the URL stays the same across restarts and overlapping sessions
+land on stable neighbours. Each running CLI process still gets its own port (and its own `?t=`
+token when no password is set), so several sessions can be open in several tabs at once.
 
 ## Private conversations (隐私对话)
 

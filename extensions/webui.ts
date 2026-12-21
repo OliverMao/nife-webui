@@ -5,8 +5,9 @@
  * Same session object, same events, no second agent: the web page is another
  * screen on the running session, not a separate client of a second process.
  *
- * /webui        start (prints URL with token)
+ * /webui        start (prints the URL: plain when a password is set, token-carrying otherwise)
  * /webui off    stop
+ * /webui pass   set, check or remove the access password
  */
 
 import { sweepCacheTmp } from "./cache/temporary.ts";
@@ -19,12 +20,11 @@ import {
 	saveModelhubConfig,
 } from "./config/modelhub.ts";
 import { execFile, spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { existsSync, rmSync, type Dirent } from "node:fs";
 import { readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import { homedir, hostname, tmpdir, userInfo } from "node:os";
 import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,6 +88,26 @@ type AnyModel = NonNullable<ExtensionContext["model"]>;
 const DIST_DIR = resolve(join(dirname(fileURLToPath(import.meta.url)), "..", "web", "dist"));
 /** NIFE_WEBUI_DEBUG=1: log what arrived versus what the bridge routed (tunnel prefix debugging). */
 const DEBUG = process.env.NIFE_WEBUI_DEBUG === "1";
+/**
+ * The port the bridge asks for first. A fixed high port keeps the webui URL the same across
+ * restarts; NIFE_WEBUI_PORT pins it (or moves it). When it is taken - a second CLI on this
+ * machine, or an unrelated app - the scan walks upward, so overlapping sessions land on stable
+ * neighbours instead of a fresh random port at every start.
+ */
+const PORT_BASE = (() => {
+	const raw = Number(process.env.NIFE_WEBUI_PORT);
+	return Number.isInteger(raw) && raw > 0 && raw < 65536 ? raw : 54321;
+})();
+/** How far the scan walks above PORT_BASE before the OS picks any free port instead. */
+const PORT_SCAN_MAX = 32;
+/** Cookie that carries a logged-in browser's session id in password mode. */
+const AUTH_COOKIE = "nife_webui";
+/** Failed logins per address before the lockout kicks in, and how long it holds. */
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCKOUT_MS = 60_000;
+/** How long a login remembers the browser, and how long a session id stays redeemable. */
+const LOGIN_TTL_MS = 365 * 24 * 60 * 60 * 1000;
+const LOGIN_MAX_AGE_S = Math.floor(LOGIN_TTL_MS / 1000);
 const CONTENT_TYPES: Record<string, string> = {
 	".html": "text/html; charset=utf-8",
 	".js": "text/javascript; charset=utf-8",
@@ -176,6 +196,8 @@ const WEBUI_REPO = (() => {
 const WEBUI_DIR = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
 
 const WEBUI_DATA_DIR = join(dirname(getAgentDir()), "webui");
+/** Login sessions every bridge process shares: one small file, read on a cache miss, written on login/logout. */
+const LOGINS_FILE = join(WEBUI_DATA_DIR, "logins.json");
 const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
 const AGENT_SESSION_DIR = join(WEBUI_DATA_DIR, "agent");
@@ -326,7 +348,16 @@ interface Bridge {
 	ctx: ExtensionContext;
 	server: Server;
 	port: number;
+	/** Link credential, always generated: it names the upload dir and guards pages without a password. */
 	token: string;
+	/**
+	 * Access password record, when one is set: its presence is what puts the bridge in password
+	 * mode, where pages carry no credential and logins carry a session id instead. Absent means
+	 * link-token mode, where pages carry `?t=<token>`.
+	 */
+	password?: string;
+	/** Live login sessions (id -> issued at), loaded from the shared file and kept in step with it. */
+	logins?: Map<string, number>;
 	clients: Set<ServerResponse>;
 	eventId?: number;
 	pinWrite?: Promise<void>;
@@ -2900,6 +2931,8 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		eventId: b.eventId ?? 0,
 		kind: target.kind,
 		version: WEBUI_VERSION,
+		// which gate guards this bridge: the settings offer "log out" only in password mode
+		auth: b.password ? "password" : "token",
 		machine: MACHINE,
 		paths: {
 			agent: getAgentDir(),
@@ -3860,6 +3893,488 @@ function requestTarget(b: Bridge, sid: unknown): Target | null {
 	return targetOf(b, sid) ?? null;
 }
 
+/** "scrypt$<salt>$<hash>" — the only password form the bridge stores; anything else is ignored. */
+function hashPassword(password: string): string {
+	const salt = randomBytes(16);
+	return `scrypt$${salt.toString("hex")}$${scryptSync(password, salt, 64).toString("hex")}`;
+}
+
+function parsePasswordRecord(record: unknown): { salt: Buffer; hash: Buffer } | null {
+	if (typeof record !== "string") return null;
+	const [scheme, saltHex, hashHex] = record.split("$");
+	if (scheme !== "scrypt" || !saltHex || !hashHex || !/^[0-9a-f]+$/i.test(saltHex) || !/^[0-9a-f]+$/i.test(hashHex)) return null;
+	const salt = Buffer.from(saltHex, "hex");
+	const hash = Buffer.from(hashHex, "hex");
+	return salt.length > 0 && hash.length > 0 ? { salt, hash } : null;
+}
+
+function verifyPassword(password: string, record: string | undefined): boolean {
+	const parsed = parsePasswordRecord(record);
+	if (!parsed) return false;
+	return timingSafeEqual(scryptSync(password, parsed.salt, parsed.hash.length), parsed.hash);
+}
+
+function authCookieOf(req: IncomingMessage): string {
+	for (const part of (req.headers.cookie ?? "").split(";")) {
+		const index = part.indexOf("=");
+		if (index > 0 && part.slice(0, index).trim() === AUTH_COOKIE) return part.slice(index + 1).trim();
+	}
+	return "";
+}
+
+function loginsOf(b: Bridge): Map<string, number> {
+	if (!b.logins) b.logins = new Map();
+	return b.logins;
+}
+
+/**
+ * Login sessions live in one small file every bridge process on this machine shares: a login on
+ * one port carries to the others, and a logout retires the id wherever it is read. The in-memory
+ * map answers the hot path; a miss falls back to the file, which is the shared truth.
+ */
+async function loadLogins(): Promise<Map<string, number>> {
+	const logins = new Map<string, number>();
+	try {
+		const raw = JSON.parse(await readFile(LOGINS_FILE, "utf8")) as { sessions?: unknown };
+		const now = Date.now();
+		for (const entry of Array.isArray(raw.sessions) ? raw.sessions : []) {
+			const record = entry as { id?: unknown; at?: unknown };
+			if (
+				typeof record.id === "string" && /^[0-9a-f]{16,64}$/.test(record.id) &&
+				typeof record.at === "number" && now - record.at < LOGIN_TTL_MS
+			) {
+				logins.set(record.id, record.at);
+			}
+		}
+	} catch {
+		// missing or unreadable: nobody is logged in yet
+	}
+	return logins;
+}
+
+async function saveLogins(logins: Map<string, number>): Promise<void> {
+	const body = JSON.stringify({ sessions: [...logins].map(([id, at]) => ({ id, at })) }, null, 2);
+	await mkdir(WEBUI_DATA_DIR, { recursive: true });
+	const temporary = `${LOGINS_FILE}.${process.pid}.tmp`;
+	await writeFile(temporary, `${body}\n`, "utf8");
+	await rename(temporary, LOGINS_FILE);
+}
+
+/** A password change retires every login: the shared file goes, so no old id survives anywhere. */
+async function wipeLogins(): Promise<void> {
+	const b = store.__nifeWebui;
+	if (b) b.logins = new Map();
+	await rm(LOGINS_FILE, { force: true }).catch(() => {});
+}
+
+/** True when the request carries a live login session; password mode only. */
+async function sessionValid(b: Bridge, req: IncomingMessage): Promise<boolean> {
+	if (!b.password) return false;
+	const value = authCookieOf(req);
+	if (!value) return false;
+	if (loginsOf(b).has(value)) return true;
+	// Another process may have logged (or logged out) this browser since the last read: check the file.
+	b.logins = await loadLogins();
+	return b.logins.has(value);
+}
+
+/** Login attempts per address, so a stranger on the machine cannot grind the password forever. */
+const loginFails = new Map<string, { count: number; until: number }>();
+
+/**
+ * The page an unauthenticated browser gets in password mode. It lives here rather than in the app
+ * so the shell never loads before the gate is passed, and so the shared URL stays exactly the page
+ * URL - no capability in the query string at all. The look follows the agent stage: the AI orb
+ * idles above the form on a violet night gradient, the theme mirrors the app's own setting, and
+ * the machine · project line says which conversation is behind the door.
+ */
+function loginPage(title: string): string {
+	return `<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nife WebUI</title>
+<link rel="icon" href="${FAVICON}">
+<script>
+	// Mirror the app's theme so the gate does not flash the wrong palette.
+	try {
+		const saved = JSON.parse(localStorage.getItem("nife-webui.settings.v1") || "{}").theme;
+		const light = saved === "light" || (saved === "system" && matchMedia("(prefers-color-scheme: light)").matches);
+		if (light) document.documentElement.dataset.theme = "light";
+	} catch {}
+</script>
+<style>
+	:root {
+		color-scheme: dark;
+		--ink: #f4f2ff;
+		--muted: #a5a0c6;
+		--dim: #7d7799;
+		--error: #ff8f93;
+		--field: rgba(8, 5, 26, 0.38);
+		--edge: rgba(255 255 255 / 8%);
+		--focus: #7f8bff;
+		--ring: rgba(126, 138, 255, 0.18);
+	}
+	:root[data-theme="light"] {
+		color-scheme: light;
+		--ink: #221d40;
+		--muted: #6a6389;
+		--dim: #928cab;
+		--error: #d84a54;
+		--field: #ffffff;
+		--edge: #dcd6f0;
+		--ring: rgba(124, 104, 255, 0.16);
+	}
+	* { box-sizing: border-box; }
+	body {
+		margin: 0;
+		min-height: 100dvh;
+		display: grid;
+		place-items: center;
+		padding: 24px;
+		color: var(--ink);
+		background:
+			radial-gradient(1100px 720px at 50% -12%, rgba(70, 92, 220, 0.45) 0%, transparent 62%),
+			radial-gradient(900px 620px at 88% 112%, rgba(140, 70, 180, 0.22) 0%, transparent 58%),
+			linear-gradient(180deg, #13102b 0%, #0c0a1a 100%);
+		font: 15px/1.7 ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+		-webkit-font-smoothing: antialiased;
+	}
+	:root[data-theme="light"] body {
+		background:
+			radial-gradient(1100px 720px at 50% -12%, rgba(120, 130, 255, 0.36) 0%, transparent 62%),
+			radial-gradient(900px 620px at 88% 112%, rgba(232, 160, 226, 0.3) 0%, transparent 58%),
+			linear-gradient(180deg, #f7f5ff 0%, #ededfa 100%);
+	}
+	.gate { width: min(94vw, 384px); }
+	.hero { position: relative; display: grid; place-items: center; height: 104px; }
+	.hero::before {
+		content: "";
+		position: absolute;
+		width: 320px;
+		height: 320px;
+		border-radius: 50%;
+		background: radial-gradient(circle, rgba(122, 106, 255, 0.22) 0%, rgba(122, 106, 255, 0.07) 40%, transparent 72%);
+	}
+	#orb { position: relative; width: 96px; height: 96px; display: block; }
+	h1 { margin: 6px 0 0; text-align: center; font-size: 15.5px; font-weight: 600; letter-spacing: 0.01em; }
+	.where { margin: 2px 0 0; text-align: center; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	h2 { margin: 22px 0 18px; text-align: center; font-size: 19px; font-weight: 600; }
+	.label { display: block; margin: 0 0 6px 2px; font-size: 12.5px; color: var(--muted); }
+	.field { position: relative; display: flex; }
+	input {
+		width: 100%;
+		border: 1px solid var(--edge);
+		background: var(--field);
+		color: inherit;
+		border-radius: 12px;
+		padding: 9px 40px 9px 13px;
+		font: inherit;
+		font-size: 14px;
+		outline: none;
+		transition: border-color 140ms ease, box-shadow 140ms ease;
+	}
+	input::placeholder { color: var(--dim); }
+	input:focus { border-color: var(--focus); box-shadow: 0 0 0 3.5px var(--ring); }
+	.eye {
+		position: absolute;
+		right: 6px;
+		top: 50%;
+		transform: translateY(-50%);
+		width: 30px;
+		height: 30px;
+		display: grid;
+		place-items: center;
+		border: 0;
+		background: transparent;
+		color: var(--muted);
+		cursor: pointer;
+		border-radius: 8px;
+		padding: 0;
+	}
+	.eye:hover { color: var(--ink); }
+	.eye svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+	.meta { min-height: 20px; margin-top: 8px; font-size: 12.5px; }
+	.caps { color: var(--muted); }
+	.error { color: var(--error); }
+	.submit {
+		margin-top: 14px;
+		width: 100%;
+		border: 0;
+		border-radius: 999px;
+		padding: 10px 12px;
+		font: inherit;
+		font-size: 14px;
+		font-weight: 600;
+		color: #fff;
+		cursor: pointer;
+		background: linear-gradient(135deg, #5b8def 0%, #6f6cf0 55%, #8a66ee 100%);
+		box-shadow: 0 10px 28px rgba(92, 110, 240, 0.32);
+		transition: filter 140ms ease, transform 120ms ease, box-shadow 140ms ease;
+	}
+	.submit:hover:not(:disabled) { filter: brightness(1.1); box-shadow: 0 12px 32px rgba(92, 110, 240, 0.4); }
+	.submit:active:not(:disabled) { transform: translateY(1px); }
+	.submit:disabled { opacity: 0.65; cursor: default; }
+	.shake { animation: shake 240ms ease; }
+	@keyframes shake {
+		20% { transform: translateX(-5px); }
+		40% { transform: translateX(5px); }
+		60% { transform: translateX(-3px); }
+		80% { transform: translateX(3px); }
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.shake { animation: none; }
+		input, .submit { transition: none; }
+	}
+</style>
+</head>
+<body>
+<main class="gate" id="card">
+	<div class="hero"><canvas id="orb" width="720" height="720" aria-hidden="true"></canvas></div>
+	<h1>Nife WebUI</h1>
+	<p class="where">${escapeHtml(title)}</p>
+	<form id="f" autocomplete="on">
+		<h2>输入访问密码</h2>
+		<label class="label" for="p">密码</label>
+		<div class="field">
+			<input id="p" name="password" type="password" autocomplete="current-password" autofocus
+				placeholder="••••••••" aria-label="访问密码" spellcheck="false" enterkeyhint="go">
+			<button class="eye" id="v" type="button" aria-label="显示密码" title="显示/隐藏密码">
+				<svg id="eye-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.8"/></svg>
+				<svg id="eye-off" viewBox="0 0 24 24" aria-hidden="true" style="display:none"><path d="M4 4l16 16"/><path d="M9.9 5.8A9.9 9.9 0 0 1 12 5.5c6 0 9.5 6.5 9.5 6.5a17.9 17.9 0 0 1-3.3 4M6.1 8.2A17.4 17.4 0 0 0 2.5 12S6 18.5 12 18.5c1.3 0 2.6-.3 3.7-.8"/><path d="M9.7 9.3a3 3 0 0 0 4.2 4.2"/></svg>
+			</button>
+		</div>
+		<div class="meta">
+			<span class="caps" id="c" hidden>⇪ 大写锁定已开启</span>
+			<span class="error" id="e" role="alert" hidden></span>
+		</div>
+		<button class="submit" id="s" type="submit">进入</button>
+	</form>
+</main>
+<script>
+	const base = location.pathname.replace(/\\/(?:index\\.html)?$/, "");
+	const card = document.getElementById("card");
+	const form = document.getElementById("f");
+	const input = document.getElementById("p");
+	const eye = document.getElementById("v");
+	const caps = document.getElementById("c");
+	const error = document.getElementById("e");
+	const button = document.getElementById("s");
+
+	const eyeOn = document.getElementById("eye-on");
+	const eyeOff = document.getElementById("eye-off");
+	eye.addEventListener("click", () => {
+		const show = input.type === "password";
+		input.type = show ? "text" : "password";
+		eyeOn.style.display = show ? "none" : "";
+		eyeOff.style.display = show ? "" : "none";
+		eye.setAttribute("aria-label", show ? "隐藏密码" : "显示密码");
+		input.focus();
+	});
+
+	const capsWatch = (event) => { caps.hidden = !event.getModifierState?.("CapsLock"); };
+	input.addEventListener("keydown", capsWatch);
+	input.addEventListener("keyup", capsWatch);
+	input.addEventListener("blur", () => { caps.hidden = true; });
+
+	function fail(message) {
+		button.disabled = false;
+		button.textContent = "进入";
+		error.textContent = message;
+		error.hidden = false;
+		card.classList.remove("shake");
+		void card.offsetWidth;
+		card.classList.add("shake");
+		input.select();
+	}
+
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		if (button.disabled) return;
+		button.disabled = true;
+		button.textContent = "验证中…";
+		error.hidden = true;
+		try {
+			const response = await fetch(base + "/api/login", {
+				method: "POST",
+				body: JSON.stringify({ password: input.value }),
+			});
+			if (response.ok) {
+				location.replace(base + "/");
+				return;
+			}
+			fail(response.status === 429 ? "尝试次数过多，请一分钟后再试" : "密码不正确");
+		} catch {
+			fail("请求失败，请重试");
+		}
+	});
+
+	// The AI orb from the agent stage, idling: the same painting code, without the voice-reactive
+	// energy, at the idle frame rate. Reduced motion gets the single still frame.
+	const orb = document.getElementById("orb");
+	const orbCtx = orb.getContext("2d");
+	const { sin, PI } = Math;
+	const CIRCLE = 2 * PI;
+	const still = matchMedia("(prefers-reduced-motion: reduce)").matches;
+	let previous = 0;
+	let clock = 0;
+
+	function paint(time) {
+		const side = orb.width;
+		const scale = side / 600;
+		orbCtx.setTransform(scale, 0, 0, scale, side / 2, side / 2);
+		orbCtx.clearRect(-300, -300, 600, 600);
+		const breathe = 1 + sin(time * 1.1) * 0.018;
+		orbCtx.scale(breathe, breathe);
+		const gradient = (g, stops) => {
+			for (const [p, color] of stops) g.addColorStop(p, color);
+			return g;
+		};
+		const radial = (x, y, r, stops) => gradient(orbCtx.createRadialGradient(x, y, 0, x, y, r), stops);
+		const disc = (radius, color) => {
+			orbCtx.beginPath();
+			orbCtx.arc(0, 0, radius, 0, CIRCLE);
+			orbCtx.fillStyle = color;
+			orbCtx.fill();
+		};
+
+		// The inner surface rolls independently from the illuminated glass edge.
+		orbCtx.save();
+		orbCtx.beginPath();
+		orbCtx.arc(0, 0, 250, 0, CIRCLE);
+		orbCtx.clip();
+		disc(252, radial(-98, -202, 470, [
+			[0, "#b7f6ff"], [0.17, "#71cafb"], [0.43, "#437ce6"], [0.65, "#263cba"],
+			[0.84, "#322599"], [1, "#9386ff"],
+		]));
+		orbCtx.rotate(-0.22 + 0.14 * sin(time * 0.53));
+		const phase = time * 0.79;
+		const swell = (x, offset) => sin(phase + offset + x * 0.007) * 20;
+		const colors = [
+			["#bcf8ff", "#5bdeff", "#72acff", "#5866e4"],
+			["#6fe7fc", "#bfeaff", "#c2beff", "#8c69ff"],
+			["#0880dc", "#1344b0", "#2336be", "#3426ab"],
+			["#4191fe", "#778fff", "#f6e4ff", "#af83ff"],
+			["#255bec", "#3b59f5", "#774ff5", "#bca3ff"],
+		];
+		for (let i = 0; i < colors.length; i++) {
+			const baseY = [-104, -66, -41, 66, 110][i];
+			const flip = i % 2 ? -1 : 1;
+			const y = (x, depth) => {
+				const u = (x + 280) / 560;
+				const crest = sin(PI * u) * 55;
+				return baseY + swell(x, i * 1.3) +
+					crest * sin(u * 2.5 * PI + 0.55 * sin(phase + i * 1.7) + i * 0.72 + depth * 0.018) +
+					(x * x / 580 - 53) * flip * 0.82 + depth;
+			};
+			const wave = (depth) => {
+				orbCtx.beginPath();
+				for (let x = -280; x <= 280; x += 4) orbCtx.lineTo(x, y(x, depth));
+			};
+			const stops = colors[i].map((color, index) => [index / 3, color]);
+			const hue = gradient(orbCtx.createLinearGradient(-230, 0, 230, 0), stops);
+			// Several thin translucent veils give the crest a soft edge without a canvas blur.
+			for (let j = 0; j < 10; j++) {
+				wave((j - 4) * 4.2);
+				orbCtx.lineTo(280, 390);
+				orbCtx.lineTo(-280, 390);
+				orbCtx.closePath();
+				orbCtx.fillStyle = hue;
+				orbCtx.globalAlpha = 0.17;
+				orbCtx.fill();
+			}
+			orbCtx.globalCompositeOperation = "screen";
+			for (let j = 0; j < 27; j++) {
+				const d = j / 26;
+				wave(d * d * (68 + sin(phase + i) * 32));
+				orbCtx.strokeStyle = hue;
+				orbCtx.lineWidth = j < 4 ? 2 : 0.7;
+				orbCtx.globalAlpha = (1 - d) * (i === 3 ? 0.38 : 0.18);
+				orbCtx.stroke();
+			}
+			orbCtx.globalCompositeOperation = "source-over";
+			orbCtx.globalAlpha = 1;
+		}
+		orbCtx.restore();
+
+		disc(250, radial(0, -5, 265, [
+			[0, "#0a206400"], [0.58, "#141d860a"], [0.77, "#00155040"], [0.9, "#13218066"],
+			[0.945, "#b0dcff40"], [0.962, "#d7faffb5"], [1, "#00083175"],
+		]));
+		orbCtx.globalCompositeOperation = "screen";
+		disc(250, radial(-125, -180, 256, [[0, "#bcffffbd"], [0.5, "#74eeff48"], [1, "#69fdff00"]]));
+		disc(250, radial(146, 150, 196, [[0, "#ffb2f887"], [0.6, "#d95bff2a"], [1, "#ff7fec00"]]));
+		disc(250, radial(-85 + 40 * sin(phase), 235, 130, [[0, "#57dfffab"], [1, "#6a9eff00"]]));
+		orbCtx.beginPath();
+		orbCtx.arc(0, 0, 249, 0, CIRCLE);
+		orbCtx.strokeStyle = gradient(orbCtx.createLinearGradient(-178, -170, 190, 175), [
+			[0, "#ffffffdb"], [0.35, "#e1ffff36"], [0.78, "#ffffff04"], [1, "#fae9ffec"],
+		]);
+		orbCtx.lineWidth = 2.2;
+		orbCtx.stroke();
+		orbCtx.globalCompositeOperation = "source-over";
+	}
+
+	function animate(now) {
+		requestAnimationFrame(animate);
+		if (document.hidden) {
+			previous = now;
+			return;
+		}
+		const elapsed = Math.min(100, now - previous);
+		if (previous && elapsed < 50) return;
+		previous = now;
+		clock += elapsed * 0.001;
+		paint(clock);
+	}
+	if (orbCtx) {
+		if (still) paint(0.5);
+		else requestAnimationFrame(animate);
+	}
+</script>
+</body>
+</html>`;
+}
+
+async function login(b: Bridge, req: IncomingMessage, res: ServerResponse): Promise<void> {
+	if (!b.password) return send(res, 409, "no password is set");
+	const key = req.socket.remoteAddress ?? "?";
+	const fail = loginFails.get(key);
+	if (fail && fail.count >= LOGIN_MAX_FAILS && fail.until > Date.now()) {
+		return send(res, 429, "too many attempts, wait a minute");
+	}
+	let body: Record<string, unknown>;
+	try {
+		body = await readJson(req, 4096);
+	} catch {
+		return send(res, 400, "bad body");
+	}
+	const password = typeof body.password === "string" ? body.password : "";
+	if (!password || !verifyPassword(password, b.password)) {
+		const count = (fail?.count ?? 0) + 1;
+		loginFails.set(key, { count, until: count >= LOGIN_MAX_FAILS ? Date.now() + LOGIN_LOCKOUT_MS : 0 });
+		return send(res, 401, "wrong password");
+	}
+	loginFails.delete(key);
+	// A fresh random id per login: two browsers hold two sessions, and logging one out leaves the other.
+	const id = randomBytes(24).toString("hex");
+	loginsOf(b).set(id, Date.now());
+	await saveLogins(loginsOf(b));
+	res.writeHead(200, {
+		"content-type": "application/json",
+		"cache-control": "no-store",
+		"set-cookie": `${AUTH_COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${LOGIN_MAX_AGE_S}`,
+	});
+	res.end(`{"ok":true}`);
+}
+
+/** Session cookie in password mode, link token in the legacy mode. */
+async function authorized(b: Bridge, req: IncomingMessage, url: URL): Promise<boolean> {
+	if (b.password) return sessionValid(b, req);
+	return url.searchParams.get("t") === b.token;
+}
+
 async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Promise<void> {
 	// `new URL("//x/y")` parses as a scheme-relative host, so the leading slash is collapsed first:
 	// a doubled slash must stay a path, not become a hostname.
@@ -3874,7 +4389,14 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// `viewSid` is global to the bridge and would hand another tab's project to this one. The page
 		// corrects it as soon as the state arrives (a tab that re-attaches lives somewhere else).
 		const project = b.ctx.cwd;
-		return serveStatic(path, res, pageTitle(MACHINE, project ? basename(project) : ""));
+		const title = pageTitle(MACHINE, project ? basename(project) : "");
+		// In password mode the shell itself waits behind the login page: nothing of the app loads
+		// before the gate is passed, and the URL a page shares carries no credential at all. The gate
+		// names the same machine · project, so the reader sees which conversation they are opening.
+		if (b.password && (path === "/" || path === "/index.html") && !(await sessionValid(b, req))) {
+			return send(res, 200, loginPage(title), "text/html; charset=utf-8");
+		}
+		return serveStatic(path, res, title);
 	}
 
 	const origin = req.headers.origin;
@@ -3890,7 +4412,29 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		];
 		if (!sameOrigin.includes(origin)) return send(res, 403, "forbidden");
 	}
-	if (url.searchParams.get("t") !== b.token) return send(res, 401, "bad token");
+	// The two doors that must work before anyone is through: the login form itself, and a probe the
+	// page uses to tell "wrong link" from "please log in" (it names the mode, nothing else).
+	if (req.method === "GET" && path === "/api/ping") {
+		return send(res, 200, JSON.stringify({ auth: b.password ? "password" : "token" }), "application/json");
+	}
+	if (req.method === "POST" && path === "/api/login") {
+		return login(b, req, res);
+	}
+	if (!(await authorized(b, req, url))) return send(res, 401, b.password ? "password required" : "bad token");
+
+	// Retire this browser's session for good - not just its cookie copy - and the gate asks for the
+	// password again on the next visit.
+	if (req.method === "POST" && path === "/api/logout") {
+		const value = authCookieOf(req);
+		if (value && loginsOf(b).delete(value)) await saveLogins(loginsOf(b));
+		res.writeHead(200, {
+			"content-type": "application/json",
+			"cache-control": "no-store",
+			"set-cookie": `${AUTH_COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
+		});
+		res.end(`{"ok":true}`);
+		return;
+	}
 
 	if (req.method === "GET" && path === "/api/state") {
 		const target = requestTarget(b, url.searchParams.get("sid"));
@@ -5402,7 +5946,13 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	return send(res, 404, `not found: ${path}`);
 }
 
-type Prefs = { auto: boolean };
+type Prefs = {
+	auto: boolean;
+	/** "scrypt$<salt>$<hash>" record of the access password; absent means link-token mode. */
+	password?: string;
+	/** The first-start password question was asked, so a skip is not repeated. */
+	passAsked?: boolean;
+};
 
 function prefsPath(): string {
 	return join(getAgentDir(), "webui.json");
@@ -5410,8 +5960,13 @@ function prefsPath(): string {
 
 async function loadPrefs(): Promise<Prefs> {
 	try {
-		const raw = JSON.parse(await readFile(prefsPath(), "utf8")) as { auto?: unknown };
-		return { auto: raw.auto !== false };
+		const raw = JSON.parse(await readFile(prefsPath(), "utf8")) as { auto?: unknown; password?: unknown; passAsked?: unknown };
+		return {
+			auto: raw.auto !== false,
+			// a record this build cannot verify is treated as unset: token mode, never a lockout
+			password: parsePasswordRecord(raw.password) ? (raw.password as string) : undefined,
+			passAsked: raw.passAsked === true,
+		};
 	} catch {
 		return { auto: true };
 	}
@@ -5420,6 +5975,13 @@ async function loadPrefs(): Promise<Prefs> {
 async function savePrefs(prefs: Prefs): Promise<void> {
 	await mkdir(getAgentDir(), { recursive: true });
 	await writeFile(prefsPath(), `${JSON.stringify(prefs, null, 2)}\n`, "utf8");
+}
+
+/** Read-modify-write: a partial patch must never drop the fields it does not mention. */
+async function updatePrefs(patch: Partial<Prefs>): Promise<Prefs> {
+	const prefs = { ...(await loadPrefs()), ...patch };
+	await savePrefs(prefs);
+	return prefs;
 }
 
 type PinnedStore = { work: string[]; chat: string[]; agent: string[] };
@@ -5462,7 +6024,14 @@ async function savePinnedStore(store: PinnedStore): Promise<void> {
 }
 
 function webuiUrl(b: Bridge): string {
-	return `http://127.0.0.1:${b.port}/?t=${b.token}`;
+	// password mode: the gate is the login session, so the printable URL is just the page URL
+	return b.password ? `http://127.0.0.1:${b.port}/` : `http://127.0.0.1:${b.port}/?t=${b.token}`;
+}
+
+/** The printable form of a public URL: this bridge's own page carries its credential; another
+ * service's URL must never receive it. In password mode there is no credential to carry. */
+function withAccess(url: string, b: Bridge): string {
+	return b.password ? url : withToken(url, b.token);
 }
 
 /**
@@ -5860,8 +6429,8 @@ function tunnelState(b: Bridge): {
 } | null {
 	const entries = [...b.publicUrls].map(([port, url]) => ({
 		port,
-		// the token belongs to this bridge: another service must not receive it in its query string
-		url: port === b.port ? withToken(url, b.token) : url,
+		// the credential belongs to this bridge: another service must not receive it in its query string
+		url: port === b.port ? withAccess(url, b) : url,
 		local: `127.0.0.1:${port}`,
 	}));
 	if (!entries.length && !b.tunnelPending) return null;
@@ -5923,7 +6492,7 @@ function publishTunnel(b: Bridge, reply: TunnelReply): void {
 	b.tunnelPending = false;
 	pushTunnel(b);
 	for (const [port, url] of fresh) {
-		if (port === b.port) b.ctx.ui.notify(`webui public: ${withToken(url, b.token)}`, "info");
+		if (port === b.port) b.ctx.ui.notify(`webui public: ${withAccess(url, b)}`, "info");
 		else b.ctx.ui.notify(`webui public: 127.0.0.1:${port} -> ${url}`, "info");
 	}
 	// published does not mean alive: keep an eye on the client that carries the ports
@@ -6128,18 +6697,57 @@ function openBrowser(url: string): void {
 	}
 }
 
+function listenOnce(server: Server, port: number): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const onError = (error: Error) => {
+			server.off("error", onError);
+			reject(error);
+		};
+		server.once("error", onError);
+		server.listen(port, "127.0.0.1", () => {
+			server.off("error", onError);
+			resolve();
+		});
+	});
+}
+
+/**
+ * Fixed port first, the next free one above it when taken, and the OS's own choice only as a last
+ * resort - the page has to start even when every candidate is busy.
+ */
+async function listenBridge(server: Server): Promise<number> {
+	const taken = (error: unknown) => (error as NodeJS.ErrnoException)?.code === "EADDRINUSE";
+	let port = PORT_BASE;
+	for (;;) {
+		try {
+			await listenOnce(server, port);
+			return port;
+		} catch (error) {
+			if (!taken(error) || port - PORT_BASE >= PORT_SCAN_MAX || port >= 65535) break;
+			port += 1;
+		}
+	}
+	await listenOnce(server, 0);
+	return 0;
+}
+
 async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> {
 	// Whatever crashed runs left under the cache tmp goes at every start.
 	await sweepCacheTmp(UPLOAD_ROOT);
 	const token = randomBytes(16).toString("hex");
 	const server = createServer();
 	const sessionFile = ctx.sessionManager.getSessionFile();
+	// The auth mode is fixed for the life of the bridge: /webui pass rebuilds it around a new record.
+	const prefs = await loadPrefs();
+	const password = prefs.password && parsePasswordRecord(prefs.password) ? prefs.password : undefined;
 	const b: Bridge = {
 		api,
 		ctx,
 		server,
 		port: 0,
 		token,
+		password,
+		logins: password ? await loadLogins() : undefined,
 		clients: new Set(),
 		pending: new Map(),
 		patchedUI: undefined,
@@ -6190,16 +6798,11 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 		});
 	});
 
-	return new Promise<Bridge>((done, fail) => {
-		server.once("error", fail);
-		server.listen(0, "127.0.0.1", () => {
-			b.port = (server.address() as AddressInfo).port;
-			store.__nifeWebui = b;
-			done(b);
-			// Check for updates in the background after the server is up.
-			void checkForUpdates(b);
-		});
-	});
+	b.port = await listenBridge(server);
+	store.__nifeWebui = b;
+	// Check for updates in the background after the server is up.
+	void checkForUpdates(b);
+	return b;
 }
 
 function stop(): void {
@@ -6226,6 +6829,40 @@ function stop(): void {
 	b.server.closeAllConnections();
 }
 
+/**
+ * Apply a password change to a running bridge: the cookie secret lives in memory, so the bridge is
+ * rebuilt around the stored record. Open tabs lose their session and meet the login page again -
+ * which is exactly what a password change should do.
+ */
+async function restartBridge(api: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+	if (!store.__nifeWebui) return;
+	stop();
+	const b = await start(api, ctx);
+	b.api = api;
+	b.ctx = ctx;
+	b.handle = (req, res) => handle(b, req, res);
+	patchDialogs(ctx, b);
+	ctx.ui.notify(`webui: ${webuiUrl(b)}`, "info");
+}
+
+/**
+ * The first start without a password asks for one in the terminal, so the page can be shared as a
+ * plain URL instead of a ?t= link. Asked once per install: a skip is remembered, and /webui pass
+ * sets (or changes) one at any time. Headless runs never see the question.
+ */
+async function offerPassword(ctx: ExtensionContext): Promise<void> {
+	if (ctx.mode !== "tui") return;
+	const prefs = await loadPrefs();
+	if (prefs.password || prefs.passAsked) return;
+	await updatePrefs({ passAsked: true });
+	try {
+		const answer = await ctx.ui.input("设置 WebUI 访问密码（留空跳过，之后可用 /webui pass 设置）", "访问密码");
+		if (answer && answer.trim()) await updatePrefs({ password: hashPassword(answer.trim()) });
+	} catch {
+		// a declined prompt is a skip: the token link stays the way in
+	}
+}
+
 export default function webui(api: ExtensionAPI) {
 	// One synchronous hook for the whole process: /reload rebuilds the module, not the exit path.
 	const INSTALLED = Symbol.for("nife-webui.services-exit");
@@ -6242,7 +6879,8 @@ export default function webui(api: ExtensionAPI) {
 	});
 
 	api.registerCommand("webui", {
-		description: "Serve this session in the browser. /webui off stops it, /webui auto on|off autostarts",
+		description:
+			"Serve this session in the browser. /webui off stops it, /webui auto on|off autostarts, /webui pass <pw>|off sets the access password",
 		handler: async (args, ctx) => {
 			const [sub, value] = args.trim().split(/\s+/);
 			if (sub === "off") {
@@ -6256,12 +6894,40 @@ export default function webui(api: ExtensionAPI) {
 					ctx.ui.notify(`webui autostart is ${prefs.auto ? "on" : "off"}`, "info");
 					return;
 				}
-				await savePrefs({ auto: value === "on" });
+				await updatePrefs({ auto: value === "on" });
 				ctx.ui.notify(`webui autostart ${value}`, "info");
+				return;
+			}
+			if (sub === "pass") {
+				// the rest of the line, so a password may contain spaces
+				const password = args.trim().split(/\s+/).slice(1).join(" ");
+				if (!password) {
+					const prefs = await loadPrefs();
+					ctx.ui.notify(
+						prefs.password
+							? "webui: 访问密码已设置（/webui pass off 移除，移除后回到 ?t= 链接）"
+							: "webui: 未设置访问密码，页面链接会带 ?t= 令牌。/webui pass <密码> 设置后链接即为干净的页面地址",
+						"info",
+					);
+					return;
+				}
+				if (password === "off") {
+					await updatePrefs({ password: undefined });
+					await wipeLogins();
+					ctx.ui.notify("webui: 访问密码已移除", "info");
+					await restartBridge(api, ctx);
+					return;
+				}
+				await updatePrefs({ password: hashPassword(password) });
+				// the new password starts from a clean slate: every remembered browser logs in again
+				await wipeLogins();
+				ctx.ui.notify("webui: 访问密码已更新，浏览器下次访问需重新输入", "info");
+				await restartBridge(api, ctx);
 				return;
 			}
 			let b = store.__nifeWebui;
 			if (!b) {
+				await offerPassword(ctx);
 				b = await start(api, ctx);
 			}
 			b.api = api;
@@ -6271,7 +6937,7 @@ export default function webui(api: ExtensionAPI) {
 			ctx.ui.notify(`webui: ${webuiUrl(b)}`, "info");
 			for (const [port, url] of b.publicUrls) {
 				ctx.ui.notify(
-					`webui public: ${port === b.port ? withToken(url, b.token) : `${url} (127.0.0.1:${port})`}`,
+					`webui public: ${port === b.port ? withAccess(url, b) : `${url} (127.0.0.1:${port})`}`,
 					"info",
 				);
 			}
@@ -6329,6 +6995,7 @@ export default function webui(api: ExtensionAPI) {
 		if (event.reason === "startup" && ctx.mode === "tui" && process.env.NIFE_WEBUI !== "0") {
 			if (!store.__nifeWebui && (await loadPrefs()).auto) {
 				try {
+					await offerPassword(ctx);
 					const started = await start(api, ctx);
 					ctx.ui.notify(`webui: ${webuiUrl(started)}`, "info");
 					if (!started.autoOpened) {

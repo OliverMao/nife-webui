@@ -1205,6 +1205,28 @@ svg {
 	stroke-linejoin: round;
 }
 
+/* When the row was appended: a quiet label under the prompt or answer, the full value on hover.
+   The negative margins pull it into the row's 12px gap so it hugs its message instead of adding
+   a line of air to every row. */
+.msg-time {
+	align-self: flex-end;
+	font-size: 11.5px;
+	line-height: 1.2;
+	color: var(--muted);
+	opacity: .75;
+	font-variant-numeric: tabular-nums;
+	user-select: none;
+}
+
+.msg.user .msg-time {
+	margin-top: -8px;
+}
+
+.msg.assistant .msg-time {
+	align-self: flex-start;
+	margin-top: -6px;
+}
+
 .bubble {
 	background: var(--bubble);
 	color: #f4f6ff;
@@ -1471,6 +1493,14 @@ svg {
 .tool-arg {
 	color: var(--dim);
 	max-width: 60%;
+}
+
+/* The turn timer beside a "Working" label: tabular so ticking does not jitter the row. */
+.work-elapsed {
+	font: 12px/1.2 var(--mono);
+	color: var(--muted);
+	font-variant-numeric: tabular-nums;
+	flex: 0 0 auto;
 }
 
 .tool.failed summary,
@@ -6398,6 +6428,28 @@ html[data-theme="light"] .approval-command {
 }
 .settings-switch.on span {
 	transform: translateX(16px);
+}
+
+/* The one destructive action in settings: quiet until the pointer arrives, error red after it. */
+.settings-logout {
+	flex: 0 0 auto;
+	margin-top: 2px;
+	border: 1px solid var(--line);
+	border-radius: 8px;
+	padding: 6px 14px;
+	font-size: 13px;
+	color: var(--muted);
+	background: transparent;
+	transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+.settings-logout:hover:not(:disabled) {
+	color: var(--error);
+	border-color: var(--error);
+	background: color-mix(in oklab, var(--error) 8%, transparent);
+}
+.settings-logout:disabled {
+	opacity: 0.6;
+	cursor: default;
 }
 
 .settings-device {

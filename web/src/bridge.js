@@ -1,6 +1,7 @@
 // The bridge this page talks to. Requests stay relative to the page, never to the origin: the same
-// build is served from 127.0.0.1 and from a tunnel prefix (/t/<id>/), and the token rides along as
-// a query parameter.
+// build is served from 127.0.0.1 and from a tunnel prefix (/t/<id>/). In link-token mode the token
+// rides along as a query parameter; with an access password set the URL is clean and the login
+// cookie carries access instead (the empty t= below is simply ignored).
 export const token = new URLSearchParams(location.search).get("t") ?? "";
 export const base = location.pathname.replace(/\/(?:index\.html)?$/, "");
 

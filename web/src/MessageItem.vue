@@ -4,7 +4,7 @@ import BlockItem from "./BlockItem.vue";
 import FileIcon from "./FileIcon.vue";
 import { splitAttachments } from "./files.js";
 import { openViewer } from "./image-viewer.js";
-import { blocksOf, dataUrl, imagesOf, textOf } from "./message-utils.js";
+import { blocksOf, dataUrl, imagesOf, stampOf, textOf } from "./message-utils.js";
 import { failedTool, groupBlocks, stepLabel } from "./transcript.js";
 
 const props = defineProps({
@@ -50,6 +50,9 @@ const answerText = computed(() => {
 const answerActions = computed(
 	() => !props.flat && Boolean(answerText.value || (props.retryable && props.item.message?.errorMessage)),
 );
+
+// The moment this row was appended to the conversation: a quiet label under it, full value on hover.
+const stamp = computed(() => stampOf(props.item.message));
 
 // Dropped files travel as `[attached] <path>` lines; show chips instead of temp paths.
 const userContent = computed(() => splitAttachments(textOf(props.item.message.content)));
@@ -120,6 +123,7 @@ const noticeText = (message) => {
 				</span>
 			</div>
 		</div>
+		<span v-if="stamp" class="msg-time" :title="stamp.full">{{ stamp.label }}</span>
 		<!-- Under the pill, in the row's own bottom margin, exactly like the DeepSeek row: nothing is
 		     reserved while the pointer is elsewhere, and no text label is needed for two icons. -->
 		<div v-if="editable" class="msg-actions">
@@ -168,6 +172,7 @@ const noticeText = (message) => {
 			<BlockItem v-else :block="segment.block" :results="item.results" />
 		</template>
 		<div v-if="item.message.errorMessage" class="text error">{{ item.message.errorMessage }}</div>
+		<span v-if="stamp" class="msg-time" :title="stamp.full">{{ stamp.label }}</span>
 		<!-- Under the answer, right where it ends (the DeepSeek row): copy the text, or regenerate
 		     this turn. Retry only on the newest answer, since it rewrites the branch from there. -->
 		<div v-if="answerActions" class="msg-actions">
