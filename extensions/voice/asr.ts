@@ -92,6 +92,28 @@ export function saveAsrConfig(file: string, input: Record<string, unknown>): Pro
 	return updateConfig(file, loadAsrConfig, current => mergeAsrConfig(current, input));
 }
 
+/** Replace the whole config (hub sync): validate and normalize from scratch. */
+function normalizeAsrConfig(input: Record<string, unknown>): StoredAsrConfig {
+	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("ASR config must be a JSON object");
+	const url = textValue(input.url);
+	if (url && !/^(?:wss?|https?):\/\//i.test(url)) {
+		throw new Error("endpoint must start with ws://, wss://, http:// or https://");
+	}
+	const protocol = parseProtocol(input.protocol);
+	if (input.protocol !== undefined && !protocol) throw new Error("unknown ASR protocol");
+	return {
+		url,
+		protocol: protocol ?? "auto",
+		apiKey: textValue(input.apiKey, 4000),
+		model: textValue(input.model, 200),
+		language: textValue(input.language, 32),
+	};
+}
+
+export function replaceAsrConfig(file: string, input: Record<string, unknown>): Promise<StoredAsrConfig> {
+	return updateConfig(file, loadAsrConfig, () => normalizeAsrConfig(input));
+}
+
 function mergeAsrConfig(current: StoredAsrConfig, input: Record<string, unknown>): StoredAsrConfig {
 	const next: StoredAsrConfig = { ...current };
 	if ("url" in input) {

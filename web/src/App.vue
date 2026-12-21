@@ -409,7 +409,14 @@ const thinkingDraft = ref(null);
 // Remote sync (nife-modelhub): the hub address/account/password live on the bridge, not
 // in the page. One-time setup, then a single 同步 action saves whatever was typed and
 // pulls the catalog; credentials are only asked again when a sync is rejected (401).
-const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastVersion: null, lastPulledAt: "", lastSha256: "", effectiveUrl: "", fromEnv: false });
+const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastSync: {}, effectiveUrl: "", fromEnv: false });
+// Documents one sync pulls from the hub, in display order.
+const MODELHUB_DOCS = [
+	{ doc: "models", label: "模型配置", file: "models.json" },
+	{ doc: "image-gen", label: "图像生成", file: "image-gen.json" },
+	{ doc: "asr", label: "语音识别", file: "asr.json" },
+	{ doc: "tts", label: "文字转语音", file: "tts.json" },
+];
 const modelhubLoaded = ref(false);
 const modelhubBusy = ref(false);
 const modelhubError = ref("");
@@ -509,6 +516,7 @@ const settingsTabs = [
 	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key tts text to speech synthesis audio voice 语音 输入 识别 麦克风 转写 接口 模型 语言 密钥 朗读 合成" },
 	{ id: "images", label: "图像生成", group: "", icon: "image" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
+	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen asr tts 图像生成 语音" },
 	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
 	{ id: "about", label: "关于", group: "", icon: "info", keywords: "version paths machine build 版本 路径 机器 构建" },
 ];
@@ -541,7 +549,8 @@ const SETTINGS_INDEX = [
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
-	{ tab: "models", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码" },
+	{ tab: "sync", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码 models.json image-gen asr tts" },
+	{ tab: "sync", label: "同步全部配置", keywords: "sync all models image voice asr tts 图像生成 语音 模型" },
 	{ tab: "devices", label: "添加 SSH 设备", action: "add-device", keywords: "new device host ssh 新建 主机" },
 	{ tab: "devices", label: "SSH 设备", keywords: "ssh devices remote hosts keys password 远程 主机 密钥 密码" },
 	{ tab: "about", label: "版本", keywords: "version build release 构建 发布" },
@@ -910,6 +919,7 @@ async function openSettings(tab = "general") {
 	settingsQuery.value = "";
 	menu.value = null;
 	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
+	if (tab === "sync") void loadModelhubConfig();
 	if (tab === "models") await openModelManager();
 	else if (!modelManager.value) void loadModelManager();
 	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
@@ -933,6 +943,7 @@ function closeSettings() {
 
 async function switchSettingsTab(tab) {
 	if (tab !== "images" && imageSettings.value?.allowLeave() === false) return;
+	if (tab === "sync") void loadModelhubConfig();
 	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (tab === "models") {
 		if (!modelManager.value) await openModelManager();
@@ -953,6 +964,7 @@ async function openSettingsResult(row) {
 		if (modelForm.value) return;
 	}
 	if (row.tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
+	if (row.tab === "sync") void loadModelhubConfig();
 	if (row.tab === "models") {
 		if (!modelManager.value) await openModelManager();
 		else void loadModelhubConfig();
@@ -5710,9 +5722,7 @@ function applyModelhubConfig(data) {
 	modelhubConfig.username = typeof data?.username === "string" ? data.username : "";
 	modelhubConfig.password = "";
 	modelhubConfig.hasPassword = Boolean(data?.hasPassword);
-	modelhubConfig.lastVersion = typeof data?.lastVersion === "number" ? data.lastVersion : null;
-	modelhubConfig.lastPulledAt = typeof data?.lastPulledAt === "string" ? data.lastPulledAt : "";
-	modelhubConfig.lastSha256 = typeof data?.lastSha256 === "string" ? data.lastSha256 : "";
+	modelhubConfig.lastSync = data?.lastSync && typeof data.lastSync === "object" && !Array.isArray(data.lastSync) ? data.lastSync : {};
 	modelhubConfig.effectiveUrl = typeof data?.effectiveUrl === "string" ? data.effectiveUrl : "";
 	modelhubConfig.fromEnv = Boolean(data?.fromEnv);
 }
@@ -5772,7 +5782,7 @@ async function syncModelhub() {
 	modelhubBusy.value = true;
 	modelhubMessage.value = "";
 	try {
-		const response = await fetch(api("modelhub/pull"), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+		const response = await fetch(api("modelhub/sync"), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
 		if (!response.ok) {
 			const message = (await response.text()).slice(0, 240) || "同步失败";
 			if (response.status === 401) {
@@ -5789,12 +5799,20 @@ async function syncModelhub() {
 		}
 		const data = await response.json();
 		modelhubEditing.value = false;
-		modelhubMessage.value = data.version
-			? `已同步至最新配置（v${data.version} · ${data.providers} 个供应商、${data.models} 个模型）${data.backup ? "，旧文件已自动备份" : ""}`
-			: "已同步至最新配置";
+		const results = Array.isArray(data.results) ? data.results : [];
+		const labelOf = (doc) => MODELHUB_DOCS.find((item) => item.doc === doc)?.label ?? doc;
+		const synced = results.filter((result) => result.status === "synced");
+		const failed = results.filter((result) => result.status === "failed");
+		if (failed.length > 0) {
+			modelhubError.value = `部分同步失败：${failed.map((result) => `${labelOf(result.doc)}：${result.error}`).join("；")}`;
+		} else if (synced.length > 0) {
+			modelhubMessage.value = `已同步 ${synced.length} 项配置（${synced.map((result) => `${labelOf(result.doc)} v${result.version}`).join("、")}），旧文件已自动备份`;
+		} else {
+			modelhubMessage.value = "服务器上还没有发布任何配置";
+		}
 		await loadModelManager();
 		await loadModelhubConfig();
-		showNotice("已同步最新模型配置");
+		showNotice(failed.length > 0 ? "部分配置同步失败" : "已同步最新配置");
 	} catch (error) {
 		modelhubEditing.value = true;
 		modelhubError.value = error instanceof Error ? error.message : "同步失败";
@@ -7876,6 +7894,9 @@ onBeforeUnmount(() => {
 								<path d="M8 2.2l5 2.8v6L8 13.8l-5-2.8v-6z" />
 								<path d="M3 5l5 2.8L13 5M8 7.8V13.8" />
 							</svg>
+							<svg v-else-if="tab.icon === 'sync'" viewBox="0 0 16 16" aria-hidden="true">
+								<path d="M13.2 8a5.2 5.2 0 1 1-1.5-3.6M13.4 1.8v2.6h-2.6M2.8 8a5.2 5.2 0 0 1 1.5 3.6M2.6 14.2v-2.6h2.6" />
+							</svg>
 							<svg v-else-if="tab.icon === 'terminal'" viewBox="0 0 16 16" aria-hidden="true">
 								<rect x="2.5" y="3" width="11" height="10" rx="1.5" />
 								<path d="M5 6l2 2-2 2M9 10h2.5" />
@@ -8433,35 +8454,20 @@ onBeforeUnmount(() => {
 						</div>
 					</section>
 
-					<section v-else class="settings-panel settings-models">
+					<section v-else-if="settingsTab === 'sync'" class="settings-panel">
 						<header class="settings-panel-head">
 							<div>
-								<h1>模型</h1>
-								<p data-settings-label="models.json">
-									来自以下文件的供应商和模型
-									<code :title="modelManager?.path">{{ modelManager?.path || "models.json" }}</code>。
-								</p>
-							</div>
-							<div v-if="!modelForm" class="settings-panel-actions">
-								<button type="button" class="settings-btn" data-settings-label="添加模型" :disabled="modelManagerBusy" @click="startCreateModel">
-									添加模型
-								</button>
-								<button type="button" class="settings-btn" data-settings-label="添加供应商" :disabled="modelManagerBusy" @click="startCreateProvider">
-									添加供应商
-								</button>
-								<button type="button" class="settings-btn ghost" :disabled="modelManagerBusy" @click="loadModelManager">
-									重新载入
-								</button>
+								<h1>同步</h1>
+								<p>从 nife-modelhub 一键同步模型、图像生成和语音配置。</p>
 							</div>
 						</header>
-
-						<section v-if="!modelForm" class="mm-sync">
+						<section class="mm-sync">
 							<h3>远程同步 · nife-modelhub</h3>
 							<p class="mm-sync-note">
-								一键从服务器同步最新的模型配置，本地 <code>models.json</code> 会随之更新，无需手动下载、复制文件。
+								填写一次服务器地址和账号密码，之后点「同步全部」即可更新本地的模型配置、图像生成和语音配置，无需手动下载、复制文件。
 							</p>
 							<p class="mm-sync-note mm-sync-note-sub">
-								每次同步前自动备份当前文件；若服务器配置异常或无法加载，同步会停止，本地配置保持不变。
+								每次同步前自动备份当前文件；某份配置异常或无法加载时只跳过它，本地文件保持不变。
 								服务器地址与账号密码仅存储在本机桥接端，不会发送到浏览器。
 								<template v-if="modelhubConfig.fromEnv">当前服务器地址由环境变量 <code>NIFE_WEBUI_MODELHUB_URL</code> 指定，界面中的修改不会覆盖它。</template>
 							</p>
@@ -8485,18 +8491,52 @@ onBeforeUnmount(() => {
 								</span>
 								<button type="button" class="mm-link" @click="modelhubEditing = true">修改</button>
 							</div>
+							<ul class="mm-sync-docs">
+								<li v-for="item in MODELHUB_DOCS" :key="item.doc">
+									<span class="ellipsis">{{ item.label }} <code>{{ item.file }}</code></span>
+									<span v-if="modelhubConfig.lastSync[item.doc]" class="mm-sync-doc-state">
+										v{{ modelhubConfig.lastSync[item.doc].version }} · {{ modelhubConfig.lastSync[item.doc].at }}
+									</span>
+									<span v-else class="mm-sync-doc-state">尚未同步</span>
+								</li>
+							</ul>
 							<div class="mm-sync-actions">
 								<button type="button" class="settings-btn" :disabled="modelhubBusy" @click="syncModelhub">
-									{{ modelhubBusy ? "同步中…" : "同步最新配置" }}
+									{{ modelhubBusy ? "同步中…" : "同步全部" }}
 								</button>
-								<span v-if="modelhubFormVisible" class="mm-sync-hint">填写一次即可，之后点「同步」拉取最新配置。</span>
+								<span v-if="modelhubFormVisible" class="mm-sync-hint">填写一次即可，之后点「同步全部」更新所有配置。</span>
 							</div>
 							<p v-if="modelhubError" class="mm-error" role="alert">{{ modelhubError }}</p>
 							<p v-else-if="modelhubMessage" class="settings-form-status">{{ modelhubMessage }}</p>
-							<p v-else-if="modelhubConfig.lastVersion" class="settings-form-status">
-								上次同步：v{{ modelhubConfig.lastVersion }} · {{ modelhubConfig.lastPulledAt }}
-							</p>
 						</section>
+					</section>
+
+					<section v-else class="settings-panel settings-models">
+						<header class="settings-panel-head">
+							<div>
+								<h1>模型</h1>
+								<p data-settings-label="models.json">
+									来自以下文件的供应商和模型
+									<code :title="modelManager?.path">{{ modelManager?.path || "models.json" }}</code>。
+								</p>
+							</div>
+							<div v-if="!modelForm" class="settings-panel-actions">
+								<button type="button" class="settings-btn" data-settings-label="添加模型" :disabled="modelManagerBusy" @click="startCreateModel">
+									添加模型
+								</button>
+								<button type="button" class="settings-btn" data-settings-label="添加供应商" :disabled="modelManagerBusy" @click="startCreateProvider">
+									添加供应商
+								</button>
+								<button type="button" class="settings-btn ghost" :disabled="modelManagerBusy" @click="loadModelManager">
+									重新载入
+								</button>
+							</div>
+						</header>
+
+						<div v-if="!modelForm" class="mm-sync-banner">
+							<span>模型配置、图像生成和语音配置可从 nife-modelhub 一键同步。</span>
+							<button type="button" class="settings-btn" @click="switchSettingsTab('sync')">去同步</button>
+						</div>
 
 						<template v-if="modelManager">
 							<p v-if="modelManager.warning" class="mm-error" role="alert">{{ modelManager.warning }}</p>

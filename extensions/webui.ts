@@ -10,11 +10,11 @@
  */
 
 import { sweepCacheTmp } from "./cache/temporary.ts";
-import { ImageConfigError, loadImageConfig, publicImageConfig, saveImageConfig } from "./config/image.ts";
+import { ImageConfigError, loadImageConfig, publicImageConfig, replaceImageConfig, saveImageConfig } from "./config/image.ts";
 import {
 	loadModelhubConfig,
 	publicModelhubConfig,
-	recordModelhubPull,
+	recordModelhubSync,
 	resolveModelhubConfig,
 	saveModelhubConfig,
 } from "./config/modelhub.ts";
@@ -65,6 +65,7 @@ import {
 	loadAsrConfig,
 	publicAsrConfig,
 	resolveAsrConfig,
+	replaceAsrConfig,
 	saveAsrConfig,
 	testAsrConfig,
 	type AsrSession,
@@ -73,6 +74,7 @@ import {
 	loadTtsConfig,
 	publicTtsConfig,
 	resolveTtsConfig,
+	replaceTtsConfig,
 	saveTtsConfig,
 	synthesizeTts,
 	uploadTtsReference,
@@ -2313,19 +2315,30 @@ async function fetchModelhub(config: { url: string; username: string; password: 
 	});
 }
 
-/** Copy the current models.json aside before a pull overwrites it; keep the newest five. */
-async function backupModelsJson(): Promise<string | null> {
-	const file = modelsJsonPath();
+/** Copy a local config file aside before a sync overwrites it; keep the newest five. */
+async function backupFile(file: string, prefix: string): Promise<string | null> {
 	const current = await readFile(file).catch(() => null);
 	if (!current) return null;
 	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 	const backup = `${file}.bak-${stamp}`;
 	await writeFile(backup, current, { mode: 0o600 });
 	const entries = await readdir(dirname(file)).catch(() => [] as string[]);
-	const backups = entries.filter((entry) => entry.startsWith("models.json.bak-")).sort().reverse();
+	const backups = entries.filter((entry) => entry.startsWith(prefix)).sort().reverse();
 	for (const old of backups.slice(5)) await rm(join(dirname(file), old), { force: true }).catch(() => undefined);
 	return backup;
 }
+
+async function backupModelsJson(): Promise<string | null> {
+	return backupFile(modelsJsonPath(), "models.json.bak-");
+}
+
+/** Hub documents a sync pulls, in order. `file` is the local file backed up first. */
+const MODELHUB_DOCS = [
+	{ doc: "models", path: "/api/models.json", file: () => modelsJsonPath(), versionHeader: "x-models-version", shaHeader: "x-models-sha256" },
+	{ doc: "image-gen", path: "/api/image-gen.json", file: () => join(getAgentDir(), "image-gen.json"), versionHeader: "x-version", shaHeader: "x-sha256" },
+	{ doc: "asr", path: "/api/asr.json", file: () => ASR_CONFIG_FILE, versionHeader: "x-version", shaHeader: "x-sha256" },
+	{ doc: "tts", path: "/api/tts.json", file: () => TTS_CONFIG_FILE, versionHeader: "x-version", shaHeader: "x-sha256" },
+] as const;
 
 /**
  * Write, reload the catalog, and undo the write when this provider fails to compose. nife validates
@@ -4702,71 +4715,91 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 	}
 
-	if (req.method === "POST" && path === "/api/modelhub/pull") {
+	// One sync pulls every document the hub has published (models, image-gen, asr, tts).
+	// Unpublished documents are skipped, one failing document does not block the others,
+	// and only a 401 aborts the whole sync so the page can ask for credentials again.
+	if (req.method === "POST" && (path === "/api/modelhub/sync" || path === "/api/modelhub/pull")) {
 		const config = resolveModelhubConfig(await loadModelhubConfig(MODELHUB_CONFIG_FILE));
 		if (!config.url || !config.username || !config.password) {
 			return send(res, 409, "请先填写服务器地址、账号和密码");
 		}
-		let response: Response;
-		try {
-			response = await fetchModelhub(config, "/api/models.json");
-		} catch (error) {
-			return send(res, 502, `无法连接到服务器：${error instanceof Error ? error.message : String(error)}`);
+		const results: Record<string, unknown>[] = [];
+		const applied: { doc: string; version: number | null; sha256: string }[] = [];
+		for (const spec of MODELHUB_DOCS) {
+			let response: Response;
+			try {
+				response = await fetchModelhub(config, spec.path);
+			} catch (error) {
+				results.push({ doc: spec.doc, status: "failed", error: `无法连接到服务器：${error instanceof Error ? error.message : String(error)}` });
+				continue;
+			}
+			if (response.status === 401) {
+				// Credentials are wrong for every document; stop and let the page re-ask.
+				return send(res, 401, "账号或密码不正确，或服务器拒绝了请求");
+			}
+			if (response.status === 404) {
+				results.push({ doc: spec.doc, status: "skipped", error: "服务器上还没有发布" });
+				continue;
+			}
+			if (!response.ok) {
+				results.push({ doc: spec.doc, status: "failed", error: `服务器返回 ${response.status}` });
+				continue;
+			}
+			let remote: unknown;
+			try {
+				remote = await response.json();
+			} catch {
+				results.push({ doc: spec.doc, status: "failed", error: "服务器返回的不是合法的 JSON" });
+				continue;
+			}
+			const versionHeader = Number(response.headers.get(spec.versionHeader));
+			const version = Number.isInteger(versionHeader) && versionHeader > 0 ? versionHeader : null;
+			const sha256 = response.headers.get(spec.shaHeader) ?? "";
+			if (spec.doc === "models") {
+				const remoteRecord = (remote ?? null) as Record<string, unknown> | null;
+				if (!remoteRecord || typeof remoteRecord !== "object" || Array.isArray(remoteRecord) || !remoteRecord.providers || typeof remoteRecord.providers !== "object" || Array.isArray(remoteRecord.providers)) {
+					results.push({ doc: "models", status: "failed", error: "服务器返回的不是合法的 models.json（缺少 providers）" });
+					continue;
+				}
+				const { content, error: loadError } = await readModelsJson();
+				if (loadError) {
+					results.push({ doc: "models", status: "failed", error: `本地 models.json 无法读取，未覆盖：${loadError}` });
+					continue;
+				}
+				try {
+					const backup = await backupModelsJson();
+					const failure = await saveCatalog(b, remoteRecord as ModelsRoot, content, "");
+					if (failure) {
+						results.push({ doc: "models", status: "failed", error: `服务器的 models.json 无法被 nife 加载，未覆盖本地文件：${failure}` });
+						continue;
+					}
+					let modelCount = 0;
+					for (const entry of Object.values((remoteRecord as ModelsRoot).providers ?? {})) {
+						if (Array.isArray((entry as any).models)) modelCount += (entry as any).models.length;
+					}
+					applied.push({ doc: "models", version, sha256 });
+					results.push({ doc: "models", status: "synced", version, sha256, providers: Object.keys((remoteRecord as ModelsRoot).providers ?? {}).length, models: modelCount, backup: backup ? basename(backup) : null });
+				} catch (saveError) {
+					results.push({ doc: "models", status: "failed", error: saveError instanceof Error ? saveError.message : String(saveError) });
+				}
+				continue;
+			}
+			try {
+				const backup = await backupFile(spec.file(), `${basename(spec.file())}.bak-`);
+				if (spec.doc === "image-gen") await replaceImageConfig(remote as Record<string, unknown>);
+				else if (spec.doc === "asr") await replaceAsrConfig(ASR_CONFIG_FILE, remote as Record<string, unknown>);
+				else if (spec.doc === "tts") await replaceTtsConfig(TTS_CONFIG_FILE, remote as Record<string, unknown>);
+				applied.push({ doc: spec.doc, version, sha256 });
+				results.push({ doc: spec.doc, status: "synced", version, sha256, backup: backup ? basename(backup) : null });
+			} catch (error) {
+				results.push({ doc: spec.doc, status: "failed", error: error instanceof Error ? error.message : String(error) });
+			}
 		}
-		if (!response.ok) {
-			return send(
-				res,
-				// 401 passes through so the page can ask for credentials again, and only then.
-				response.status === 401 ? 401 : 502,
-				response.status === 401
-					? "账号或密码不正确，或服务器拒绝了请求"
-					: response.status === 404
-						? "服务器上还没有发布任何 models.json"
-						: `服务器返回 ${response.status}`,
-			);
+		if (applied.length > 0) {
+			await recordModelhubSync(MODELHUB_CONFIG_FILE, applied);
+			broadcast(b, { type: "state_changed", sid: requestTarget(b, url.searchParams.get("sid"))?.sid ?? "host" });
 		}
-		let remote: unknown;
-		try {
-			remote = await response.json();
-		} catch {
-			return send(res, 502, "服务器返回的不是合法的 JSON");
-		}
-		const remoteRecord = (remote ?? null) as Record<string, unknown> | null;
-		if (!remoteRecord || typeof remoteRecord !== "object" || Array.isArray(remoteRecord) || !remoteRecord.providers || typeof remoteRecord.providers !== "object" || Array.isArray(remoteRecord.providers)) {
-			return send(res, 502, "服务器返回的不是合法的 models.json（缺少 providers）");
-		}
-		const { content, error: loadError } = await readModelsJson();
-		if (loadError) return send(res, 409, `本地 models.json 无法读取，未覆盖：${loadError}`);
-		let backup: string | null = null;
-		try {
-			backup = await backupModelsJson();
-			const failure = await saveCatalog(b, remote as ModelsRoot, content, "");
-			if (failure) return send(res, 409, `服务器的 models.json 无法被 nife 加载，未覆盖本地文件：${failure}`);
-		} catch (saveError) {
-			return send(res, 409, saveError instanceof Error ? saveError.message : String(saveError));
-		}
-		const versionHeader = Number(response.headers.get("x-models-version"));
-		const version = Number.isInteger(versionHeader) && versionHeader > 0 ? versionHeader : null;
-		const sha256 = response.headers.get("x-models-sha256") ?? "";
-		await recordModelhubPull(MODELHUB_CONFIG_FILE, { version, sha256 });
-		broadcast(b, { type: "state_changed", sid: requestTarget(b, url.searchParams.get("sid"))?.sid ?? "host" });
-		let modelCount = 0;
-		for (const entry of Object.values((remote as ModelsRoot).providers ?? {})) {
-			if (Array.isArray((entry as any).models)) modelCount += (entry as any).models.length;
-		}
-		return send(
-			res,
-			200,
-			JSON.stringify({
-				ok: true,
-				version,
-				sha256,
-				providers: Object.keys((remote as ModelsRoot).providers ?? {}).length,
-				models: modelCount,
-				backup: backup ? basename(backup) : null,
-			}),
-			"application/json",
-		);
+		return send(res, 200, JSON.stringify({ ok: true, results }), "application/json");
 	}
 
 	// The model manager's read: every catalog row, where it is stored, and the providers it can join.

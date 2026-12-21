@@ -96,3 +96,28 @@ function merge(current: ImageGenConfig, patch: Record<string, unknown>): ImageGe
 export function saveImageConfig(patch: Record<string, unknown>) {
 	return updateConfig(file, loadImageConfig, current => merge(current, patch));
 }
+
+/** Replace the whole config (hub sync): normalize from scratch, ignore what was stored. */
+function normalizeImageConfig(input: Record<string, unknown>): ImageGenConfig {
+	if (!input || typeof input !== "object" || Array.isArray(input)) throw new ImageConfigError("配置格式无效");
+	const next: ImageGenConfig = {};
+	if ("endpoint" in input) next.endpoint = endpointOf(input.endpoint);
+	if ("model" in input) next.model = field(input.model, 256);
+	if ("size" in input) {
+		const size = field(input.size, 64).toLowerCase().replace(/\s*[x×]\s*/g, "x");
+		if (size && size !== "auto" && !/^[1-9]\d{0,5}x[1-9]\d{0,5}$/.test(size)) {
+			throw new ImageConfigError("尺寸请填写宽×高（如 1024x1024）、auto 或留空");
+		}
+		next.size = size;
+	}
+	if ("apiKey" in input) {
+		const key = field(input.apiKey, 8192);
+		if (key) next.apiKey = key;
+	}
+	if (next.apiKey && !next.endpoint) throw new ImageConfigError("请先填写图像接口地址");
+	return next;
+}
+
+export function replaceImageConfig(input: Record<string, unknown>) {
+	return updateConfig(file, loadImageConfig, () => normalizeImageConfig(input));
+}

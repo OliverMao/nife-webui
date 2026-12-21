@@ -105,6 +105,34 @@ export function saveTtsConfig(file: string, input: Record<string, unknown>, sour
 	return updateConfig(file, loadTtsConfig, current => mergeTtsConfig(current, input, source));
 }
 
+/** Replace the whole config (hub sync): validate and normalize from scratch. */
+function normalizeTtsConfig(input: Record<string, unknown>): StoredTtsConfig {
+	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("TTS config must be a JSON object");
+	const url = textValue(input.url);
+	if (url && !/^https?:\/\//i.test(url)) throw new Error("endpoint must start with http:// or https://");
+	const format = normalizeFormat(input.format);
+	if (input.format !== undefined && !format) throw new Error(`format must be one of ${FORMATS.join(", ")}`);
+	const speed = normalizeSpeed(input.speed);
+	if (input.speed !== undefined && speed === undefined) throw new Error("speed must be a number between 0.25 and 4");
+	return {
+		url,
+		apiKey: textValue(input.apiKey, 4000),
+		model: "model" in input ? textValue(input.model, 200) : DEFAULT_CONFIG.model,
+		voice: "voice" in input ? textValue(input.voice, 200) : DEFAULT_CONFIG.voice,
+		format: format || DEFAULT_CONFIG.format,
+		speed: speed ?? DEFAULT_CONFIG.speed,
+		referenceAudio: textValue(input.referenceAudio, 2000),
+		referenceText: textValue(input.referenceText, 4000),
+		xVectorOnlyMode: input.xVectorOnlyMode !== false,
+		referenceInputId: textValue(input.referenceInputId, 200),
+		referenceExpiresAt: textValue(input.referenceExpiresAt, 64),
+	};
+}
+
+export function replaceTtsConfig(file: string, input: Record<string, unknown>): Promise<StoredTtsConfig> {
+	return updateConfig(file, loadTtsConfig, () => normalizeTtsConfig(input));
+}
+
 function mergeTtsConfig(current: StoredTtsConfig, input: Record<string, unknown>, source?: StoredTtsConfig): StoredTtsConfig {
 	// A slow upload must not overwrite a different reference selected in Settings.
 	if (source && (current.url !== source.url || current.apiKey !== source.apiKey ||

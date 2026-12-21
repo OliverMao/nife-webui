@@ -1,12 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
 	loadModelhubConfig,
 	publicModelhubConfig,
-	recordModelhubPull,
+	recordModelhubSync,
 	resolveModelhubConfig,
 	saveModelhubConfig,
 } from "../extensions/config/modelhub.ts";
@@ -33,12 +33,24 @@ test("modelhub config keeps the stored password when the field is left empty", a
 test("modelhub config rejects non-http URLs and records pulls", async (t) => {
 	const file = join(await scratch(t), "modelhub.json");
 	await assert.rejects(saveModelhubConfig(file, { url: "ftp://hub.example.com" }), /http/);
-	const recorded = await recordModelhubPull(file, { version: 3, sha256: "abc123" });
-	assert.equal(recorded.lastVersion, 3);
-	assert.equal(recorded.lastSha256, "abc123");
-	assert.ok(recorded.lastPulledAt);
+	const recorded = await recordModelhubSync(file, [
+		{ doc: "models", version: 3, sha256: "abc123" },
+		{ doc: "asr", version: 1, sha256: "def456" },
+	]);
+	assert.equal(recorded.lastSync.models.version, 3);
+	assert.equal(recorded.lastSync.models.sha256, "abc123");
+	assert.ok(recorded.lastSync.models.at);
+	assert.equal(recorded.lastSync.asr.version, 1);
 	const reloaded = await loadModelhubConfig(file);
-	assert.equal(reloaded.lastVersion, 3);
+	assert.equal(reloaded.lastSync.models.version, 3);
+	assert.equal(reloaded.lastSync.asr.version, 1);
+});
+
+test("legacy single-document sync fields migrate into lastSync", async (t) => {
+	const file = join(await scratch(t), "modelhub.json");
+	await writeFile(file, JSON.stringify({ url: "https://hub.example.com", username: "alice", password: "secret", lastVersion: 7, lastSha256: "old", lastPulledAt: "2026-01-01T00:00:00.000Z" }));
+	const loaded = await loadModelhubConfig(file);
+	assert.deepEqual(loaded.lastSync.models, { version: 7, sha256: "old", at: "2026-01-01T00:00:00.000Z" });
 });
 
 test("env vars override the saved modelhub config field by field", async (t) => {

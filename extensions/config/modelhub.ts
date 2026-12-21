@@ -12,39 +12,60 @@
 import { readFile } from "node:fs/promises";
 import { updateConfig } from "./store.ts";
 
+export interface SyncRecord {
+	version: number | null;
+	sha256: string;
+	at: string;
+}
+
 export interface StoredModelhubConfig {
 	url: string;
 	username: string;
 	password: string;
-	/** Version of the catalog last pulled from the hub; null = never pulled. */
-	lastVersion: number | null;
-	lastPulledAt: string;
-	lastSha256: string;
+	/** Last successful sync per hub document: models, image-gen, asr, tts. */
+	lastSync: Record<string, SyncRecord>;
 }
 
 export const DEFAULT_MODELHUB_CONFIG: StoredModelhubConfig = {
 	url: "",
 	username: "",
 	password: "",
-	lastVersion: null,
-	lastPulledAt: "",
-	lastSha256: "",
+	lastSync: {},
 };
 
 function textValue(value: unknown, max = 2000): string {
 	return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
+function readSyncRecord(value: unknown): SyncRecord | null {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+	const record = value as Record<string, unknown>;
+	return {
+		version: typeof record.version === "number" && Number.isInteger(record.version) ? record.version : null,
+		sha256: textValue(record.sha256, 128),
+		at: textValue(record.at, 64),
+	};
+}
+
 export async function loadModelhubConfig(file: string): Promise<StoredModelhubConfig> {
 	try {
 		const raw = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
+		const lastSync: Record<string, SyncRecord> = {};
+		if (raw.lastSync && typeof raw.lastSync === "object" && !Array.isArray(raw.lastSync)) {
+			for (const [doc, value] of Object.entries(raw.lastSync as Record<string, unknown>)) {
+				const record = readSyncRecord(value);
+				if (record) lastSync[doc] = record;
+			}
+		}
+		// Legacy single-document fields (models only).
+		if (!lastSync.models && typeof raw.lastVersion === "number") {
+			lastSync.models = { version: raw.lastVersion, sha256: textValue(raw.lastSha256, 128), at: textValue(raw.lastPulledAt, 64) };
+		}
 		return {
 			url: textValue(raw.url, 2000),
 			username: textValue(raw.username, 200),
 			password: textValue(raw.password, 4000),
-			lastVersion: typeof raw.lastVersion === "number" && Number.isInteger(raw.lastVersion) ? raw.lastVersion : null,
-			lastPulledAt: textValue(raw.lastPulledAt, 64),
-			lastSha256: textValue(raw.lastSha256, 128),
+			lastSync,
 		};
 	} catch {
 		return { ...DEFAULT_MODELHUB_CONFIG };
@@ -58,9 +79,7 @@ export function publicModelhubConfig(config: StoredModelhubConfig) {
 		url: config.url,
 		username: config.username,
 		hasPassword: effective.password.length > 0,
-		lastVersion: config.lastVersion,
-		lastPulledAt: config.lastPulledAt,
-		lastSha256: config.lastSha256,
+		lastSync: config.lastSync,
 		effectiveUrl: effective.url,
 		fromEnv: Boolean(process.env.NIFE_WEBUI_MODELHUB_URL),
 	};
@@ -97,15 +116,15 @@ function merge(current: StoredModelhubConfig, input: Record<string, unknown>): S
 	return next;
 }
 
-/** Record a successful pull so the settings panel can show "last synced vN". */
-export function recordModelhubPull(
+/** Record every document a sync applied, in one write. */
+export function recordModelhubSync(
 	file: string,
-	info: { version: number | null; sha256: string },
+	applied: { doc: string; version: number | null; sha256: string }[],
 ): Promise<StoredModelhubConfig> {
-	return updateConfig(file, loadModelhubConfig, (current) => ({
-		...current,
-		lastVersion: info.version,
-		lastSha256: info.sha256,
-		lastPulledAt: new Date().toISOString(),
-	}));
+	return updateConfig(file, loadModelhubConfig, (current) => {
+		const lastSync = { ...current.lastSync };
+		const at = new Date().toISOString();
+		for (const entry of applied) lastSync[entry.doc] = { version: entry.version, sha256: entry.sha256, at };
+		return { ...current, lastSync };
+	});
 }
