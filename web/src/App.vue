@@ -6,6 +6,7 @@ import LiveThinking from "./LiveThinking.vue";
 import MessageEdit from "./MessageEdit.vue";
 import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
+import ImageSettings from "./ImageSettings.vue";
 import { api, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
 import { createConversations, observeAbort, sendHead } from "./conversations.js";
 import { previewImage } from "./images.js";
@@ -488,6 +489,7 @@ function readStoredSettings() {
 const appSettings = reactive(readStoredSettings());
 const settingsOpen = ref(false);
 const settingsTab = ref("general");
+const imageSettings = ref(null);
 const updateBusy = ref(false);
 const codemodeBusy = ref(false);
 let updateNotified = false;
@@ -512,6 +514,7 @@ const settingsTabs = [
 	{ id: "general", label: "通用", group: "", icon: "gear", keywords: "appearance theme accent density font motion 外观 主题 强调色 密度 动效" },
 	{ id: "chat", label: "对话", group: "", icon: "chat", keywords: "composer send shortcut scroll stats 输入框 发送 快捷键 滚动 统计" },
 	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input speech microphone agent voice barge in interrupt tts read aloud behavior 语音 输入 识别 麦克风 朗读 打断 停顿 延迟" },
+	{ id: "images", label: "图像生成", group: "", icon: "image", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
 	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen asr tts 图像生成 语音" },
 	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
@@ -540,6 +543,7 @@ const SETTINGS_INDEX = [
 	{ tab: "chat", label: "命令说明", keywords: "command explanations worker tool call explain narration 工具 调用 说明" },
 	{ tab: "chat", label: "用量统计", keywords: "usage stats tokens context cache hit rate price cost 用量 token 上下文 缓存 花费" },
 	{ tab: "voice", label: "Agent 语音", keywords: "agent voice barge in interrupt voice interruption silence delay send after pause 打断 停顿 延迟" },
+	{ tab: "images", label: "图像生成", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen 图片生成" },
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
@@ -636,7 +640,7 @@ async function openSettings(tab = "general") {
 }
 
 function closeSettings() {
-	if (modelManagerBusy.value) return;
+	if (modelManagerBusy.value || imageSettings.value?.allowLeave() === false) return;
 	if (modelForm.value && modelFormDirty.value && !window.confirm("Discard unsaved changes?")) return;
 	settingsOpen.value = false;
 	settingsTab.value = "general";
@@ -649,6 +653,7 @@ function closeSettings() {
 }
 
 async function switchSettingsTab(tab) {
+	if (tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	if (tab === "sync") void loadModelhubConfig();
 	if (tab === "models") {
 		if (!modelManager.value) await openModelManager();
@@ -662,6 +667,7 @@ async function switchSettingsTab(tab) {
 }
 
 async function openSettingsResult(row) {
+	if (row.tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	settingsQuery.value = "";
 	if (row.tab === "models" && modelForm.value) {
 		cancelModelForm();
@@ -7858,6 +7864,8 @@ onBeforeUnmount(() => {
 						</div>
 
 					</section>
+
+					<ImageSettings v-else-if="settingsTab === 'images'" ref="imageSettings" />
 
 					<section v-else-if="settingsTab === 'devices'" class="settings-panel">
 						<header class="settings-panel-head">

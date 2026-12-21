@@ -486,25 +486,31 @@ test("only an explicit edit of a verified prompt interrupts a running turn", { t
 	assert.equal(ctx.sessionManager.getEntry(entryId).message.content, "before");
 });
 
-const imageFile = join(scratch, "agent", "image-gen.json");
+const modelsFile = join(scratch, "agent", "models.json");
+const legacyImageFile = join(scratch, "agent", "image-gen.json");
 const imageEndpoint = "https://image.invalid/v1";
 const imageRequest = patch => request("image-gen/config", "host", patch);
+const readImageGen = async () => JSON.parse(await readFile(modelsFile, "utf8")).imageGen ?? {};
 
+// The image config lives in the imageGen section of models.json now.
 async function setupImages(t, config) {
 	await mkdir(join(scratch, "agent"), { recursive: true });
-	t.after(() => rm(imageFile, { force: true }));
-	if (config) await writeFile(imageFile, JSON.stringify(config));
+	t.after(() => {
+		rm(modelsFile, { force: true });
+		rm(legacyImageFile, { force: true });
+	});
+	await writeFile(modelsFile, JSON.stringify(config ? { providers: {}, imageGen: config } : { providers: {} }));
 }
 
 test("image settings read existing defaults, preserve, rotate and remove the key without disclosing it", async t => {
 	await setupImages(t, { endpoint: imageEndpoint + "/", apiKey: "old-secret", model: "first", custom: true });
-	assert.deepEqual(await (await imageRequest()).json(), { endpoint: imageEndpoint, model: "first", size: "", hasKey: true });
+	assert.deepEqual(await (await imageRequest()).json(), { endpoint: imageEndpoint, model: "first", size: "", hasKey: true, models: [] });
 	const saved = await imageRequest({ expectedEndpoint: imageEndpoint, apiKey: "", size: " 1536 × 1024 ", model: "" });
-	assert.deepEqual(await saved.json(), { endpoint: imageEndpoint, model: "", size: "1536x1024", hasKey: true });
-	const read = async () => JSON.parse(await readFile(imageFile, "utf8"));
+	assert.deepEqual(await saved.json(), { endpoint: imageEndpoint, model: "", size: "1536x1024", hasKey: true, models: [] });
+	const read = readImageGen;
 	assert.equal((await read()).apiKey, "old-secret");
 	const rotated = await imageRequest({ endpoint: "https://other.invalid/v1", apiKey: "next-secret", size: "AUTO" });
-	assert.deepEqual(await rotated.json(), { endpoint: "https://other.invalid/v1", model: "", size: "auto", hasKey: true });
+	assert.deepEqual(await rotated.json(), { endpoint: "https://other.invalid/v1", model: "", size: "auto", hasKey: true, models: [] });
 	assert.equal((await read()).apiKey, "next-secret");
 	assert.equal((await (await imageRequest({ clearKey: true, size: "" })).json()).hasKey, false);
 	assert.deepEqual(await read(), { endpoint: "https://other.invalid/v1", model: "", size: "", custom: true });
@@ -524,19 +530,34 @@ test("image settings reject invalid or stale updates and leave unreadable files 
 		assert.equal(result.status, 400, JSON.stringify(patch));
 		assert.doesNotMatch(await result.text(), /test-only-key|password/);
 	}
-	assert.equal(await readFile(imageFile, "utf8"), JSON.stringify(initial));
-	await writeFile(imageFile, "{broken");
+	assert.equal(await readFile(modelsFile, "utf8"), JSON.stringify({ providers: {}, imageGen: initial }));
+	await writeFile(modelsFile, "{broken");
 	assert.equal((await imageRequest()).status, 400);
 	assert.equal((await imageRequest({ model: "new" })).status, 400);
-	assert.equal(await readFile(imageFile, "utf8"), "{broken");
+	assert.equal(await readFile(modelsFile, "utf8"), "{broken");
 });
 
 test("concurrent image settings saves merge independent fields", async t => {
 	await setupImages(t);
-	assert.deepEqual(await (await imageRequest()).json(), { endpoint: "", model: "", size: "", hasKey: false });
+	assert.deepEqual(await (await imageRequest()).json(), { endpoint: "", model: "", size: "", hasKey: false, models: [] });
 	const updates = await Promise.all([imageRequest({ model: "model-a" }), imageRequest({ size: "512X512" })]);
 	for (const result of updates) assert.equal(result.status, 200);
-	assert.deepEqual(await (await imageRequest()).json(), { endpoint: "", model: "model-a", size: "512x512", hasKey: false });
+	assert.deepEqual(await (await imageRequest()).json(), { endpoint: "", model: "model-a", size: "512x512", hasKey: false, models: [] });
+});
+
+test("legacy image-gen.json is adopted into models.json and removed", async t => {
+	await mkdir(join(scratch, "agent"), { recursive: true });
+	t.after(() => {
+		rm(modelsFile, { force: true });
+		rm(legacyImageFile, { force: true });
+	});
+	await writeFile(modelsFile, JSON.stringify({ providers: { keep: { models: [{ id: "m" }] } } }));
+	await writeFile(legacyImageFile, JSON.stringify({ endpoint: imageEndpoint, apiKey: "legacy-key", model: "legacy-model" }));
+	assert.deepEqual(await (await imageRequest()).json(), { endpoint: imageEndpoint, model: "legacy-model", size: "", hasKey: true, models: [] });
+	await assert.rejects(readFile(legacyImageFile, "utf8"), /ENOENT/);
+	const root = JSON.parse(await readFile(modelsFile, "utf8"));
+	assert.equal(root.imageGen.model, "legacy-model");
+	assert.deepEqual(root.providers, { keep: { models: [{ id: "m" }] } });
 });
 
 test("image_gen uses the latest WebUI settings for generation and editing without reloading", async t => {
@@ -545,7 +566,7 @@ test("image_gen uses the latest WebUI settings for generation and editing withou
 	let tool;
 	imageGen({ on() {}, registerTool(definition) { tool = definition; } });
 	const run = params => tool.execute("test", { prompt: "sample", ...params }, undefined, undefined, { cwd: projectDir });
-	assert.match((await run()).content[0].text, /设置 → 图像生成/);
+	assert.match((await run()).content[0].text, /图像生成尚未配置/);
 	const saved = await imageRequest({ endpoint: imageEndpoint, apiKey: "dummy-key", model: "model-b", size: "1024x1536" });
 	assert.equal(saved.status, 200);
 	const calls = [];
@@ -592,7 +613,7 @@ test("image_gen saves the result locally without forwarding the key to a separat
 		["https://static.invalid/file.png", null],
 	]);
 	assert.equal(result.details.model, "original");
-	assert.equal(JSON.parse(await readFile(imageFile, "utf8")).size, "512x512");
+	assert.equal((await readImageGen()).size, "512x512");
 	assert.ok(result.details.path.startsWith(join(projectDir, ".gen", "image")));
 	assert.deepEqual(await readFile(result.details.path), image);
 	assert.doesNotMatch(JSON.stringify(result), /image-secret/);

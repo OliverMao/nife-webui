@@ -10,7 +10,7 @@
  */
 
 import { sweepCacheTmp } from "./cache/temporary.ts";
-import { ImageConfigError, loadImageConfig, publicImageConfig, replaceImageConfig, saveImageConfig } from "./config/image.ts";
+import { ImageConfigError, loadImageConfig, publicImageConfig, saveImageConfig } from "./config/image.ts";
 import {
 	loadModelhubConfig,
 	publicModelhubConfig,
@@ -4368,7 +4368,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, 200, JSON.stringify(publicImageConfig(config)), "application/json");
 		} catch (error) {
 			if (error instanceof ImageConfigError) return send(res, 400, error.message);
-			return send(res, 500, "无法读写 image-gen.json，请检查 Nife 配置目录权限");
+			return send(res, 500, "无法读写 models.json 的 imageGen 配置，请检查 Nife 配置目录权限");
 		}
 	}
 
@@ -4708,10 +4708,11 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 	}
 
-	// One sync fetches the hub's single models.json and splits it back out: `providers`
-	// becomes the local catalog, and the optional `imageGen` / `asr` / `tts` sections
-	// become the local image-gen.json / asr.json / tts.json. Sections absent from the
-	// hub file are left untouched; one failing section does not block the others.
+	// One sync fetches the hub's single models.json: `providers` becomes the local catalog
+	// and the optional `imageGen` section rides along inside the same local models.json
+	// (nife ignores unknown top-level sections); `asr` / `tts` become the local webui
+	// config files. Sections absent from the hub file are left untouched; one failing
+	// section does not block the others.
 	if (req.method === "POST" && (path === "/api/modelhub/sync" || path === "/api/modelhub/pull")) {
 		const config = resolveModelhubConfig(await loadModelhubConfig(MODELHUB_CONFIG_FILE));
 		if (!config.url || !config.username || !config.password) {
@@ -4751,16 +4752,22 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const sha256 = response.headers.get("x-models-sha256") ?? "";
 		const results: Record<string, unknown>[] = [];
 		const applied: { doc: string; version: number | null; sha256: string }[] = [];
-		const { content, error: loadError } = await readModelsJson();
+		const { root: localRoot, content, error: loadError } = await readModelsJson();
+		let modelsOk = false;
 		if (loadError) {
 			results.push({ doc: "models", status: "failed", error: `本地 models.json 无法读取，未覆盖：${loadError}` });
 		} else {
 			try {
+				// Keep any local top-level sections (imageGen stays when the hub has none),
+				// replace providers, and let a hub imageGen section ride along in the same write.
+				const nextRoot: ModelsRoot = { ...(localRoot ?? {}), providers: remoteRecord.providers as ModelsRoot["providers"] };
+				if (remoteRecord.imageGen !== undefined) nextRoot.imageGen = remoteRecord.imageGen;
 				const backup = await backupModelsJson();
-				const failure = await saveCatalog(b, { providers: remoteRecord.providers } as ModelsRoot, content, "");
+				const failure = await saveCatalog(b, nextRoot, content, "");
 				if (failure) {
 					results.push({ doc: "models", status: "failed", error: `服务器的 models.json 无法被 nife 加载，未覆盖本地文件：${failure}` });
 				} else {
+					modelsOk = true;
 					let modelCount = 0;
 					for (const entry of Object.values((remoteRecord.providers ?? {}) as Record<string, any>)) {
 						if (Array.isArray(entry.models)) modelCount += entry.models.length;
@@ -4772,8 +4779,15 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				results.push({ doc: "models", status: "failed", error: saveError instanceof Error ? saveError.message : String(saveError) });
 			}
 		}
+		if (remoteRecord.imageGen === undefined) {
+			results.push({ doc: "image-gen", status: "skipped", error: "服务器的 models.json 里没有 imageGen 节" });
+		} else if (modelsOk) {
+			applied.push({ doc: "image-gen", version, sha256 });
+			results.push({ doc: "image-gen", status: "synced", version, sha256 });
+		} else {
+			results.push({ doc: "image-gen", status: "failed", error: "本地 models.json 未更新，imageGen 未写入" });
+		}
 		const sections: { doc: string; key: string; file: () => string; apply: (value: Record<string, unknown>) => Promise<unknown> }[] = [
-			{ doc: "image-gen", key: "imageGen", file: () => join(getAgentDir(), "image-gen.json"), apply: (value) => replaceImageConfig(value) },
 			{ doc: "asr", key: "asr", file: () => ASR_CONFIG_FILE, apply: (value) => replaceAsrConfig(ASR_CONFIG_FILE, value) },
 			{ doc: "tts", key: "tts", file: () => TTS_CONFIG_FILE, apply: (value) => replaceTtsConfig(TTS_CONFIG_FILE, value) },
 		];

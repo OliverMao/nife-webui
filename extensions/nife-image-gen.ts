@@ -32,8 +32,8 @@
  * runs on its own short timeout: best effort, never fatal, and a record that will not go is
  * reported instead of hidden.
  *
- * WebUI Settings and explicit tool parameters share image-gen.json in the
- * agent directory. Every call reads the latest settings.
+ * The WebUI image page and explicit tool parameters share the imageGen section of
+ * models.json in the agent directory. Every call reads the latest settings.
  */
 import { ImageConfigError, loadImageConfig, saveImageConfig, type ImageGenConfig } from "./config/image.ts";
 import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -58,7 +58,7 @@ const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  */
 const INBOX_DIR = join(dirname(getAgentDir()), "cache", "image-inbox");
 
-const NOT_CONFIGURED = "请先在 WebUI 的「设置 → 图像生成」填写图像接口地址和 API Key，保存后再试。请勿在聊天中发送密钥。";
+const NOT_CONFIGURED = "图像生成尚未配置：models.json 的 imageGen 节需要接口地址和 API Key（在服务端 models.json 配置后，到「设置 → 同步」拉取）。请勿在聊天中发送密钥。";
 
 /** The generations endpoint: the base URL as given, or `/images/generations` appended to it. */
 function generationsUrl(endpoint: string): string {
@@ -349,7 +349,7 @@ export default function imageGen(api: ExtensionAPI): void {
 			try {
 				config = changed ? await saveImageConfig(provided) : await loadImageConfig();
 			} catch (error) {
-				return failure(error instanceof ImageConfigError ? error.message : "无法读写图像生成配置，请检查 image-gen.json 的权限");
+				return failure(error instanceof ImageConfigError ? error.message : "无法读写图像生成配置，请检查 models.json 的 imageGen 节");
 			}
 			if (!config.endpoint || !config.apiKey) return failure(NOT_CONFIGURED);
 			// captured as plain consts: the narrowing does not survive into the send() closure
