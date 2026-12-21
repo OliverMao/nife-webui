@@ -2495,17 +2495,6 @@ function scrollToBottom() {
 
 /** Enter sends by default; Ctrl/Cmd+Enter is the alternative. IME composition must finish first. */
 function onComposerKeydown(event) {
-	if (event.key === "ArrowUp" && !event.altKey && !event.shiftKey && !event.ctrlKey && !event.metaKey &&
-		!event.isComposing && event.keyCode !== 229 && !text.value && !hasDraft.value && !editing.value && voice.state === "idle") {
-		const latest = items.value.findLast(item => item.kind === "user");
-		if (latest) {
-			event.preventDefault();
-			const index = rowByMessage.value.get(latest.index);
-			if (index !== undefined) void jumpToRow(index);
-			openEdit(latest);
-		}
-		return;
-	}
 	if (event.key !== "Enter" || event.altKey || event.isComposing || event.keyCode === 229) return;
 	const modifier = event.ctrlKey || event.metaKey;
 	const sendWithModifier = appSettings.sendKey === "ctrl-enter";
