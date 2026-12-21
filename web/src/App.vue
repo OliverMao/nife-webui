@@ -4,7 +4,6 @@ import EffortSlider from "./EffortSlider.vue";
 import LiveMessage from "./LiveMessage.vue";
 import LiveThinking from "./LiveThinking.vue";
 import MessageEdit from "./MessageEdit.vue";
-import ImageSettings from "./ImageSettings.vue";
 import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
 import { api, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
@@ -489,7 +488,6 @@ function readStoredSettings() {
 const appSettings = reactive(readStoredSettings());
 const settingsOpen = ref(false);
 const settingsTab = ref("general");
-const imageSettings = ref(null);
 const updateBusy = ref(false);
 const codemodeBusy = ref(false);
 let updateNotified = false;
@@ -513,7 +511,7 @@ const ACCENTS = [
 const settingsTabs = [
 	{ id: "general", label: "通用", group: "", icon: "gear", keywords: "appearance theme accent density font motion 外观 主题 强调色 密度 动效" },
 	{ id: "chat", label: "对话", group: "", icon: "chat", keywords: "composer send shortcut scroll stats 输入框 发送 快捷键 滚动 统计" },
-	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key tts text to speech synthesis audio voice 语音 输入 识别 麦克风 转写 接口 模型 语言 密钥 朗读 合成" },
+	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input speech microphone agent voice barge in interrupt tts read aloud behavior 语音 输入 识别 麦克风 朗读 打断 停顿 延迟" },
 	{ id: "images", label: "图像生成", group: "", icon: "image" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
 	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen asr tts 图像生成 语音" },
@@ -543,9 +541,6 @@ const SETTINGS_INDEX = [
 	{ tab: "chat", label: "命令说明", keywords: "command explanations worker tool call explain narration 工具 调用 说明" },
 	{ tab: "chat", label: "用量统计", keywords: "usage stats tokens context cache hit rate price cost 用量 token 上下文 缓存 花费" },
 	{ tab: "voice", label: "Agent 语音", keywords: "agent voice barge in interrupt voice interruption silence delay send after pause 打断 停顿 延迟" },
-	{ tab: "voice", label: "语音输入", keywords: "voice input asr speech microphone transcribe whisper gguf realtime endpoint model language api key 识别 麦克风 转写 接口 模型 语言 密钥" },
-	{ tab: "voice", label: "文字转语音", keywords: "text to speech tts synthesis audio voice speed format 合成 音色 速度 格式" },
-	{ tab: "images", label: "图像生成", keywords: "图片生成 生成图片 生成图像 生图 绘图 画图 图像模型 默认尺寸 接口地址 密钥 image generation image_gen image-gen.json images api key endpoint model size" },
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
@@ -627,298 +622,11 @@ watch(
 );
 applyAppSettings();
 
-/* ------------------------------------------------------------------ voice settings
- * The ASR endpoint lives in ~/.nife/webui/asr.json on the bridge so the key never sits in
- * localStorage; this form edits it through /api/asr/config.
- */
-const VOICE_PROTOCOLS = [
-	{ value: "auto", label: "自动（根据地址判断）" },
-	{ value: "ws", label: "流式 WebSocket（简单 JSON）" },
-	{ value: "realtime", label: "Realtime（OpenAI / llama.cpp）" },
-	{ value: "whisper", label: "Whisper HTTP（whisper.cpp / GGUF）" },
-];
-const voiceConfig = reactive({
-	url: "",
-	protocol: "auto",
-	model: "",
-	language: "auto",
-	apiKey: "",
-	hasKey: false,
-	effectiveUrl: "",
-	effectiveProtocol: "",
-	fromEnv: false,
-});
-const voiceConfigLoaded = ref(false);
-const voiceConfigBusy = ref(false);
-const voiceConfigError = ref("");
-const voiceTestMessage = ref("");
-const voiceTestBad = ref(false);
-const voiceTestBusy = ref(false);
-const voiceEndpointPlaceholder = computed(() => {
-	if (voiceConfig.protocol === "ws") return "ws://127.0.0.1:8765/asr";
-	if (voiceConfig.protocol === "realtime") return "ws://127.0.0.1:8081/v1/realtime?intent=transcription";
-	if (voiceConfig.protocol === "whisper") return "http://127.0.0.1:8080/inference";
-	return "ws://… or http://…";
-});
-function applyVoiceConfig(data) {
-	voiceConfig.url = typeof data?.url === "string" ? data.url : "";
-	voiceConfig.protocol = typeof data?.protocol === "string" ? data.protocol : "auto";
-	voiceConfig.model = typeof data?.model === "string" ? data.model : "";
-	voiceConfig.language = typeof data?.language === "string" && data.language ? data.language : "auto";
-	voiceConfig.apiKey = "";
-	voiceConfig.hasKey = Boolean(data?.hasKey);
-	voiceConfig.effectiveUrl = typeof data?.effective?.url === "string" ? data.effective.url : "";
-	voiceConfig.effectiveProtocol = typeof data?.effective?.protocol === "string" ? data.effective.protocol : "";
-	voiceConfig.fromEnv = Boolean(data?.effective?.fromEnv);
-}
-async function loadVoiceConfig() {
-	voiceConfigError.value = "";
-	try {
-		const response = await fetch(api("asr/config"));
-		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not load voice settings");
-		applyVoiceConfig(await response.json());
-		voiceConfigLoaded.value = true;
-	} catch (error) {
-		voiceConfigError.value = error instanceof Error ? error.message : "could not load voice settings";
-	}
-}
-async function saveVoiceSettings({ silent = false } = {}) {
-	if (voiceConfigBusy.value) return false;
-	voiceConfigBusy.value = true;
-	voiceConfigError.value = "";
-	const body = {
-		url: voiceConfig.url.trim(),
-		protocol: voiceConfig.protocol,
-		model: voiceConfig.model.trim(),
-		language: voiceConfig.language.trim() || "auto",
-	};
-	if (voiceConfig.apiKey.trim()) body.apiKey = voiceConfig.apiKey.trim();
-	try {
-		const response = await fetch(api("asr/config"), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(body),
-		});
-		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "could not save voice settings");
-		applyVoiceConfig(await response.json());
-		voiceConfigLoaded.value = true;
-		if (!silent) showNotice("voice settings saved");
-		return true;
-	} catch (error) {
-		voiceConfigError.value = error instanceof Error ? error.message : "could not save voice settings";
-		return false;
-	} finally {
-		voiceConfigBusy.value = false;
-	}
-}
-async function clearVoiceKey() {
-	if (voiceConfigBusy.value) return;
-	voiceConfigBusy.value = true;
-	voiceConfigError.value = "";
-	try {
-		const response = await fetch(api("asr/config"), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ clearKey: true }),
-		});
-		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not clear the key");
-		applyVoiceConfig(await response.json());
-		showNotice("saved ASR key removed");
-	} catch (error) {
-		voiceConfigError.value = error instanceof Error ? error.message : "could not clear the key";
-	} finally {
-		voiceConfigBusy.value = false;
-	}
-}
-async function testVoiceConnection() {
-	if (voiceTestBusy.value) return;
-	voiceTestBusy.value = true;
-	voiceTestMessage.value = "Testing…";
-	voiceTestBad.value = false;
-	try {
-		if (!(await saveVoiceSettings({ silent: true }))) {
-			voiceTestMessage.value = voiceConfigError.value || "Save failed";
-			voiceTestBad.value = true;
-			return;
-		}
-		const response = await fetch(api("asr/test"), { method: "POST" });
-		const data = await response.json().catch(() => ({}));
-		voiceTestMessage.value = data.message || (response.ok ? "Connected" : `Failed (${response.status})`);
-		voiceTestBad.value = !response.ok || data.ok === false;
-	} catch (error) {
-		voiceTestMessage.value = error instanceof Error ? error.message : "Test failed";
-		voiceTestBad.value = true;
-	} finally {
-		voiceTestBusy.value = false;
-	}
-}
-/* ------------------------------------------------------------------ TTS settings
- * Standard OpenAI-compatible POST /v1/audio/speech, proxied by the bridge so the key stays
- * server-side. Interactive agent mode reads assistant text and command explanations through it.
- */
-const TTS_FORMATS = ["mp3", "wav", "opus", "flac", "aac"];
-const ttsConfig = reactive({
-	url: "",
-	model: "tts-1",
-	voice: "alloy",
-	format: "mp3",
-	speed: 1,
-	referenceAudio: "",
-	referenceText: "",
-	xVectorOnlyMode: true,
-	referenceReady: false,
-	referenceExpiresAt: "",
-	apiKey: "",
-	hasKey: false,
-	effectiveUrl: "",
-	fromEnv: false,
-});
-const ttsConfigLoaded = ref(false);
-const ttsConfigBusy = ref(false);
-const ttsConfigError = ref("");
-const ttsTestMessage = ref("");
-const ttsTestBad = ref(false);
-const ttsTestBusy = ref(false);
-function applyTtsConfig(data) {
-	ttsConfig.url = typeof data?.url === "string" ? data.url : "";
-	ttsConfig.model = typeof data?.model === "string" ? data.model : "tts-1";
-	ttsConfig.voice = typeof data?.voice === "string" ? data.voice : "alloy";
-	ttsConfig.format = typeof data?.format === "string" && data.format ? data.format : "mp3";
-	ttsConfig.speed = Number.isFinite(Number(data?.speed)) ? Number(data.speed) : 1;
-	ttsConfig.referenceAudio = typeof data?.referenceAudio === "string" ? data.referenceAudio : "";
-	ttsConfig.referenceText = typeof data?.referenceText === "string" ? data.referenceText : "";
-	ttsConfig.xVectorOnlyMode = data?.xVectorOnlyMode !== false;
-	ttsConfig.referenceReady = Boolean(data?.referenceReady);
-	ttsConfig.referenceExpiresAt = typeof data?.referenceExpiresAt === "string" ? data.referenceExpiresAt : "";
-	ttsConfig.apiKey = "";
-	ttsConfig.hasKey = Boolean(data?.hasKey);
-	ttsConfig.effectiveUrl = typeof data?.effective?.url === "string" ? data.effective.url : "";
-	ttsConfig.fromEnv = Boolean(data?.effective?.fromEnv);
-}
-async function loadTtsConfig() {
-	ttsConfigError.value = "";
-	try {
-		const response = await fetch(api("tts/config"));
-		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not load TTS settings");
-		applyTtsConfig(await response.json());
-		ttsConfigLoaded.value = true;
-	} catch (error) {
-		ttsConfigError.value = error instanceof Error ? error.message : "could not load TTS settings";
-	}
-}
-async function saveTtsSettings({ silent = false } = {}) {
-	if (ttsConfigBusy.value) return false;
-	ttsConfigBusy.value = true;
-	ttsConfigError.value = "";
-	const body = {
-		url: ttsConfig.url.trim(),
-		model: ttsConfig.model.trim(),
-		voice: ttsConfig.voice.trim(),
-		format: ttsConfig.format,
-		speed: Number(ttsConfig.speed) || 1,
-		referenceAudio: ttsConfig.referenceAudio.trim(),
-		referenceText: ttsConfig.referenceText.trim(),
-		xVectorOnlyMode: ttsConfig.xVectorOnlyMode !== false,
-	};
-	if (ttsConfig.apiKey.trim()) body.apiKey = ttsConfig.apiKey.trim();
-	try {
-		const response = await fetch(api("tts/config"), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(body),
-		});
-		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "could not save TTS settings");
-		applyTtsConfig(await response.json());
-		ttsConfigLoaded.value = true;
-		ttsWarned = "";
-		if (!silent) showNotice("TTS settings saved");
-		return true;
-	} catch (error) {
-		ttsConfigError.value = error instanceof Error ? error.message : "could not save TTS settings";
-		return false;
-	} finally {
-		ttsConfigBusy.value = false;
-	}
-}
-async function clearTtsKey() {
-	if (ttsConfigBusy.value) return;
-	ttsConfigBusy.value = true;
-	ttsConfigError.value = "";
-	try {
-		const response = await fetch(api("tts/config"), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ clearKey: true }),
-		});
-		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not clear the key");
-		applyTtsConfig(await response.json());
-		showNotice("saved TTS key removed");
-	} catch (error) {
-		ttsConfigError.value = error instanceof Error ? error.message : "could not clear the key";
-	} finally {
-		ttsConfigBusy.value = false;
-	}
-}
-async function clearTtsReference() {
-	if (ttsConfigBusy.value) return;
-	ttsConfigBusy.value = true;
-	ttsConfigError.value = "";
-	try {
-		const response = await fetch(api("tts/config"), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ clearReferenceInput: true }),
-		});
-		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not reset the reference");
-		applyTtsConfig(await response.json());
-		showNotice("reference cache cleared; next playback uploads it again");
-	} catch (error) {
-		ttsConfigError.value = error instanceof Error ? error.message : "could not reset the reference";
-	} finally {
-		ttsConfigBusy.value = false;
-	}
-}
-async function testTtsConnection() {
-	if (ttsTestBusy.value) return;
-	ttsTestBusy.value = true;
-	ttsTestMessage.value = "Testing…";
-	ttsTestBad.value = false;
-	try {
-		if (!(await saveTtsSettings({ silent: true }))) {
-			ttsTestMessage.value = ttsConfigError.value || "Save failed";
-			ttsTestBad.value = true;
-			return;
-		}
-		const response = await fetch(api("tts"), {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ text: "你好，语音合成已连接。" }),
-		});
-		if (!response.ok) {
-			const text = (await response.text()).slice(0, 240);
-			throw new Error(text || `TTS failed (${response.status})`);
-		}
-		const blob = await response.blob();
-		const played = await playBlobNow(blob);
-		// The first synthesis may have uploaded and cached the cloning reference; refresh that state.
-		await loadTtsConfig();
-		const referenceNote = ttsConfig.referenceAudio ? (ttsConfig.referenceReady ? " · reference ready" : " · reference pending") : "";
-		ttsTestMessage.value = `${played ? `Connected${referenceNote} · playing test audio (${Math.round(blob.size / 1024)} KB)` : `Connected${referenceNote} · audio returned`}`;
-		ttsTestBad.value = false;
-	} catch (error) {
-		ttsTestMessage.value = error instanceof Error ? error.message : "Test failed";
-		ttsTestBad.value = true;
-	} finally {
-		ttsTestBusy.value = false;
-	}
-}
-
 async function openSettings(tab = "general") {
 	settingsOpen.value = true;
 	settingsTab.value = tab;
 	settingsQuery.value = "";
 	menu.value = null;
-	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (tab === "sync") void loadModelhubConfig();
 	if (tab === "models") await openModelManager();
 	else if (!modelManager.value) void loadModelManager();
@@ -929,7 +637,7 @@ async function openSettings(tab = "general") {
 }
 
 function closeSettings() {
-	if (modelManagerBusy.value || imageSettings.value?.allowLeave() === false) return;
+	if (modelManagerBusy.value) return;
 	if (modelForm.value && modelFormDirty.value && !window.confirm("Discard unsaved changes?")) return;
 	settingsOpen.value = false;
 	settingsTab.value = "general";
@@ -942,9 +650,7 @@ function closeSettings() {
 }
 
 async function switchSettingsTab(tab) {
-	if (tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	if (tab === "sync") void loadModelhubConfig();
-	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (tab === "models") {
 		if (!modelManager.value) await openModelManager();
 		else void loadModelhubConfig();
@@ -957,13 +663,11 @@ async function switchSettingsTab(tab) {
 }
 
 async function openSettingsResult(row) {
-	if (row.tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	settingsQuery.value = "";
 	if (row.tab === "models" && modelForm.value) {
 		cancelModelForm();
 		if (modelForm.value) return;
 	}
-	if (row.tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
 	if (row.tab === "sync") void loadModelhubConfig();
 	if (row.tab === "models") {
 		if (!modelManager.value) await openModelManager();
@@ -1387,32 +1091,6 @@ function speakableText(raw) {
 	value = value.replace(/\s+/g, " ").trim();
 	if (value.length > 1200) value = `${value.slice(0, 1200)}…`;
 	return value;
-}
-
-/** Play a blob once and resolve whether it actually played; used by the Settings test button. */
-function playBlobNow(blob) {
-	const url = URL.createObjectURL(blob);
-	return new Promise((resolve) => {
-		let settled = false;
-		const audio = new Audio(url);
-		const finish = (played) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			audio.onended = audio.onerror = null;
-			try {
-				URL.revokeObjectURL(url);
-			} catch {
-				// already revoked
-			}
-			resolve(played);
-		};
-		const timer = setTimeout(() => finish(false), 30000);
-		audio.onended = () => finish(true);
-		audio.onerror = () => finish(false);
-		const promise = audio.play();
-		if (promise && typeof promise.catch === "function") promise.catch(() => finish(false));
-	});
 }
 
 function showSpeechNotice(message) {
@@ -8120,134 +7798,9 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>语音</h1>
-								<p>输入框的流式语音转文字。接口地址保存在 bridge 的 <code>~/.nife/webui/asr.json</code>。</p>
+								<p>语音输入和朗读的行为设置。接口地址与模型配置在「同步」页统一管理。</p>
 							</div>
 						</header>
-
-						<p v-if="voiceConfig.fromEnv" class="settings-form-status">
-							当前被 <code>NIFE_WEBUI_ASR_URL</code> 覆盖：<code>{{ voiceConfig.effectiveUrl }}</code>
-						</p>
-
-						<div class="settings-form" data-settings-label="语音输入">
-							<div class="settings-form-grid">
-								<label class="settings-field">
-									<span>协议</span>
-									<select v-model="voiceConfig.protocol">
-										<option v-for="option in VOICE_PROTOCOLS" :key="option.value" :value="option.value">{{ option.label }}</option>
-									</select>
-								</label>
-								<label class="settings-field">
-									<span>语言 <em>可选，例如 zh / en / auto</em></span>
-									<input v-model.trim="voiceConfig.language" spellcheck="false" placeholder="auto" />
-								</label>
-								<label class="settings-field settings-span-2">
-									<span>接口地址</span>
-									<input v-model.trim="voiceConfig.url" spellcheck="false" :placeholder="voiceEndpointPlaceholder" />
-								</label>
-								<label class="settings-field">
-									<span>模型 <em>仅支持 realtime / OpenAI 兼容</em></span>
-									<input v-model.trim="voiceConfig.model" spellcheck="false" placeholder="whisper-1 / gpt-4o-transcribe" />
-								</label>
-								<label class="settings-field">
-									<span>API 密钥 <em>{{ voiceConfig.hasKey ? "已保存——留空则保留" : "可选" }}</em></span>
-									<input v-model="voiceConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… 或 $ENV_VAR" />
-								</label>
-							</div>
-							<p v-if="voiceConfigError" class="settings-form-status bad">{{ voiceConfigError }}</p>
-							<p v-else-if="voiceTestMessage" class="settings-form-status" :class="{ bad: voiceTestBad }">{{ voiceTestMessage }}</p>
-							<div class="settings-form-actions">
-								<button type="button" class="settings-btn primary" :disabled="voiceConfigBusy" @click="saveVoiceSettings()">保存</button>
-								<button type="button" class="settings-btn" :disabled="voiceConfigBusy || voiceTestBusy" @click="testVoiceConnection()">
-									{{ voiceTestBusy ? "测试中…" : "测试" }}
-								</button>
-								<button v-if="voiceConfig.hasKey" type="button" class="settings-btn ghost" :disabled="voiceConfigBusy" @click="clearVoiceKey()">
-									移除密钥
-								</button>
-							</div>
-						</div>
-
-						<div class="settings-form tts-form" data-settings-label="文字转语音">
-							<div class="settings-section-head">
-								<h2 class="settings-form-title">文字转语音（TTS）</h2>
-							</div>
-							<p class="settings-form-status">
-								标准 OpenAI 兼容接口 <code>POST /v1/audio/speech</code>。Agent 模式用它朗读回答，未配置时显示文字。
-							</p>
-							<div class="settings-form-grid">
-								<label class="settings-field settings-span-2">
-									<span>接口地址</span>
-									<input v-model.trim="ttsConfig.url" spellcheck="false" placeholder="http://127.0.0.1:8081/v1/audio/speech" />
-								</label>
-								<label class="settings-field">
-									<span>模型</span>
-									<input v-model.trim="ttsConfig.model" spellcheck="false" placeholder="tts-1" />
-								</label>
-								<label class="settings-field">
-									<span>音色</span>
-									<input v-model.trim="ttsConfig.voice" spellcheck="false" placeholder="alloy" />
-								</label>
-								<label class="settings-field">
-									<span>格式</span>
-									<select v-model="ttsConfig.format">
-										<option v-for="format in TTS_FORMATS" :key="format" :value="format">{{ format }}</option>
-									</select>
-								</label>
-								<label class="settings-field">
-									<span>速度 <em>0.25 – 4</em></span>
-									<input v-model.number="ttsConfig.speed" type="number" min="0.25" max="4" step="0.05" />
-								</label>
-								<label class="settings-field settings-span-2">
-									<span>API 密钥 <em>{{ ttsConfig.hasKey ? "已保存——留空则保留" : "可选" }}</em></span>
-									<input v-model="ttsConfig.apiKey" type="password" autocomplete="new-password" spellcheck="false" placeholder="sk-… 或 $ENV_VAR" />
-								</label>
-								<label class="settings-field settings-span-2">
-									<span>
-										参考音频 <em>可选——用于声音克隆的 URL 或本地路径</em>
-										<template v-if="ttsConfig.referenceAudio">
-											· {{ ttsConfig.referenceReady ? "已上传 ✓" : "首次使用时上传" }}
-										</template>
-									</span>
-									<input v-model.trim="ttsConfig.referenceAudio" spellcheck="false" placeholder="https://…/clone.wav 或 ~/voice/ref.wav" />
-								</label>
-								<label class="settings-field settings-span-2">
-									<span>参考文本 <em>参考音频所说的内容（可选）</em></span>
-									<textarea v-model="ttsConfig.referenceText" rows="2" spellcheck="false" placeholder="Okay. Yeah. I resent you. …"></textarea>
-								</label>
-							</div>
-							<div class="settings-row tts-switch-row">
-								<div class="settings-row-copy">
-									<span class="settings-row-label">x_vector_only_mode</span>
-									<span class="settings-row-desc">随上传的参考音频以 <code>audio_options.x_vector_only_mode</code> 发送（Qwen3-TTS 风格的声音克隆）。</span>
-								</div>
-								<button
-									type="button"
-									class="settings-switch"
-									:class="{ on: ttsConfig.xVectorOnlyMode }"
-									role="switch"
-									:aria-checked="ttsConfig.xVectorOnlyMode"
-									@click="ttsConfig.xVectorOnlyMode = !ttsConfig.xVectorOnlyMode"
-								>
-									<span></span>
-								</button>
-							</div>
-							<p v-if="ttsConfig.fromEnv" class="settings-form-status">
-								被 <code>NIFE_WEBUI_TTS_URL</code> 覆盖：<code>{{ ttsConfig.effectiveUrl }}</code>
-							</p>
-							<p v-if="ttsConfigError" class="settings-form-status bad">{{ ttsConfigError }}</p>
-							<p v-else-if="ttsTestMessage" class="settings-form-status" :class="{ bad: ttsTestBad }">{{ ttsTestMessage }}</p>
-							<div class="settings-form-actions">
-								<button type="button" class="settings-btn primary" :disabled="ttsConfigBusy" @click="saveTtsSettings()">保存</button>
-								<button type="button" class="settings-btn" :disabled="ttsConfigBusy || ttsTestBusy" @click="testTtsConnection()">
-									{{ ttsTestBusy ? "测试中…" : "测试并播放" }}
-								</button>
-								<button v-if="ttsConfig.hasKey" type="button" class="settings-btn ghost" :disabled="ttsConfigBusy" @click="clearTtsKey()">
-									移除密钥
-								</button>
-								<button v-if="ttsConfig.referenceReady" type="button" class="settings-btn ghost" :disabled="ttsConfigBusy" @click="clearTtsReference()">
-									重置参考
-								</button>
-							</div>
-						</div>
 
 						<div class="settings-section" data-settings-label="在 Agent 模式下朗读回复">
 							<div class="settings-row">
@@ -8305,36 +7858,7 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div class="settings-section" data-settings-label="接口示例">
-							<div class="settings-section-head"><h2>接口示例</h2></div>
-							<div class="voice-help">
-								<p>
-									<strong>llama.cpp（GGUF 流式）：</strong>
-									<code>llama-server -m model.gguf --mmproj mmproj.gguf --port 8081</code>，然后配合<em>Realtime</em>使用
-									<code>ws://127.0.0.1:8081/v1/realtime?intent=transcription</code>。
-									流式音频模型（Voxtral Realtime、LFM3-Audio live ASR）会在聆听的同时输出文本。
-								</p>
-								<p>
-									<strong>whisper.cpp（GGUF/GGML Whisper）：</strong>
-									<code>whisper-server -m ggml-large-v3-turbo.bin --port 8080</code>，然后配合<em>Whisper HTTP</em>使用
-									<code>http://127.0.0.1:8080/inference</code>；bridge 会做 VAD 分段和滚动部分结果，带来流式体验。
-								</p>
-								<p>
-									<strong>自定义流式服务：</strong>使用<em>流式 WebSocket</em>。发送二进制 PCM16 单声道帧，
-									用 JSON <code>{"type":"partial","text":"…"}</code> 和 <code>{"type":"final","text":"…"}</code> 应答。
-								</p>
-								<p>
-									<strong>TTS（OpenAI 兼容）：</strong><code>https://host/v1/audio/speech</code> 适用于 llama.cpp
-									<code>llama-server</code>、Unsloth 音频后端、OpenAI、Kokoro 及其他 OpenAI 兼容的语音服务。
-									设置了参考音频时，bridge 会先把它上传到该主机的 <code>POST /api/inference/audio/inputs</code> 一次，
-									将返回的 <code>input_id</code> 缓存到 <code>tts.json</code>，并在合成时发送
-									<code>reference</code> + <code>reference_text</code> + <code>audio_options.x_vector_only_mode</code>。
-								</p>
-							</div>
-						</div>
 					</section>
-
-					<ImageSettings v-else-if="settingsTab === 'images'" ref="imageSettings" />
 
 					<section v-else-if="settingsTab === 'devices'" class="settings-panel">
 						<header class="settings-panel-head">

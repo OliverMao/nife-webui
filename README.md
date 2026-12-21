@@ -115,13 +115,14 @@ answers `/api/new` without the private flag; the page then says so instead of pr
 
 ## Voice input (ASR)
 
-The microphone button in the composer footer (`Settings → Voice`) records until clicked again, or
+The microphone button in the composer footer records until clicked again, or
 until `Esc` / `取消`. Audio is captured as mono 16 kHz PCM16 (24 kHz for OpenAI Realtime), streamed
 to the bridge while speaking, and transcribed text is written at the caret in the composer: interim
 `partial` text replaces itself in place, `final` utterances are committed with CJK-aware spacing.
 Sending while listening keeps whatever text is visible and stops the microphone first.
 
-The endpoint is stored on the bridge in `~/.nife/webui/asr.json` (key included, never in browser
+The endpoint comes from the hub's `models.json` `asr` section (pulled by the **同步** page) or is
+written directly to `~/.nife/webui/asr.json` on the bridge (key included, never in browser
 `localStorage`); env vars override it: `NIFE_WEBUI_ASR_URL`, `NIFE_WEBUI_ASR_PROTOCOL` (`auto`,
 `ws`, `realtime`, `whisper`), `NIFE_WEBUI_ASR_KEY` (or `NIFE_WEBUI_ASR_API_KEY`),
 `NIFE_WEBUI_ASR_MODEL`, `NIFE_WEBUI_ASR_LANGUAGE`. Three streaming shapes are supported:
@@ -152,16 +153,15 @@ The page side never talks to the ASR server directly: `POST /api/asr/start` crea
 returns its PCM sample rate, `POST /api/asr/audio` accepts raw chunks, `GET /api/asr/events` is an
 SSE stream of `ready`/`partial`/`final`/`error`/`done`, `POST /api/asr/stop` drains the remote side
 and `POST /api/asr/cancel` drops it. `POST /api/asr/test` opens the configured endpoint (or posts a
-second of silence to a Whisper endpoint) so the Test button can tell a wrong key from a dead port.
+second of silence to a Whisper endpoint) to tell a wrong key from a dead port.
 
-**Text-to-speech** lives beside ASR in `Settings → Voice`: the endpoint is the standard
-OpenAI-compatible `POST /v1/audio/speech` (`{model,input,voice,response_format,speed}` → audio
-bytes), stored in `~/.nife/webui/tts.json` and proxied by the bridge at `POST /api/tts` so the key
-never reaches the page. A base URL (`http://host:8081`, `http://host:8081/v1`, or
+**Text-to-speech** works the same way (hub `models.json` `tts` section, or `~/.nife/webui/tts.json`):
+the endpoint is the standard OpenAI-compatible `POST /v1/audio/speech` (`{model,input,voice,response_format,speed}` → audio
+bytes), proxied by the bridge at `POST /api/tts` so the key never reaches the page. A base URL (`http://host:8081`, `http://host:8081/v1`, or
 `https://api.openai.com/v1`) or the full `/v1/audio/speech` URL both work; it is also what recent
 llama.cpp TTS models expose. Env overrides: `NIFE_WEBUI_TTS_URL`, `NIFE_WEBUI_TTS_KEY` (or
 `NIFE_WEBUI_TTS_API_KEY`), `NIFE_WEBUI_TTS_MODEL`, `NIFE_WEBUI_TTS_VOICE`, `NIFE_WEBUI_TTS_FORMAT`,
-`NIFE_WEBUI_TTS_SPEED`. `Test & play` synthesizes a sample sentence and plays it in the browser.
+`NIFE_WEBUI_TTS_SPEED`.
 
 ## Interactive agent mode
 
@@ -178,7 +178,8 @@ waveform in the header to return to the orb.
   first line of the current request and recognizes common Chinese and English phrases.
   For ambiguous requests, start with “只聊天，…” or “请使用工具，…” to make your intent clear.
   Work and Chat keep their own tool policies.
-- **Voice input.** Configure speech recognition in Settings → Voice. Synthesis is optional.
+- **Voice input.** Speech recognition and synthesis endpoints come from the hub's `models.json`
+  (`asr`/`tts` sections) via the **同步** page, or from the bridge files directly. Synthesis is optional.
   A pause in speech and recognition updates sends the phrase after 1.5 seconds by default.
   Adjust the delay in Agent voice, or tap 立即发送 to send early. Tap 修改 to pause the
   microphone and edit the phrase, or 重说 to discard it and listen again. Corrections stay
@@ -556,8 +557,8 @@ From the browser:
   session so the terminal switches too; models without credentials are reported, not switched
 - one **Settings** dialog holds the page's preferences. Open it from the gear in the sidebar footer,
   the gear in the topbar, the gear beside the composer stats, `Ctrl/Cmd+,`, or `Manage models` in the
-  model menu. The left rail includes `General`, `Chat`, `Voice`, `图像生成` (image generation),
-  `About`, and the `Workspace` tabs `Models` and `Devices`. Search indexes setting names, model names, provider ids and
+  model menu. The left rail includes `General`, `Chat`, `Voice`, `About`, and the `Workspace` tabs
+  `Models`, `Sync` (同步) and `Devices`. Search indexes setting names, model names, provider ids and
   device names, and clicking a result switches tab and flashes the row. On narrow windows the rail
   becomes a horizontal tab row and the dialog goes full-screen.
 - **General** stores appearance in `localStorage` (`nife-webui.settings.v1`): theme (`Dark`, `Light`,
@@ -817,16 +818,12 @@ with `DELETE .../gallery/{image_id}`. Cleanup runs on its own 30s timeout, never
 and is silent on success (`galleryPruned` in the result details); a record the backend refuses to
 delete - or none found where one was expected - is reported in the result text instead of hidden.
 
-Open **Settings → 图像生成** (search for `image_gen` or `生图`). Enter the OpenAI-compatible base
-URL (for example `https://api.openai.com/v1`) and API key. Optionally set the model and a default
-size such as `1024x1024` or `auto`. Leaving size blank lets the provider decide. Click **保存设置**.
-The next tool call reads the new defaults. Saving settings does not generate a picture.
+The endpoint, key, model and default size are configured in one place: the hub's `models.json`
+`imageGen` section, pulled by the **同步** page (or written directly to `image-gen.json`). The size
+is `1024x1024`, `auto` or blank (the provider decides); the next tool call reads the new defaults.
 
 The terminal and local Work sessions share `image-gen.json` in the Nife agent directory. This
 file contains the key in plain text and is created with mode `0600` where supported. Keep it private.
-The settings API reports only whether a key is present. Leave the key blank to retain it, enter a
-replacement, or choose **移除密钥** to remove it. To change the endpoint, supply the key for the
-new service or remove the old key first. Use Settings to keep credentials out of chat history.
 Explicit tool parameters remain supported and update the corresponding saved defaults.
 
 ## Cache and temporary files (cache-policy)
