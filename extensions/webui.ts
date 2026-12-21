@@ -11,6 +11,13 @@
 
 import { sweepCacheTmp } from "./cache/temporary.ts";
 import { ImageConfigError, loadImageConfig, publicImageConfig, saveImageConfig } from "./config/image.ts";
+import {
+	loadModelhubConfig,
+	publicModelhubConfig,
+	recordModelhubPull,
+	resolveModelhubConfig,
+	saveModelhubConfig,
+} from "./config/modelhub.ts";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, rmSync, type Dirent } from "node:fs";
@@ -177,6 +184,8 @@ const PINS_FILE = join(WEBUI_DATA_DIR, "pins.json");
 const ASR_CONFIG_FILE = join(WEBUI_DATA_DIR, "asr.json");
 /** TTS endpoint config (OpenAI-compatible /v1/audio/speech). */
 const TTS_CONFIG_FILE = join(WEBUI_DATA_DIR, "tts.json");
+/** Remote models.json hub (nife-modelhub): address, account and password, bridge-side only. */
+const MODELHUB_CONFIG_FILE = join(WEBUI_DATA_DIR, "modelhub.json");
 const SEARCH_CACHE_VERSION = 1;
 /** Old Chat sessions lived under each project's nife session directory. Keep reading them. */
 const LEGACY_CHAT_DIR = "webui-chat";
@@ -1691,6 +1700,24 @@ function workerUI(b: Bridge, worker: Worker): ExtensionUIContext {
 			broadcast(b, { type: "notice", text: message, level: level ?? "info", ...tag() });
 		},
 		onTerminalInput: () => () => {},
+		// Terminal-only surfaces are explicit no-ops, not Proxy-only fallbacks:
+		// Runner.setUIContext wraps this with `{ ...ui, ... }` (wrapUIPromptContext),
+		// and a spread copies only own enumerable keys, bypassing the Proxy `get`
+		// trap below. Without these entries, `ctx.ui.setStatus` etc. arrive at
+		// extensions as `undefined` and throw "is not a function" in workers.
+		setStatus: () => {},
+		setWorkingMessage: () => {},
+		setWorkingVisible: () => {},
+		setWorkingIndicator: () => {},
+		setHiddenThinkingLabel: () => {},
+		setWidget: () => {},
+		setFooter: () => {},
+		setHeader: () => {},
+		setTitle: () => {},
+		pasteToEditor: () => {},
+		setEditorText: () => {},
+		addAutocompleteProvider: () => {},
+		setToolsExpanded: () => {},
 		getEditorText: () => "",
 		getEditorComponent: () => undefined,
 		getToolsExpanded: () => false,
@@ -2272,6 +2299,32 @@ async function writeModelsJson(root: ModelsRoot): Promise<void> {
 	const tmp = `${file}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 	await writeFile(tmp, `${JSON.stringify(root, null, 2)}\n`, "utf-8");
 	await rename(tmp, file);
+}
+
+/**
+ * nife-modelhub fetch: the bridge holds the account, so the page never talks to the hub
+ * directly and the password never reaches the browser.
+ */
+async function fetchModelhub(config: { url: string; username: string; password: string }, path: string): Promise<Response> {
+	const base = config.url.replace(/\/+$/, "");
+	return fetch(`${base}${path}`, {
+		headers: { authorization: `Basic ${Buffer.from(`${config.username}:${config.password}`).toString("base64")}` },
+		signal: AbortSignal.timeout(15_000),
+	});
+}
+
+/** Copy the current models.json aside before a pull overwrites it; keep the newest five. */
+async function backupModelsJson(): Promise<string | null> {
+	const file = modelsJsonPath();
+	const current = await readFile(file).catch(() => null);
+	if (!current) return null;
+	const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+	const backup = `${file}.bak-${stamp}`;
+	await writeFile(backup, current, { mode: 0o600 });
+	const entries = await readdir(dirname(file)).catch(() => [] as string[]);
+	const backups = entries.filter((entry) => entry.startsWith("models.json.bak-")).sort().reverse();
+	for (const old of backups.slice(5)) await rm(join(dirname(file), old), { force: true }).catch(() => undefined);
+	return backup;
 }
 
 /**
@@ -4601,6 +4654,119 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		broadcast(b, { type: "state_changed", sid: target.sid });
 		return send(res, 200, "ok");
+	}
+
+	// Remote sync (nife-modelhub). The page edits the hub address/account through here; the
+	// bridge fetches with Basic auth and writes the catalog over the local models.json.
+	if (req.method === "GET" && path === "/api/modelhub") {
+		const stored = await loadModelhubConfig(MODELHUB_CONFIG_FILE);
+		return send(res, 200, JSON.stringify(publicModelhubConfig(stored)), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/modelhub") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 16 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad body";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		try {
+			const saved = await saveModelhubConfig(MODELHUB_CONFIG_FILE, body);
+			return send(res, 200, JSON.stringify(publicModelhubConfig(saved)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not save modelhub settings");
+		}
+	}
+
+	if (req.method === "POST" && path === "/api/modelhub/test") {
+		const config = resolveModelhubConfig(await loadModelhubConfig(MODELHUB_CONFIG_FILE));
+		if (!config.url || !config.username || !config.password) {
+			return send(res, 409, "请先填写服务器地址、账号和密码");
+		}
+		try {
+			const response = await fetchModelhub(config, "/api/info");
+			if (!response.ok) {
+				return send(
+					res,
+					// 401 passes through so the page can ask for credentials again, and only then.
+					response.status === 401 ? 401 : 502,
+					response.status === 401 ? "账号或密码不正确，或服务器拒绝了请求" : `服务器返回 ${response.status}`,
+				);
+			}
+			const info = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+			if (!info) return send(res, 502, "服务器返回了无法解析的响应");
+			return send(res, 200, JSON.stringify({ ok: true, ...info }), "application/json");
+		} catch (error) {
+			return send(res, 502, `无法连接到服务器：${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
+	if (req.method === "POST" && path === "/api/modelhub/pull") {
+		const config = resolveModelhubConfig(await loadModelhubConfig(MODELHUB_CONFIG_FILE));
+		if (!config.url || !config.username || !config.password) {
+			return send(res, 409, "请先填写服务器地址、账号和密码");
+		}
+		let response: Response;
+		try {
+			response = await fetchModelhub(config, "/api/models.json");
+		} catch (error) {
+			return send(res, 502, `无法连接到服务器：${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (!response.ok) {
+			return send(
+				res,
+				// 401 passes through so the page can ask for credentials again, and only then.
+				response.status === 401 ? 401 : 502,
+				response.status === 401
+					? "账号或密码不正确，或服务器拒绝了请求"
+					: response.status === 404
+						? "服务器上还没有发布任何 models.json"
+						: `服务器返回 ${response.status}`,
+			);
+		}
+		let remote: unknown;
+		try {
+			remote = await response.json();
+		} catch {
+			return send(res, 502, "服务器返回的不是合法的 JSON");
+		}
+		const remoteRecord = (remote ?? null) as Record<string, unknown> | null;
+		if (!remoteRecord || typeof remoteRecord !== "object" || Array.isArray(remoteRecord) || !remoteRecord.providers || typeof remoteRecord.providers !== "object" || Array.isArray(remoteRecord.providers)) {
+			return send(res, 502, "服务器返回的不是合法的 models.json（缺少 providers）");
+		}
+		const { content, error: loadError } = await readModelsJson();
+		if (loadError) return send(res, 409, `本地 models.json 无法读取，未覆盖：${loadError}`);
+		let backup: string | null = null;
+		try {
+			backup = await backupModelsJson();
+			const failure = await saveCatalog(b, remote as ModelsRoot, content, "");
+			if (failure) return send(res, 409, `服务器的 models.json 无法被 nife 加载，未覆盖本地文件：${failure}`);
+		} catch (saveError) {
+			return send(res, 409, saveError instanceof Error ? saveError.message : String(saveError));
+		}
+		const versionHeader = Number(response.headers.get("x-models-version"));
+		const version = Number.isInteger(versionHeader) && versionHeader > 0 ? versionHeader : null;
+		const sha256 = response.headers.get("x-models-sha256") ?? "";
+		await recordModelhubPull(MODELHUB_CONFIG_FILE, { version, sha256 });
+		broadcast(b, { type: "state_changed", sid: requestTarget(b, url.searchParams.get("sid"))?.sid ?? "host" });
+		let modelCount = 0;
+		for (const entry of Object.values((remote as ModelsRoot).providers ?? {})) {
+			if (Array.isArray((entry as any).models)) modelCount += (entry as any).models.length;
+		}
+		return send(
+			res,
+			200,
+			JSON.stringify({
+				ok: true,
+				version,
+				sha256,
+				providers: Object.keys((remote as ModelsRoot).providers ?? {}).length,
+				models: modelCount,
+				backup: backup ? basename(backup) : null,
+			}),
+			"application/json",
+		);
 	}
 
 	// The model manager's read: every catalog row, where it is stored, and the providers it can join.

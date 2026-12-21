@@ -749,6 +749,24 @@ end at ~150px/s and stays there; leaving returns it to the start in 0.22s. `--sh
 hover, so rows that fit never move, and there is no motion under `prefers-reduced-motion`. At rest the clip fades its last 14px, which says "there is
 more" without an ellipsis cutting a glyph in half.
 
+## Remote models.json sync (nife-modelhub)
+
+The model manager's **远程同步** card pulls the latest `models.json` from a
+[nife-modelhub](https://github.com/OliverMao/nife-modelhub) hub with an account and
+password. Fill in the hub address, account and password once and press **同步最新配置**:
+the form saves what was typed, downloads `/api/models.json` and updates the local catalog.
+Once configured the fields collapse to a one-line summary with a 修改 link, and stay
+collapsed across reloads; they reopen by themselves only when the login is rejected (401)
+or the server cannot be reached. The hub address, account and password live on the bridge
+in `~/.nife/webui/modelhub.json` (0600) — the page never sees the password back, exactly
+like the ASR/TTS endpoints; env vars `NIFE_WEBUI_MODELHUB_URL`, `NIFE_WEBUI_MODELHUB_USER`
+and `NIFE_WEBUI_MODELHUB_PASSWORD` override the saved file field by field. Each sync backs
+up the current local file to `models.json.bak-<timestamp>` (newest five kept) and writes
+the new catalog through the same `saveCatalog` validation/rollback as a manual edit — a
+broken local file or a catalog nife cannot compose is refused and the local file is left
+alone. The hub itself is a separate, dependency-free Node service (Basic auth or login
+token, scrypt password hashes, versioned history).
+
 ## Image generation (nife-image-gen)
 
 `extensions/nife-image-gen.ts` is a second extension shipped in the same package: it is discovered

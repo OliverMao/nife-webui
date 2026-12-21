@@ -5744,6 +5744,67 @@ html[data-theme="light"] .approval-command {
 	white-space: pre-wrap;
 }
 
+/* Remote sync (nife-modelhub) card above the model list. */
+.mm-sync {
+	margin: 0 0 14px;
+	padding: 14px 16px;
+	border: 1px solid var(--line-soft);
+	border-radius: 12px;
+	background: var(--surface-2);
+}
+.mm-sync h3 {
+	margin: 0 0 6px;
+	font-size: 13px;
+}
+.mm-sync-note {
+	margin: 0 0 12px;
+	color: var(--muted);
+	font-size: 12px;
+	line-height: 1.6;
+}
+.mm-sync-note-sub {
+	margin-top: -6px;
+	font-size: 11.5px;
+	opacity: 0.85;
+}
+.mm-sync-account {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	min-width: 0;
+	padding: 8px 10px;
+	border: 1px solid var(--line-soft);
+	border-radius: 8px;
+	background: var(--well);
+	color: var(--text);
+	font-size: 12.5px;
+}
+.mm-sync-account > .ellipsis {
+	flex: 1 1 auto;
+	min-width: 0;
+}
+.mm-sync-account .mm-link {
+	flex: 0 0 auto;
+}
+.mm-sync-actions {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	margin-top: 12px;
+}
+.mm-sync-hint {
+	color: var(--muted);
+	font-size: 11.5px;
+}
+.mm-sync .mm-error {
+	margin-top: 10px;
+	padding: 0;
+}
+.mm-sync .settings-form-status {
+	margin-top: 10px;
+}
+
 .mm-note {
 	margin: 10px 0;
 	padding: 9px 11px;

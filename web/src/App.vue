@@ -406,6 +406,25 @@ const turnPending = field("pending");
 const menu = ref(null);
 const modelQuery = ref("");
 const thinkingDraft = ref(null);
+// Remote sync (nife-modelhub): the hub address/account/password live on the bridge, not
+// in the page. One-time setup, then a single 同步 action saves whatever was typed and
+// pulls the catalog; credentials are only asked again when a sync is rejected (401).
+const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastVersion: null, lastPulledAt: "", lastSha256: "", effectiveUrl: "", fromEnv: false });
+const modelhubLoaded = ref(false);
+const modelhubBusy = ref(false);
+const modelhubError = ref("");
+const modelhubMessage = ref("");
+const modelhubPasswordInput = ref(null);
+// Once the address/account/password are stored, the fields collapse to a one-line summary
+// with a 修改 link; a rejected login or an unreachable server expands them again.
+const modelhubEditing = ref(false);
+const modelhubFormVisible = computed(
+	() =>
+		modelhubEditing.value ||
+		!modelhubConfig.hasPassword ||
+		!modelhubConfig.username.trim() ||
+		!(modelhubConfig.url.trim() || modelhubConfig.effectiveUrl),
+);
 // The model manager: the catalog as rows, with create/edit/delete backed by models.json.
 const modelManager = ref(null); // { models, providers, path, writable, warning }
 const modelManagerBusy = ref(false);
@@ -522,6 +541,7 @@ const SETTINGS_INDEX = [
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
+	{ tab: "models", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码" },
 	{ tab: "devices", label: "添加 SSH 设备", action: "add-device", keywords: "new device host ssh 新建 主机" },
 	{ tab: "devices", label: "SSH 设备", keywords: "ssh devices remote hosts keys password 远程 主机 密钥 密码" },
 	{ tab: "about", label: "版本", keywords: "version build release 构建 发布" },
@@ -914,7 +934,10 @@ function closeSettings() {
 async function switchSettingsTab(tab) {
 	if (tab !== "images" && imageSettings.value?.allowLeave() === false) return;
 	if (tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
-	if (tab === "models" && !modelManager.value) await openModelManager();
+	if (tab === "models") {
+		if (!modelManager.value) await openModelManager();
+		else void loadModelhubConfig();
+	}
 	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
 	settingsTab.value = tab;
 	settingsQuery.value = "";
@@ -930,7 +953,10 @@ async function openSettingsResult(row) {
 		if (modelForm.value) return;
 	}
 	if (row.tab === "voice") await Promise.all([loadVoiceConfig(), loadTtsConfig()]);
-	if (row.tab === "models" && !modelManager.value) await openModelManager();
+	if (row.tab === "models") {
+		if (!modelManager.value) await openModelManager();
+		else void loadModelhubConfig();
+	}
 	if (row.tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
 	if (row.tab === "models") {
 		modelFilter.value = "";
@@ -5649,6 +5675,7 @@ async function openModelManager() {
 	modelProviderFilter.value = "";
 	settingsOpen.value = true;
 	settingsTab.value = "models";
+	void loadModelhubConfig();
 	const response = await fetch(api("models"));
 	if (!response.ok) {
 		showNotice((await response.text()).slice(0, 200) || "could not load models");
@@ -5676,6 +5703,104 @@ async function loadModelManager() {
 
 function closeModelManager() {
 	closeSettings();
+}
+
+function applyModelhubConfig(data) {
+	modelhubConfig.url = typeof data?.url === "string" ? data.url : "";
+	modelhubConfig.username = typeof data?.username === "string" ? data.username : "";
+	modelhubConfig.password = "";
+	modelhubConfig.hasPassword = Boolean(data?.hasPassword);
+	modelhubConfig.lastVersion = typeof data?.lastVersion === "number" ? data.lastVersion : null;
+	modelhubConfig.lastPulledAt = typeof data?.lastPulledAt === "string" ? data.lastPulledAt : "";
+	modelhubConfig.lastSha256 = typeof data?.lastSha256 === "string" ? data.lastSha256 : "";
+	modelhubConfig.effectiveUrl = typeof data?.effectiveUrl === "string" ? data.effectiveUrl : "";
+	modelhubConfig.fromEnv = Boolean(data?.fromEnv);
+}
+async function loadModelhubConfig() {
+	try {
+		const response = await fetch(api("modelhub"));
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not load modelhub settings");
+		applyModelhubConfig(await response.json());
+		modelhubLoaded.value = true;
+	} catch (error) {
+		modelhubError.value = error instanceof Error ? error.message : "could not load modelhub settings";
+	}
+}
+async function saveModelhubSettings({ silent = false } = {}) {
+	if (modelhubBusy.value) return false;
+	modelhubBusy.value = true;
+	modelhubError.value = "";
+	modelhubMessage.value = "";
+	const body = { url: modelhubConfig.url.trim(), username: modelhubConfig.username.trim() };
+	if (modelhubConfig.password.trim()) body.password = modelhubConfig.password.trim();
+	try {
+		const response = await fetch(api("modelhub"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "could not save modelhub settings");
+		applyModelhubConfig(await response.json());
+		modelhubLoaded.value = true;
+		if (!silent) showNotice("远程同步设置已保存");
+		return true;
+	} catch (error) {
+		modelhubError.value = error instanceof Error ? error.message : "could not save modelhub settings";
+		return false;
+	} finally {
+		modelhubBusy.value = false;
+	}
+}
+// The one action: save whatever is in the form (a blank password keeps the stored
+// one), then pull. Re-typing credentials is only needed after a 401.
+async function syncModelhub() {
+	if (modelhubBusy.value) return;
+	if (!modelhubConfig.url.trim() && !modelhubConfig.effectiveUrl) {
+		modelhubError.value = "请填写服务器地址";
+		return;
+	}
+	if (!modelhubConfig.username.trim()) {
+		modelhubError.value = "请填写账号";
+		return;
+	}
+	if (!modelhubConfig.password.trim() && !modelhubConfig.hasPassword) {
+		modelhubError.value = "请填写密码";
+		modelhubPasswordInput.value?.focus();
+		return;
+	}
+	if (!(await saveModelhubSettings({ silent: true }))) return;
+	modelhubBusy.value = true;
+	modelhubMessage.value = "";
+	try {
+		const response = await fetch(api("modelhub/pull"), { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+		if (!response.ok) {
+			const message = (await response.text()).slice(0, 240) || "同步失败";
+			if (response.status === 401) {
+				modelhubEditing.value = true;
+				modelhubError.value = "登录失败，请重新填写账号和密码后再次同步";
+				await nextTick();
+				modelhubPasswordInput.value?.focus();
+			} else {
+				// Unconfigured or unreachable: show the fields so they can be fixed.
+				if (message.includes("无法连接") || message.includes("请先填写")) modelhubEditing.value = true;
+				modelhubError.value = message;
+			}
+			return;
+		}
+		const data = await response.json();
+		modelhubEditing.value = false;
+		modelhubMessage.value = data.version
+			? `已同步至最新配置（v${data.version} · ${data.providers} 个供应商、${data.models} 个模型）${data.backup ? "，旧文件已自动备份" : ""}`
+			: "已同步至最新配置";
+		await loadModelManager();
+		await loadModelhubConfig();
+		showNotice("已同步最新模型配置");
+	} catch (error) {
+		modelhubEditing.value = true;
+		modelhubError.value = error instanceof Error ? error.message : "同步失败";
+	} finally {
+		modelhubBusy.value = false;
+	}
 }
 
 async function onThinkingChange(index) {
@@ -8329,6 +8454,49 @@ onBeforeUnmount(() => {
 								</button>
 							</div>
 						</header>
+
+						<section v-if="!modelForm" class="mm-sync">
+							<h3>远程同步 · nife-modelhub</h3>
+							<p class="mm-sync-note">
+								一键从服务器同步最新的模型配置，本地 <code>models.json</code> 会随之更新，无需手动下载、复制文件。
+							</p>
+							<p class="mm-sync-note mm-sync-note-sub">
+								每次同步前自动备份当前文件；若服务器配置异常或无法加载，同步会停止，本地配置保持不变。
+								服务器地址与账号密码仅存储在本机桥接端，不会发送到浏览器。
+								<template v-if="modelhubConfig.fromEnv">当前服务器地址由环境变量 <code>NIFE_WEBUI_MODELHUB_URL</code> 指定，界面中的修改不会覆盖它。</template>
+							</p>
+							<div v-if="modelhubFormVisible" class="settings-form-grid">
+								<label class="settings-field settings-span-2">
+									<span>服务器地址</span>
+									<input v-model="modelhubConfig.url" type="url" placeholder="https://models.example.com" autocomplete="off" spellcheck="false" />
+								</label>
+								<label class="settings-field">
+									<span>账号</span>
+									<input v-model="modelhubConfig.username" type="text" placeholder="alice" autocomplete="username" spellcheck="false" />
+								</label>
+								<label class="settings-field">
+									<span>密码{{ modelhubConfig.hasPassword ? "（已保存，留空不修改）" : "" }}</span>
+									<input ref="modelhubPasswordInput" v-model="modelhubConfig.password" type="password" placeholder="••••••••" autocomplete="current-password" />
+								</label>
+							</div>
+							<div v-else class="mm-sync-account">
+								<span class="ellipsis" :title="`${modelhubConfig.effectiveUrl || modelhubConfig.url} · ${modelhubConfig.username}`">
+									{{ modelhubConfig.effectiveUrl || modelhubConfig.url }} · {{ modelhubConfig.username }}
+								</span>
+								<button type="button" class="mm-link" @click="modelhubEditing = true">修改</button>
+							</div>
+							<div class="mm-sync-actions">
+								<button type="button" class="settings-btn" :disabled="modelhubBusy" @click="syncModelhub">
+									{{ modelhubBusy ? "同步中…" : "同步最新配置" }}
+								</button>
+								<span v-if="modelhubFormVisible" class="mm-sync-hint">填写一次即可，之后点「同步」拉取最新配置。</span>
+							</div>
+							<p v-if="modelhubError" class="mm-error" role="alert">{{ modelhubError }}</p>
+							<p v-else-if="modelhubMessage" class="settings-form-status">{{ modelhubMessage }}</p>
+							<p v-else-if="modelhubConfig.lastVersion" class="settings-form-status">
+								上次同步：v{{ modelhubConfig.lastVersion }} · {{ modelhubConfig.lastPulledAt }}
+							</p>
+						</section>
 
 						<template v-if="modelManager">
 							<p v-if="modelManager.warning" class="mm-error" role="alert">{{ modelManager.warning }}</p>
