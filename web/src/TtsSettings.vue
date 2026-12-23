@@ -545,7 +545,7 @@ onBeforeUnmount(() => {
 			</div>
 			<p v-if="previewError" class="settings-form-status bad" role="alert">{{ previewError }}</p>
 			<audio v-if="previewUrl" ref="previewAudioEl" :src="previewUrl" controls style="width: 100%; margin-top: 8px;"></audio>
-			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色（或随机音色）；改了设置或音色请先保存。参考音频默认以 base64 内联发给合成服务；开启「文件存储」页的 modelUrls 开关并配置上游 S3 后，才会改为上传并以公网 URL 合成。</p>
+			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色（或随机音色）；改了设置或音色请先保存。配置了上游 S3 时，参考音频与音色以公网 URL 传给合成服务（与 modelUrls 开关无关）。</p>
 		</div>
 	</section>
 </template>

@@ -8235,7 +8235,7 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>文件存储</h1>
-								<p>所有上传文件（拖拽附件、语音参考等）自动进入 S3 对象存储。发给模型的图片与语音默认以 base64 内联；配置上游 S3 并打开下方开关后，改为上传并发送 URL，由模型服务器自行下载。</p>
+								<p>所有上传文件（拖拽附件、语音参考等）自动进入 S3 对象存储。发给推理模型的图片与语音输入（ASR）默认以 base64 内联；配置上游 S3 并打开下方开关后，改为上传并发送 URL。TTS 音色/参考音频不受开关影响，配置上游后始终以 URL 传递。</p>
 							</div>
 						</header>
 
@@ -8272,7 +8272,7 @@ onBeforeUnmount(() => {
 							<div class="settings-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">给模型发送 S3 URL</span>
-									<span class="settings-row-desc">默认所有图片和语音都以 base64 内联发给推理服务。开启后（需已配置有效上游 S3）改为上传到上游并发送 URL，由模型服务器自行下载——仅当推理服务能访问该 S3 地址时才开启。</span>
+									<span class="settings-row-desc">默认图片（LLM）与语音输入（ASR）音频以 base64 内联发给推理服务。开启后（需已配置有效上游 S3）改为上传到上游并发送 URL，由模型服务器自行下载——仅当推理服务能访问该 S3 地址时才开启。TTS 音色不走这个开关。</span>
 								</div>
 								<button
 									type="button"

@@ -55,10 +55,11 @@ export interface S3Config {
 	ttlDays: number;
 	maxMb: number;
 	/**
-	 * When true, media handed to inference services (LLM image payloads, voice-input audio, TTS
-	 * references, voice-library uploads) rides as an upstream S3 URL the server fetches itself.
-	 * Default false: everything travels as inline base64 instead, because many inference endpoints
-	 * cannot reach an external URL. Only takes effect when a valid upstream is configured.
+	 * When true, media handed to inference services (LLM image payloads, voice-input/ASR audio)
+	 * rides as an upstream S3 URL the server fetches itself. Default false: that media travels as
+	 * inline base64 instead, because many inference endpoints cannot reach an external URL. Only
+	 * takes effect when a valid upstream is configured. TTS voice delivery is not covered by this
+	 * switch: voice references always ride as upstream URLs when an upstream exists.
 	 */
 	modelUrls: boolean;
 	/** Remote S3 backend (e.g. the user's own rustfs); uploads go there and come back as public URLs. */

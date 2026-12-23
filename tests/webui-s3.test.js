@@ -333,10 +333,9 @@ test("TTS composes the model request itself: a local reference rides to the upst
 
 	try {
 		// upstream → mock S3; the TTS endpoint → mock TTS server; the reference is a plain local file.
-		// The URL hand-off is opt-in, so the modelUrls switch goes on for this test.
+		// Voice delivery is URL-based whenever an upstream exists — no switch needed.
 		assert.equal((await s3ConfigPost(base, bridge.token, {
 			enabled: true,
-			modelUrls: true,
 			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
 		})).status, 200);
 		const configured = await fetch(`${base}/api/tts/config?t=${bridge.token}`, {
@@ -543,10 +542,9 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
 	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
 	try {
-		// enable the store with the upstream pointed at the mock; the URL hand-off needs the switch
+		// enable the store with the upstream pointed at the mock; voice URLs need no switch
 		await s3ConfigPost(base, bridge.token, {
 			enabled: true,
-			modelUrls: true,
 			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
 		});
 		// upload a voice: raw audio bytes plus descriptive headers
@@ -582,7 +580,7 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 	}
 });
 
-test("a voice upload keeps its audio on local disk while the modelUrls switch is off", async () => {
+test("voice upload delivery stays URL-based with an upstream even when the modelUrls switch is off", async () => {
 	const { bridge, base } = bridgeBase();
 	const s3Hits = [];
 	const mockS3 = createServer((req, res) => {
@@ -596,8 +594,8 @@ test("a voice upload keeps its audio on local disk while the modelUrls switch is
 	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
 	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
 	try {
-		// upstream configured, switch off: the library locator stays a local path the bridge reads,
-		// because the synthesis server may not be able to fetch a URL
+		// upstream configured, switch off: TTS voice delivery is URL-based regardless — the
+		// modelUrls switch only governs LLM image payloads and voice-input (ASR) audio
 		assert.equal((await s3ConfigPost(base, bridge.token, {
 			enabled: true,
 			modelUrls: false,
@@ -617,8 +615,8 @@ test("a voice upload keeps its audio on local disk while the modelUrls switch is
 		const list = await added.json();
 		const mine = list.voices.find((voice) => voice.name === "本地音色");
 		assert.ok(mine, "the uploaded voice is registered");
-		assert.ok(mine.refAudio.startsWith(join(scratch, "webui", "tts-voices")), mine.refAudio);
-		assert.equal(s3Hits.length, 0, "no upstream push while the switch is off");
+		assert.match(mine.refAudio, new RegExp(`^${mockS3Base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/nife/tts-voices/voice-[0-9a-f]{12}\.wav$`), mine.refAudio);
+		assert.equal(s3Hits.length, 1, "the voice audio rode to the upstream despite the switch");
 	} finally {
 		mockS3.closeAllConnections?.();
 		await new Promise((resolve) => mockS3.close(resolve));

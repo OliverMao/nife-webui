@@ -8,9 +8,8 @@
  *   1. load + resolve the stored tts config; a missing endpoint is an error the caller maps to 409
  *   2. when the config carries no reference of its own, the active/default voice library entry supplies one
  *   3. a local reference with an enabled upstream S3 is pushed there once (fingerprint-cached) and
- *      the request carries its public URL, so the TTS server downloads it itself — but only while
- *      the `modelUrls` switch is on; by default the reference bytes reach the server through the
- *      bridge (upload or inline dialect) because many inference endpoints cannot fetch a URL
+ *      the request carries its public URL, so the TTS server downloads it itself. TTS voice delivery
+ *      is always URL-based when an upstream exists — the modelUrls switch does not gate it
  *   4. "voice"/"input-id" clone modes upload the reference to the server once and cache its id
  *   5. synthesize; a reference that expired or went stale is re-uploaded and the call retried once
  */
@@ -37,8 +36,7 @@ import { loadTtsVoices, resolveActiveVoice, resolveVoiceReference } from "./voic
  * Push a local reference to the upstream object store once and hand back a config whose reference is
  * its public URL. Fingerprint-cached: an unchanged file reuses the URL, an edited one re-uploads with
  * a fresh `?v=` tag (the CDN staleness guard). A no-op unless the mode is "auto", the reference is a
- * local path, and an upstream is configured; callers pass a null upstream unless the `modelUrls`
- * switch is on.
+ * local path, and an upstream is configured.
  */
 export async function stageReferenceForUpstream(
 	upstream: S3UpstreamConfig | null,
@@ -74,7 +72,7 @@ export interface SynthesisResult extends SynthesizedAudio {
 }
 
 export interface SynthesizeOptions {
-	/** The S3 store config; a local reference is staged to an upstream there only while `modelUrls` is on. */
+	/** The S3 store config; a local reference is staged to its upstream there when one is set. */
 	s3Config?: S3Config | null;
 	/** Per-call overrides applied on top of the stored config; the bridge endpoint passes none. */
 	format?: string;
@@ -119,9 +117,9 @@ export async function synthesizeSpeech(text: string, options: SynthesizeOptions 
 	// Voice library: when the config carries no reference of its own, the active/default voice supplies one.
 	const voiceRef = randomVoice ? null : resolveVoiceReference(voices, config.referenceAudio);
 	if (voiceRef) config = { ...config, referenceAudio: voiceRef.refAudio, referenceText: voiceRef.refText };
-	// Auto-composed cloning: a local reference with an active upstream S3 is pushed there once —
-	// only while the modelUrls switch is on, so the default keeps the bytes inside the request.
-	const upstream = options.s3Config?.enabled && options.s3Config.modelUrls ? resolveUpstream(options.s3Config) : null;
+	// Auto-composed cloning: a local reference with an active upstream S3 is pushed there once.
+	// TTS voice references always ride as URLs when an upstream exists; modelUrls does not gate this.
+	const upstream = options.s3Config?.enabled ? resolveUpstream(options.s3Config) : null;
 	config = await stageReferenceForUpstream(upstream, config, stored);
 	// Voice cloning: get the reference to the server once and cache its id in models.json.
 	const cloneMode = await effectiveCloneMode(config);

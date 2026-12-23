@@ -4684,15 +4684,15 @@ async function authorized(b: Bridge, req: IncomingMessage, url: URL): Promise<bo
 const VOICE_AUDIO_DIR = join(dirname(getAgentDir()), "webui", "tts-voices");
 
 /**
- * Store the audio for a new voice and return the locator synthesis should use: a persistent local
- * path the bridge reads by default; the upstream S3 public URL only while the `modelUrls` switch
- * is on (the TTS server then downloads it directly). The key is generated, never taken from the
- * upload name.
+ * Store the audio for a new voice and return the locator synthesis should use: the upstream S3
+ * public URL when one is configured (the TTS server downloads it directly — voice delivery is
+ * always URL-based and the modelUrls switch does not gate it), else a persistent local path the
+ * bridge reads. The key is generated, never taken from the upload name.
  */
 async function uploadVoiceAudio(b: Bridge, bytes: Buffer, filename: string): Promise<string> {
 	const extension = extname(filename.split("?")[0]).toLowerCase();
 	const key = `voice-${randomBytes(6).toString("hex")}${/^\.[a-z0-9]{1,5}$/.test(extension) ? extension : ".wav"}`;
-	const upstream = b.s3Config.enabled && b.s3Config.modelUrls ? resolveUpstream(b.s3Config) : null;
+	const upstream = b.s3Config.enabled ? resolveUpstream(b.s3Config) : null;
 	if (upstream) return putObjectToUpstream(upstream, `tts-voices/${key}`, bytes);
 	await mkdir(VOICE_AUDIO_DIR, { recursive: true });
 	const path = join(VOICE_AUDIO_DIR, key);

@@ -188,12 +188,13 @@ automatically and streams it chunk by chunk (the bridge reassembles the PCM into
 `referenceMode`, which picks how the reference reaches the server:
 
 - `auto` (default) — an `http(s)` locator goes out as `url` (the TTS server downloads it itself);
-  a **local** locator with an active upstream S3 store is pushed there automatically first, but
-  only while the `modelUrls` switch is on (the
+  a **local** locator with an active upstream S3 store is pushed there automatically first (the
   upload is fingerprint-cached under `tts-ref/` and the URL carries a `?v=` tag against CDN
   staleness), so the request rides as `url` too — the bridge composes the whole thing and nobody
-  wires URLs by hand; otherwise probe `GET /v1/audio/voices` once per origin: a vLLM-Omni answer
-  selects the `voice` flow, anything else keeps the legacy `input-id` flow.
+  wires URLs by hand; TTS voice delivery is always URL-based when an upstream exists and the
+  `modelUrls` switch does not gate it. Without an upstream, probe `GET /v1/audio/voices` once per
+  origin: a vLLM-Omni answer selects the `voice` flow, anything else keeps the legacy `input-id`
+  flow.
 - `url` — the reference is already a URL the TTS server can fetch (e.g. one from the bridge's S3
   file store, below): it rides as `ref_audio` unchanged, plus `ref_text`. Requires an `http(s)`
   `referenceAudio`; nothing is downloaded or uploaded through the bridge.
@@ -246,8 +247,7 @@ API (the bridge is authenticated like every `/api` route):
 ```
 GET    /api/tts/voices            list (active / random / defaultId / resolvedId / voices)
 POST   /api/tts/voices            add — multipart/octet-stream uploads the audio (to the S3 upstream
-                                  only when the modelUrls switch is on and an upstream is
-                                  configured, else a persistent local path under
+                                  when one is configured, else a persistent local path under
                                   ~/.nife/webui/tts-voices); JSON {name,refAudio,refText,isDefault}
                                   registers an existing locator. Headers x-file-name / x-voice-name /
                                   x-ref-text / x-voice-default / x-voice-active for the upload form.
@@ -255,25 +255,26 @@ POST   /api/tts/voices/select     {active?, random?, default?} — pick the voic
 DELETE /api/tts/voices?id=<id>    remove a voice
 ```
 
-Voice audio uploaded while an S3 upstream is configured **and the `modelUrls` switch is on** becomes
-a public URL the TTS server downloads directly (url mode); by default the audio stays on a local
-path the bridge reads. Uploaded voice audio is
-kept outside the TTL-pruned S3 store, so library voices are not swept.
+Voice audio uploaded while an S3 upstream is configured becomes a public URL the TTS server
+downloads directly (url mode) — voice delivery is always URL-based when an upstream exists, and the
+`modelUrls` switch does not gate it; without an upstream the audio stays on a local path the bridge
+reads. Uploaded voice audio is kept outside the TTL-pruned S3 store, so library voices are not swept.
 
 ## S3 file store
 
 The object store is **always on** (`extensions/files/s3.ts`); there is no user-facing enable switch
 and legacy `enabled: false` records are ignored. Media handed to inference services — images in
-prompts and provider payloads, voice-input audio, TTS references — travels as **inline base64 by
-default**, because many inference endpoints cannot fetch an external URL. The opt-in `modelUrls`
-switch (Settings → 文件存储, `s3.modelUrls` in `webui.json`, default off) flips that: pasted/dropped
+prompts and provider payloads, voice-input (ASR) audio — travels as **inline base64 by default**,
+because many inference endpoints cannot fetch an external URL. The opt-in `modelUrls` switch
+(Settings → 文件存储, `s3.modelUrls` in `webui.json`, default off) flips that: pasted/dropped
 images are then resized in the browser, uploaded as bytes to `POST /api/upload`, and the prompt
 carries only the returned key/url; a `before_provider_request` hook rewrites
 OpenAI/Anthropic/Mistral image payloads to the upstream URL before the model request leaves the
-bridge (Google inlineData and Bedrock bytes stay inline); voice-input WAVs and TTS references ride
-as upstream URLs too. Without the switch — or without a valid upstream S3 (or when an upload to it
-fails) — everything falls back to inline base64; the built-in local URL is never handed to the
-model because remote providers cannot fetch `127.0.0.1`.
+bridge (Google inlineData and Bedrock bytes stay inline); voice-input WAVs ride as upstream URLs
+too. Without the switch — or without a valid upstream S3 (or when an upload to it fails) — that
+media falls back to inline base64; the built-in local URL is never handed to the model because
+remote providers cannot fetch `127.0.0.1`. **TTS voices are the exception**: voice-library and
+reference audio always ride as upstream URLs when an upstream exists, switch or no switch.
 
 ```
 PUT    /{bucket}            CreateBucket          DELETE /{bucket}/{key}   DeleteObject
@@ -291,8 +292,9 @@ and persists one. Env overrides stay per-call: `NIFE_WEBUI_S3_ACCESS_KEY` /
 **Upstream S3** (optional): point the store at your own S3 service (rustfs/MinIO/…) and uploads are
 pushed there with a signed PUT (path-style, SigV4) instead of staying local-only. The page then gets
 the upstream's public URL — `公网 Base URL` + `/` + key (defaults to
-`endpoint/bucket`) — which any machine can download, no tunnel involved; handing those URLs to
-models is what the `modelUrls` switch above is for. The local copy still lands
+`endpoint/bucket`) — which any machine can download, no tunnel involved. TTS voice references always
+use those URLs when an upstream exists; handing model-bound images/ASR audio URLs is what the
+`modelUrls` switch above is for. The local copy still lands
 in the `uploads` bucket (the agent reads drops by path), and a remote hiccup falls back to the
 bridge's own URL. Configure it on the 文件存储 page (上游 S3 section) or in `webui.json`:
 
