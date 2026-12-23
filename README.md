@@ -143,9 +143,10 @@ to the bridge while speaking, and transcribed text is written at the caret in th
 `partial` text replaces itself in place, `final` utterances are committed with CJK-aware spacing.
 Sending while listening keeps whatever text is visible and stops the microphone first.
 
-The endpoint comes from the hub's `models.json` `asr` section (pulled by the **同步** page) or is
-written directly to `~/.nife/webui/asr.json` on the bridge (key included, never in browser
-`localStorage`); env vars override it: `NIFE_WEBUI_ASR_URL`, `NIFE_WEBUI_ASR_PROTOCOL` (`auto`,
+The endpoint comes from the `asr` section of `~/.nife/agent/models.json` (pulled by the **同步**
+page, or written directly to that section — key included, never in browser `localStorage`; the
+legacy `~/.nife/webui/asr.json` is adopted into models.json on first use and removed); env vars
+override it: `NIFE_WEBUI_ASR_URL`, `NIFE_WEBUI_ASR_PROTOCOL` (`auto`,
 `ws`, `realtime`, `whisper`), `NIFE_WEBUI_ASR_KEY` (or `NIFE_WEBUI_ASR_API_KEY`),
 `NIFE_WEBUI_ASR_MODEL`, `NIFE_WEBUI_ASR_LANGUAGE`. Three streaming shapes are supported:
 
@@ -177,7 +178,8 @@ SSE stream of `ready`/`partial`/`final`/`error`/`done`, `POST /api/asr/stop` dra
 and `POST /api/asr/cancel` drops it. `POST /api/asr/test` opens the configured endpoint (or posts a
 second of silence to a Whisper endpoint) to tell a wrong key from a dead port.
 
-**Text-to-speech** works the same way (hub `models.json` `tts` section, or `~/.nife/webui/tts.json`):
+**Text-to-speech** works the same way (the `tts` section of that same `models.json`, written directly
+or pulled by the **同步** page; the legacy `~/.nife/webui/tts.json` is adopted into it on first use):
 the endpoint is the standard OpenAI-compatible `POST /v1/audio/speech` (`{model,input,voice,response_format,speed}` → audio
 bytes), proxied by the bridge at `POST /api/tts` so the key never reaches the page. A base URL (`http://host:8081`, `http://host:8081/v1`, or
 `https://api.openai.com/v1`) or the full `/v1/audio/speech` URL both work; it is also what recent
@@ -786,12 +788,14 @@ The **同步** settings tab pulls one `models.json` from a
 password. The hub file carries every config in one place: `providers` plus the optional
 top-level sections `imageGen`, `asr` and `tts`. Fill in the hub address, account and
 password once and press **同步全部**: the form saves what was typed, then the file is
-downloaded and split back out — `providers` becomes the local catalog, the `imageGen` section
-rides along in that same `models.json`, and the `asr` / `tts` sections become
-`~/.nife/webui/asr.json` / `tts.json` (absent sections
+downloaded and written back — `providers` becomes the local catalog, and the optional
+`imageGen` / `asr` / `tts` sections all ride along in that same local `models.json`
+(nife ignores unknown top-level sections; the legacy standalone files — `image-gen.json`
+in the agent directory, `asr.json` / `tts.json` under `~/.nife/webui` — are adopted into
+it on first use and removed). Absent sections
 are left untouched, one failing section does not block the others, and only a 401
 aborts the sync so the page can ask for credentials again). Once configured the fields
-collapse to a one-line summary with a 修改 link and a per-section last-sync list, and
+collapse to a one-line summary with a 修改 link and a one-line last-sync record, and
 stay collapsed across reloads; they reopen by themselves only when the login is
 rejected (401) or the server cannot be reached. The hub address, account and password
 live on the bridge in `~/.nife/webui/modelhub.json` (0600) — the page never sees the

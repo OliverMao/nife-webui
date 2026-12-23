@@ -1,8 +1,11 @@
 /**
  * Voice input (ASR) for the browser UI.
  *
- * The bridge owns the ASR endpoint configuration (`~/.nife/webui/asr.json`), so the API key never
- * has to live in localStorage or travel through a tunnel. Three streaming shapes are supported:
+ * The bridge owns the ASR endpoint configuration, so the API key never has to live in localStorage
+ * or travel through a tunnel. The config lives in the `asr` section of models.json (the same file
+ * nife reads for its catalog; nife ignores unknown top-level sections), so the hub sync writes it
+ * together with the providers; the old standalone `~/.nife/webui/asr.json` is adopted into it on
+ * first use and removed. Three streaming shapes are supported:
  *
  *  - `ws`       A simple, generic streaming WebSocket: binary PCM16 frames go up, JSON
  *               `{type:"partial"|"final", text}` messages come down. Easy to wrap around any model.
@@ -18,7 +21,9 @@
  * (16 kHz, 24 kHz when talking to OpenAI Realtime, or whatever `/v1/realtime` asked for).
  */
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { getAgentDir } from "nife-coding-agent";
 import { updateConfig } from "../config/store.ts";
 import type { ServerResponse } from "node:http";
 
@@ -73,27 +78,98 @@ function parseProtocol(value: unknown): AsrProtocol | undefined {
 	return value === "auto" || value === "ws" || value === "realtime" || value === "whisper" ? value : undefined;
 }
 
-export async function loadAsrConfig(file: string): Promise<StoredAsrConfig> {
+export async function loadAsrConfig(): Promise<StoredAsrConfig> {
+	const root = await readModelsRoot();
+	const migrated = await adoptLegacyAsr(root);
+	if (migrated) return migrated;
+	return storedAsrConfig(root);
+}
+
+/** The config lives in models.json now; both paths resolve per call so tests can redirect them. */
+function modelsFile(): string {
+	return join(getAgentDir(), "models.json");
+}
+
+function legacyFile(): string {
+	return join(dirname(getAgentDir()), "webui", "asr.json");
+}
+
+async function readModelsRoot(): Promise<Record<string, unknown>> {
+	let raw: string;
 	try {
-		const raw = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
-		return {
-			url: textValue(raw.url),
-			protocol: parseProtocol(raw.protocol) ?? "auto",
-			apiKey: textValue(raw.apiKey, 4000),
-			model: textValue(raw.model, 200),
-			language: textValue(raw.language, 32),
-		};
+		raw = await readFile(modelsFile(), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw error;
+	}
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+		return parsed as Record<string, unknown>;
 	} catch {
-		return { ...DEFAULT_CONFIG };
+		throw new Error("无法读取 models.json，请检查文件格式。原文件已保留。");
 	}
 }
 
-export function saveAsrConfig(file: string, input: Record<string, unknown>): Promise<StoredAsrConfig> {
-	return updateConfig(file, loadAsrConfig, current => mergeAsrConfig(current, input));
+/** The stored asr section, normalized with the same lenient rules the old file load used. */
+function storedAsrConfig(root: Record<string, unknown>): StoredAsrConfig {
+	const value = root.asr as Record<string, unknown> | undefined;
+	if (value === undefined) return { ...DEFAULT_CONFIG };
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("models.json 的 asr 节必须是对象");
+	return {
+		url: textValue(value.url),
+		protocol: parseProtocol(value.protocol) ?? "auto",
+		apiKey: textValue(value.apiKey, 4000),
+		model: textValue(value.model, 200),
+		language: textValue(value.language, 32),
+	};
 }
 
-/** Replace the whole config (hub sync): validate and normalize from scratch. */
-function normalizeAsrConfig(input: Record<string, unknown>): StoredAsrConfig {
+/** Put the asr section into models.json, keeping the file valid for nife when it was empty. */
+async function writeAsrSection(value: StoredAsrConfig): Promise<void> {
+	await updateConfig(modelsFile(), readModelsRoot, (current) => {
+		if (current.asr !== undefined) return current;
+		return { providers: {}, ...current, asr: value };
+	});
+}
+
+/**
+ * One-time adoption of the old standalone asr.json: when models.json has no asr section yet,
+ * its content moves in and the legacy file is removed.
+ */
+async function adoptLegacyAsr(root: Record<string, unknown>): Promise<StoredAsrConfig | null> {
+	if (root.asr !== undefined) return null;
+	const legacy = legacyFile();
+	let raw: string;
+	try {
+		raw = await readFile(legacy, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new Error("无法解析旧的 asr.json，未迁移。原文件已保留。");
+	}
+	const normalized = storedAsrConfig({ asr: (parsed ?? {}) as Record<string, unknown> });
+	await writeAsrSection(normalized);
+	await rm(legacy, { force: true });
+	return normalized;
+}
+
+export async function saveAsrConfig(input: Record<string, unknown>): Promise<StoredAsrConfig> {
+	const root = await updateConfig(modelsFile(), readModelsRoot, (current) => ({
+		providers: {},
+		...current,
+		asr: mergeAsrConfig(storedAsrConfig(current), input),
+	}));
+	return root.asr as StoredAsrConfig;
+}
+
+/** Validate and normalize a whole config (hub sync payload) from scratch. */
+export function normalizeAsrConfig(input: Record<string, unknown>): StoredAsrConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("ASR config must be a JSON object");
 	const url = textValue(input.url);
 	if (url && !/^(?:wss?|https?):\/\//i.test(url)) {
@@ -108,10 +184,6 @@ function normalizeAsrConfig(input: Record<string, unknown>): StoredAsrConfig {
 		model: textValue(input.model, 200),
 		language: textValue(input.language, 32),
 	};
-}
-
-export function replaceAsrConfig(file: string, input: Record<string, unknown>): Promise<StoredAsrConfig> {
-	return updateConfig(file, loadAsrConfig, () => normalizeAsrConfig(input));
 }
 
 function mergeAsrConfig(current: StoredAsrConfig, input: Record<string, unknown>): StoredAsrConfig {

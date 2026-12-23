@@ -63,18 +63,18 @@ import { installAgentTurns } from "./voice/agent-turn.ts";
 import {
 	createAsrSession,
 	loadAsrConfig,
+	normalizeAsrConfig,
 	publicAsrConfig,
 	resolveAsrConfig,
-	replaceAsrConfig,
 	saveAsrConfig,
 	testAsrConfig,
 	type AsrSession,
 } from "./voice/asr.ts";
 import {
 	loadTtsConfig,
+	normalizeTtsConfig,
 	publicTtsConfig,
 	resolveTtsConfig,
-	replaceTtsConfig,
 	saveTtsConfig,
 	synthesizeTts,
 	uploadTtsReference,
@@ -204,10 +204,6 @@ const AGENT_SESSION_DIR = join(WEBUI_DATA_DIR, "agent");
 /** Parsed prose rows live here, never in the process heap; source mtime/size validates each file. */
 const SEARCH_CACHE_DIR = join(WEBUI_DATA_DIR, "search-cache");
 const PINS_FILE = join(WEBUI_DATA_DIR, "pins.json");
-/** Voice input (ASR) endpoint config lives beside pins.json, not in browser localStorage. */
-const ASR_CONFIG_FILE = join(WEBUI_DATA_DIR, "asr.json");
-/** TTS endpoint config (OpenAI-compatible /v1/audio/speech). */
-const TTS_CONFIG_FILE = join(WEBUI_DATA_DIR, "tts.json");
 /** Remote models.json hub (nife-modelhub): address, account and password, bridge-side only. */
 const MODELHUB_CONFIG_FILE = join(WEBUI_DATA_DIR, "modelhub.json");
 const SEARCH_CACHE_VERSION = 1;
@@ -4965,7 +4961,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	// and the transcript events. Audio chunks are raw PCM16 mono at the sample rate /api/asr/start
 	// returned, and events arrive over SSE on /api/asr/events.
 	if (req.method === "GET" && path === "/api/asr/config") {
-		const stored = await loadAsrConfig(ASR_CONFIG_FILE);
+		const stored = await loadAsrConfig();
 		return send(res, 200, JSON.stringify(publicAsrConfig(stored)), "application/json");
 	}
 
@@ -4978,7 +4974,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, message === "body too large" ? 413 : 400, message);
 		}
 		try {
-			const saved = await saveAsrConfig(ASR_CONFIG_FILE, body);
+			const saved = await saveAsrConfig(body);
 			return send(res, 200, JSON.stringify(publicAsrConfig(saved)), "application/json");
 		} catch (error) {
 			return send(res, 400, error instanceof Error ? error.message : "could not save ASR settings");
@@ -4986,7 +4982,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	}
 
 	if (req.method === "POST" && path === "/api/asr/test") {
-		const stored = await loadAsrConfig(ASR_CONFIG_FILE);
+		const stored = await loadAsrConfig();
 		const result = await testAsrConfig(resolveAsrConfig(stored));
 		return send(res, result.ok ? 200 : 502, JSON.stringify(result), "application/json");
 	}
@@ -4998,7 +4994,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		} catch {
 			// no options is fine
 		}
-		const stored = await loadAsrConfig(ASR_CONFIG_FILE);
+		const stored = await loadAsrConfig();
 		const config = resolveAsrConfig(stored);
 		if (!config.url) return send(res, 409, "ASR endpoint is not configured (Settings → Voice)");
 		const language = typeof body.language === "string" ? body.language.trim() : "";
@@ -5060,7 +5056,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	// Text-to-speech: standard OpenAI-compatible /v1/audio/speech proxy. The bridge keeps the key
 	// and returns raw audio bytes for the page to play.
 	if (req.method === "GET" && path === "/api/tts/config") {
-		const stored = await loadTtsConfig(TTS_CONFIG_FILE);
+		const stored = await loadTtsConfig();
 		return send(res, 200, JSON.stringify(publicTtsConfig(stored)), "application/json");
 	}
 
@@ -5073,7 +5069,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, message === "body too large" ? 413 : 400, message);
 		}
 		try {
-			const saved = await saveTtsConfig(TTS_CONFIG_FILE, body);
+			const saved = await saveTtsConfig(body);
 			return send(res, 200, JSON.stringify(publicTtsConfig(saved)), "application/json");
 		} catch (error) {
 			return send(res, 400, error instanceof Error ? error.message : "could not save TTS settings");
@@ -5090,16 +5086,16 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		const input = typeof body.text === "string" ? body.text : "";
 		if (!input.trim()) return send(res, 400, "text is empty");
-		let stored = await loadTtsConfig(TTS_CONFIG_FILE);
+		let stored = await loadTtsConfig();
 		let config = resolveTtsConfig(stored);
 		if (!config.url) return send(res, 409, "TTS endpoint is not configured (Settings → Voice)");
 		try {
-			// Voice cloning: upload the reference audio once and cache the returned input_id in tts.json.
+			// Voice cloning: upload the reference audio once and cache the returned input_id in models.json.
 			if (config.referenceAudio && !config.referenceInputId) {
 				const uploaded = await uploadTtsReference(config);
 				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
 				if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
-					stored = await saveTtsConfig(TTS_CONFIG_FILE, {
+					stored = await saveTtsConfig({
 						referenceInputId: uploaded.id,
 						referenceExpiresAt: uploaded.expiresAt,
 					}, config).catch(() => stored);
@@ -5116,7 +5112,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				const uploaded = await uploadTtsReference(config);
 				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
 				if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
-					stored = await saveTtsConfig(TTS_CONFIG_FILE, {
+					stored = await saveTtsConfig({
 						referenceInputId: uploaded.id,
 						referenceExpiresAt: uploaded.expiresAt,
 					}, config).catch(() => stored);
@@ -5297,11 +5293,11 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 	}
 
-	// One sync fetches the hub's single models.json: `providers` becomes the local catalog
-	// and the optional `imageGen` section rides along inside the same local models.json
-	// (nife ignores unknown top-level sections); `asr` / `tts` become the local webui
-	// config files. Sections absent from the hub file are left untouched; one failing
-	// section does not block the others.
+	// One sync fetches the hub's single models.json: `providers` becomes the local catalog and
+	// the optional `imageGen` / `asr` / `tts` sections all ride along inside that same local
+	// models.json (nife ignores unknown top-level sections). The legacy standalone voice files
+	// are adopted into it by the voice modules on first use. Sections absent from the hub file
+	// are left untouched; one failing section does not block the others.
 	if (req.method === "POST" && (path === "/api/modelhub/sync" || path === "/api/modelhub/pull")) {
 		const config = resolveModelhubConfig(await loadModelhubConfig(MODELHUB_CONFIG_FILE));
 		if (!config.url || !config.username || !config.password) {
@@ -5342,15 +5338,30 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const results: Record<string, unknown>[] = [];
 		const applied: { doc: string; version: number | null; sha256: string }[] = [];
 		const { root: localRoot, content, error: loadError } = await readModelsJson();
+		// The voice sections ride along in the same models.json write now. A section that fails
+		// validation is reported on its own and does not block the rest of the file.
+		const carried: Record<string, unknown> = {};
+		const sectionErrors: Record<string, string> = {};
+		for (const [key, normalize] of [["asr", normalizeAsrConfig], ["tts", normalizeTtsConfig]] as const) {
+			const value = remoteRecord[key];
+			if (value === undefined) continue;
+			try {
+				carried[key] = normalize(value as Record<string, unknown>);
+			} catch (error) {
+				sectionErrors[key] = error instanceof Error ? error.message : String(error);
+			}
+		}
 		let modelsOk = false;
 		if (loadError) {
 			results.push({ doc: "models", status: "failed", error: `本地 models.json 无法读取，未覆盖：${loadError}` });
 		} else {
 			try {
 				// Keep any local top-level sections (imageGen stays when the hub has none),
-				// replace providers, and let a hub imageGen section ride along in the same write.
+				// replace providers, and let the hub's imageGen/asr/tts sections ride along in
+				// the same write.
 				const nextRoot: ModelsRoot = { ...(localRoot ?? {}), providers: remoteRecord.providers as ModelsRoot["providers"] };
 				if (remoteRecord.imageGen !== undefined) nextRoot.imageGen = remoteRecord.imageGen;
+				Object.assign(nextRoot, carried);
 				const backup = await backupModelsJson();
 				const failure = await saveCatalog(b, nextRoot, content, "");
 				if (failure) {
@@ -5368,33 +5379,21 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				results.push({ doc: "models", status: "failed", error: saveError instanceof Error ? saveError.message : String(saveError) });
 			}
 		}
-		if (remoteRecord.imageGen === undefined) {
-			results.push({ doc: "image-gen", status: "skipped", error: "服务器的 models.json 里没有 imageGen 节" });
-		} else if (modelsOk) {
-			applied.push({ doc: "image-gen", version, sha256 });
-			results.push({ doc: "image-gen", status: "synced", version, sha256 });
-		} else {
-			results.push({ doc: "image-gen", status: "failed", error: "本地 models.json 未更新，imageGen 未写入" });
-		}
-		const sections: { doc: string; key: string; file: () => string; apply: (value: Record<string, unknown>) => Promise<unknown> }[] = [
-			{ doc: "asr", key: "asr", file: () => ASR_CONFIG_FILE, apply: (value) => replaceAsrConfig(ASR_CONFIG_FILE, value) },
-			{ doc: "tts", key: "tts", file: () => TTS_CONFIG_FILE, apply: (value) => replaceTtsConfig(TTS_CONFIG_FILE, value) },
-		];
-		for (const section of sections) {
-			const value = remoteRecord[section.key];
-			if (value === undefined) {
-				results.push({ doc: section.doc, status: "skipped", error: "服务器的 models.json 里没有这一节" });
-				continue;
+		const sectionOutcome = (doc: string, key: string, present: boolean): void => {
+			if (!present) {
+				results.push({ doc, status: "skipped", error: `服务器的 models.json 里没有 ${key} 节` });
+			} else if (sectionErrors[key]) {
+				results.push({ doc, status: "failed", error: `服务器的 ${key} 节无效：${sectionErrors[key]}` });
+			} else if (!modelsOk) {
+				results.push({ doc, status: "failed", error: `本地 models.json 未更新，${key} 未写入` });
+			} else {
+				applied.push({ doc, version, sha256 });
+				results.push({ doc, status: "synced", version, sha256 });
 			}
-			try {
-				const backup = await backupFile(section.file(), `${basename(section.file())}.bak-`);
-				await section.apply(value as Record<string, unknown>);
-				applied.push({ doc: section.doc, version, sha256 });
-				results.push({ doc: section.doc, status: "synced", version, sha256, backup: backup ? basename(backup) : null });
-			} catch (error) {
-				results.push({ doc: section.doc, status: "failed", error: error instanceof Error ? error.message : String(error) });
-			}
-		}
+		};
+		sectionOutcome("image-gen", "imageGen", remoteRecord.imageGen !== undefined);
+		sectionOutcome("asr", "asr", remoteRecord.asr !== undefined);
+		sectionOutcome("tts", "tts", remoteRecord.tts !== undefined);
 		if (applied.length > 0) {
 			await recordModelhubSync(MODELHUB_CONFIG_FILE, applied);
 			broadcast(b, { type: "state_changed", sid: requestTarget(b, url.searchParams.get("sid"))?.sid ?? "host" });

@@ -410,15 +410,9 @@ const thinkingDraft = ref(null);
 // in the page. One-time setup, then a single 同步 action saves whatever was typed and
 // pulls the catalog; credentials are only asked again when a sync is rejected (401).
 const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastSync: {}, effectiveUrl: "", fromEnv: false });
-// What one sync updates, in display order. The hub serves a single models.json; each row
-// is one section inside that file and where the section lands locally. The old layout -
-// four separate hub files - is gone, so the rows no longer name hub-side files.
-const MODELHUB_DOCS = [
-	{ doc: "models", label: "模型配置", file: "providers → models.json" },
-	{ doc: "image-gen", label: "图像生成", file: "imageGen → models.json" },
-	{ doc: "asr", label: "语音识别", file: "asr → webui/asr.json" },
-	{ doc: "tts", label: "文字转语音", file: "tts → webui/tts.json" },
-];
+// Sync result labels: one sync updates the hub's single models.json, and every section inside
+// it (providers/imageGen/asr/tts) lands in that same local models.json.
+const MODELHUB_LABELS = { models: "模型配置", "image-gen": "图像生成", asr: "语音识别", tts: "文字转语音" };
 const modelhubLoaded = ref(false);
 const modelhubBusy = ref(false);
 const modelhubError = ref("");
@@ -434,6 +428,12 @@ const modelhubFormVisible = computed(
 		!modelhubConfig.username.trim() ||
 		!(modelhubConfig.url.trim() || modelhubConfig.effectiveUrl),
 );
+// Every section comes from the one hub file, so the old per-document list collapsed to a single
+// line: the most recent section record carries the file's version and time.
+const modelhubLastSync = computed(() => {
+	const records = Object.values(modelhubConfig.lastSync ?? {});
+	return records.length ? records.reduce((best, item) => (String(item.at) > String(best.at) ? item : best)) : null;
+});
 // The model manager: the catalog as rows, with create/edit/delete backed by models.json.
 const modelManager = ref(null); // { models, providers, path, writable, warning }
 const modelManagerBusy = ref(false);
@@ -5586,7 +5586,7 @@ async function syncModelhub() {
 		const data = await response.json();
 		modelhubEditing.value = false;
 		const results = Array.isArray(data.results) ? data.results : [];
-		const labelOf = (doc) => MODELHUB_DOCS.find((item) => item.doc === doc)?.label ?? doc;
+		const labelOf = (doc) => MODELHUB_LABELS[doc] ?? doc;
 		const synced = results.filter((result) => result.status === "synced");
 		const failed = results.filter((result) => result.status === "failed");
 		if (failed.length > 0) {
@@ -8213,7 +8213,7 @@ onBeforeUnmount(() => {
 						<section class="mm-sync">
 							<h3>远程同步 · nife-modelhub</h3>
 							<p class="mm-sync-note">
-								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json，同步按节写入本地：模型与图像生成进 models.json，语音识别与合成进 webui 配置目录。
+								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json：模型、图像生成、语音识别与文字转语音全部写进本地同一个 models.json。
 							</p>
 							<p class="mm-sync-note mm-sync-note-sub">
 								每次同步前自动备份当前文件；某份配置异常或无法加载时只跳过它，本地文件保持不变。
@@ -8240,15 +8240,9 @@ onBeforeUnmount(() => {
 								</span>
 								<button type="button" class="mm-link" @click="modelhubEditing = true">修改</button>
 							</div>
-							<ul class="mm-sync-docs">
-								<li v-for="item in MODELHUB_DOCS" :key="item.doc">
-									<span class="ellipsis">{{ item.label }} <code>{{ item.file }}</code></span>
-									<span v-if="modelhubConfig.lastSync[item.doc]" class="mm-sync-doc-state">
-										v{{ modelhubConfig.lastSync[item.doc].version }} · {{ modelhubConfig.lastSync[item.doc].at }}
-									</span>
-									<span v-else class="mm-sync-doc-state">尚未同步</span>
-								</li>
-							</ul>
+							<p v-if="modelhubLastSync" class="mm-sync-note mm-sync-note-sub">
+								上次同步<span v-if="modelhubLastSync.version"> · v{{ modelhubLastSync.version }}</span> · {{ modelhubLastSync.at }}
+							</p>
 							<div class="mm-sync-actions">
 								<button type="button" class="settings-btn" :disabled="modelhubBusy" @click="syncModelhub">
 									{{ modelhubBusy ? "同步中…" : "同步全部" }}

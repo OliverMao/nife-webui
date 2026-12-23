@@ -12,15 +12,19 @@
  *
  *   reference: { input_id }, reference_text, audio_options: { x_vector_only_mode }
  *
- * Config lives in `~/.nife/webui/tts.json`; the API key stays on the bridge and never reaches the
- * page. Env vars override the saved file: NIFE_WEBUI_TTS_URL, NIFE_WEBUI_TTS_KEY (or
- * NIFE_WEBUI_TTS_API_KEY), NIFE_WEBUI_TTS_MODEL, NIFE_WEBUI_TTS_VOICE, NIFE_WEBUI_TTS_FORMAT,
- * NIFE_WEBUI_TTS_SPEED, NIFE_WEBUI_TTS_REFERENCE_AUDIO, NIFE_WEBUI_TTS_REFERENCE_TEXT.
+ * Config lives in the `tts` section of models.json (the same file nife reads for its catalog;
+ * nife ignores unknown top-level sections), so the hub sync writes it together with the providers;
+ * the old standalone `~/.nife/webui/tts.json` is adopted into it on first use and removed. The API
+ * key stays on the bridge and never reaches the page. Env vars override the saved file:
+ * NIFE_WEBUI_TTS_URL, NIFE_WEBUI_TTS_KEY (or NIFE_WEBUI_TTS_API_KEY), NIFE_WEBUI_TTS_MODEL,
+ * NIFE_WEBUI_TTS_VOICE, NIFE_WEBUI_TTS_FORMAT, NIFE_WEBUI_TTS_SPEED, NIFE_WEBUI_TTS_REFERENCE_AUDIO,
+ * NIFE_WEBUI_TTS_REFERENCE_TEXT.
  */
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import { updateConfig } from "../config/store.ts";
 import { homedir } from "node:os";
-import { extname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
+import { getAgentDir } from "nife-coding-agent";
 
 export interface StoredTtsConfig {
 	url: string;
@@ -78,35 +82,106 @@ function normalizeSpeed(value: unknown): number | undefined {
 	return Math.min(4, Math.max(0.25, Math.round(speed * 100) / 100));
 }
 
-export async function loadTtsConfig(file: string): Promise<StoredTtsConfig> {
+export async function loadTtsConfig(): Promise<StoredTtsConfig> {
+	const root = await readModelsRoot();
+	const migrated = await adoptLegacyTts(root);
+	if (migrated) return migrated;
+	return storedTtsConfig(root);
+}
+
+/** The config lives in models.json now; both paths resolve per call so tests can redirect them. */
+function modelsFile(): string {
+	return join(getAgentDir(), "models.json");
+}
+
+function legacyFile(): string {
+	return join(dirname(getAgentDir()), "webui", "tts.json");
+}
+
+async function readModelsRoot(): Promise<Record<string, unknown>> {
+	let raw: string;
 	try {
-		const raw = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>;
-		return {
-			url: textValue(raw.url),
-			apiKey: textValue(raw.apiKey, 4000),
-			// Explicit empty model/voice is kept: some local servers pick the resident model / default
-			// speaker when the field is omitted, and a fresh file still gets the OpenAI defaults.
-			model: "model" in raw ? textValue(raw.model, 200) : DEFAULT_CONFIG.model,
-			voice: "voice" in raw ? textValue(raw.voice, 200) : DEFAULT_CONFIG.voice,
-			format: normalizeFormat(raw.format) || DEFAULT_CONFIG.format,
-			speed: normalizeSpeed(raw.speed) ?? DEFAULT_CONFIG.speed,
-			referenceAudio: textValue(raw.referenceAudio, 2000),
-			referenceText: textValue(raw.referenceText, 4000),
-			xVectorOnlyMode: raw.xVectorOnlyMode !== false,
-			referenceInputId: textValue(raw.referenceInputId, 200),
-			referenceExpiresAt: textValue(raw.referenceExpiresAt, 64),
-		};
+		raw = await readFile(modelsFile(), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+		throw error;
+	}
+	try {
+		const parsed = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+		return parsed as Record<string, unknown>;
 	} catch {
-		return { ...DEFAULT_CONFIG };
+		throw new Error("无法读取 models.json，请检查文件格式。原文件已保留。");
 	}
 }
 
-export function saveTtsConfig(file: string, input: Record<string, unknown>, source?: StoredTtsConfig): Promise<StoredTtsConfig> {
-	return updateConfig(file, loadTtsConfig, current => mergeTtsConfig(current, input, source));
+/** The stored tts section, with the same field rules the old file load used. */
+function storedTtsConfig(root: Record<string, unknown>): StoredTtsConfig {
+	const value = root.tts as Record<string, unknown> | undefined;
+	if (value === undefined) return { ...DEFAULT_CONFIG };
+	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("models.json 的 tts 节必须是对象");
+	return {
+		url: textValue(value.url),
+		apiKey: textValue(value.apiKey, 4000),
+		// Explicit empty model/voice is kept: some local servers pick the resident model / default
+		// speaker when the field is omitted, and a fresh file still gets the OpenAI defaults.
+		model: "model" in value ? textValue(value.model, 200) : DEFAULT_CONFIG.model,
+		voice: "voice" in value ? textValue(value.voice, 200) : DEFAULT_CONFIG.voice,
+		format: normalizeFormat(value.format) || DEFAULT_CONFIG.format,
+		speed: normalizeSpeed(value.speed) ?? DEFAULT_CONFIG.speed,
+		referenceAudio: textValue(value.referenceAudio, 2000),
+		referenceText: textValue(value.referenceText, 4000),
+		xVectorOnlyMode: value.xVectorOnlyMode !== false,
+		referenceInputId: textValue(value.referenceInputId, 200),
+		referenceExpiresAt: textValue(value.referenceExpiresAt, 64),
+	};
 }
 
-/** Replace the whole config (hub sync): validate and normalize from scratch. */
-function normalizeTtsConfig(input: Record<string, unknown>): StoredTtsConfig {
+/** Put the tts section into models.json, keeping the file valid for nife when it was empty. */
+async function writeTtsSection(value: StoredTtsConfig): Promise<void> {
+	await updateConfig(modelsFile(), readModelsRoot, (current) => {
+		if (current.tts !== undefined) return current;
+		return { providers: {}, ...current, tts: value };
+	});
+}
+
+/**
+ * One-time adoption of the old standalone tts.json: when models.json has no tts section yet,
+ * its content moves in and the legacy file is removed.
+ */
+async function adoptLegacyTts(root: Record<string, unknown>): Promise<StoredTtsConfig | null> {
+	if (root.tts !== undefined) return null;
+	const legacy = legacyFile();
+	let raw: string;
+	try {
+		raw = await readFile(legacy, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+		throw error;
+	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new Error("无法解析旧的 tts.json，未迁移。原文件已保留。");
+	}
+	const normalized = storedTtsConfig({ tts: (parsed ?? {}) as Record<string, unknown> });
+	await writeTtsSection(normalized);
+	await rm(legacy, { force: true });
+	return normalized;
+}
+
+export async function saveTtsConfig(input: Record<string, unknown>, source?: StoredTtsConfig): Promise<StoredTtsConfig> {
+	const root = await updateConfig(modelsFile(), readModelsRoot, (current) => ({
+		providers: {},
+		...current,
+		tts: mergeTtsConfig(storedTtsConfig(current), input, source),
+	}));
+	return root.tts as StoredTtsConfig;
+}
+
+/** Validate and normalize a whole config (hub sync payload) from scratch. */
+export function normalizeTtsConfig(input: Record<string, unknown>): StoredTtsConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("TTS config must be a JSON object");
 	const url = textValue(input.url);
 	if (url && !/^https?:\/\//i.test(url)) throw new Error("endpoint must start with http:// or https://");
@@ -127,10 +202,6 @@ function normalizeTtsConfig(input: Record<string, unknown>): StoredTtsConfig {
 		referenceInputId: textValue(input.referenceInputId, 200),
 		referenceExpiresAt: textValue(input.referenceExpiresAt, 64),
 	};
-}
-
-export function replaceTtsConfig(file: string, input: Record<string, unknown>): Promise<StoredTtsConfig> {
-	return updateConfig(file, loadTtsConfig, () => normalizeTtsConfig(input));
 }
 
 function mergeTtsConfig(current: StoredTtsConfig, input: Record<string, unknown>, source?: StoredTtsConfig): StoredTtsConfig {
