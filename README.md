@@ -146,13 +146,16 @@ CJK-aware spacing. Sending while listening keeps whatever text is visible and st
 first. There is no separate ASR service to configure: the selected model reuses its provider
 `baseUrl`, API key and headers.
 
-The settings → 语音 page has an Omni model dropdown (all catalog models are listed, omni/audio
-models first; entries whose `input` lacks `audio` are marked 未声明音频). The choice lives in the
-`voiceInput` section of `~/.nife/agent/models.json` (`{ provider, model, language }`), which the hub
-sync can also carry; left empty, the bridge auto-detects a catalog model that declares `audio`
-input, falling back to the first whose id/name contains `omni`. A model whose catalog entry never
-declares audio input often sits behind a gateway that silently drops the audio part, so both the
-settings page and the reference transcription answer with a warning. Env overrides:
+The settings → 语音 page configures the Omni model two ways: a **standalone endpoint** — fill in
+`url` + API key + model id and the bridge talks to that ASR/Omni service directly, leaving the
+model catalog behind — or a **catalog pick** (provider/model dropdown; entries whose `input` lacks
+`audio` are marked 未声明音频). The record lives in the `voiceInput` section of
+`~/.nife/agent/models.json` (`{ url, apiKey, provider, model, language }`), which the hub sync can
+also carry. In catalog mode, left empty, the bridge auto-detects a catalog model that declares
+`audio` input, falling back to the first whose id/name contains `omni`. A catalog model that never
+declares audio input often sits behind a gateway that silently drops the audio part, so the
+settings page and the reference transcription answer with a warning (a standalone endpoint is a
+deliberate choice and is trusted). Env overrides: `NIFE_WEBUI_VOICE_URL`, `NIFE_WEBUI_VOICE_KEY`,
 `NIFE_WEBUI_VOICE_PROVIDER`, `NIFE_WEBUI_VOICE_MODEL`, `NIFE_WEBUI_VOICE_LANGUAGE`.
 
 Transcription calls the provider's OpenAI-compatible `POST {baseUrl}/v1/chat/completions` with

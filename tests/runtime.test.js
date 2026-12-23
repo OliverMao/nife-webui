@@ -8,6 +8,7 @@ import { ownerPid, sweepCacheTmp } from "../extensions/cache/temporary.ts";
 import {
 	VoiceSession,
 	loadVoiceInputConfig,
+	publicVoiceInputConfig,
 	resolveVoiceInputConfig,
 	saveVoiceInputConfig,
 	transcribeWavWithOmni,
@@ -162,6 +163,53 @@ test("voice input auto-detection prefers a declared-audio model over an omni-nam
 	const pinned = await resolveVoiceInputConfig({ provider: "p1", model: "OmniLite", language: "auto" });
 	assert.equal(pinned.model, "OmniLite");
 	assert.equal(pinned.declaresAudio, false);
+});
+
+test("voice input standalone mode runs on its own endpoint without the catalog", async t => {
+	const dir = await scratch(t);
+	const previous = process.env.NIFE_CODING_AGENT_DIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
+		else process.env.NIFE_CODING_AGENT_DIR = previous;
+	});
+	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
+	await mkdir(join(dir, "agent"), { recursive: true });
+	// an empty catalog: standalone mode must not need providers at all
+	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({}));
+	const saved = await saveVoiceInputConfig({
+		url: "http://asr.invalid/v1",
+		apiKey: "sk-test",
+		model: "Qwen/Qwen3-Omni",
+		language: "zh",
+	});
+	assert.equal(saved.url, "http://asr.invalid/v1");
+	assert.equal(saved.apiKey, "sk-test");
+	const resolved = await resolveVoiceInputConfig(saved);
+	assert.equal(resolved.endpoint, "http://asr.invalid/v1/chat/completions");
+	assert.equal(resolved.model, "Qwen/Qwen3-Omni");
+	assert.equal(resolved.provider, "");
+	assert.equal(resolved.apiKey, "sk-test");
+	assert.equal(resolved.headers.Authorization, "Bearer sk-test");
+	assert.equal(resolved.declaresAudio, true, "a dedicated endpoint is trusted: no declaration warning");
+	// the public config echoes the address but never the key
+	const pub = await publicVoiceInputConfig(saved);
+	assert.equal(pub.url, "http://asr.invalid/v1");
+	assert.equal(pub.hasKey, true);
+	assert.equal(pub.standalone, true);
+	assert.equal(pub.configured, true);
+	assert.equal(pub.auto, false);
+	// a blank key keeps the stored one; a missing model id is refused at resolve time
+	const kept = await saveVoiceInputConfig({ apiKey: "  " });
+	assert.equal(kept.apiKey, "sk-test");
+	const noModel = await saveVoiceInputConfig({ model: "" });
+	assert.equal(noModel.url, "http://asr.invalid/v1");
+	await assert.rejects(resolveVoiceInputConfig(noModel), /缺少模型 id/);
+	// clearing the url drops back to catalog mode (empty here: nothing is configured)
+	const catalog = await saveVoiceInputConfig({ url: "", model: "", provider: "" });
+	assert.equal(catalog.url, "");
+	const plain = await publicVoiceInputConfig(catalog);
+	assert.equal(plain.standalone, false);
+	assert.equal(plain.configured, false, "the empty catalog has no omni model to fall back to");
 });
 
 test("voice input audio rides inline base64 by default and the S3 URL only with the modelUrls switch", async t => {

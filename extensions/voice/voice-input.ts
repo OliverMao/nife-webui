@@ -23,6 +23,12 @@ import { updateConfig } from "../config/store.ts";
 import { putObjectToUpstream, putS3Bytes, resolveUpstream, UPLOADS_BUCKET, type S3Host } from "../files/s3.ts";
 
 export interface VoiceInputConfig {
+	/** Standalone OpenAI-compatible base URL (e.g. http://asr-host:8000/v1). When set, the model
+	 * runs on this endpoint with its own key — no models.json provider catalog involved. Empty
+	 * keeps the catalog behavior: provider/model below name a catalog entry. */
+	url: string;
+	/** API key for the standalone endpoint ($ENV_VAR supported); blank keeps the stored one. */
+	apiKey: string;
 	provider: string;
 	model: string;
 	language: string;
@@ -46,7 +52,7 @@ export type VoiceInputEvent =
 	| { type: "error"; message: string }
 	| { type: "done" };
 
-export const DEFAULT_VOICE_INPUT_CONFIG: VoiceInputConfig = { provider: "", model: "", language: "auto" };
+export const DEFAULT_VOICE_INPUT_CONFIG: VoiceInputConfig = { url: "", apiKey: "", provider: "", model: "", language: "auto" };
 
 const SSE_HEADERS = {
 	"content-type": "text/event-stream; charset=utf-8",
@@ -85,6 +91,8 @@ function storedConfig(root: Record<string, any>): VoiceInputConfig {
 	if (value === undefined) return { ...DEFAULT_VOICE_INPUT_CONFIG };
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("models.json 的 voiceInput 节必须是对象");
 	return {
+		url: text(value.url, 500),
+		apiKey: text(value.apiKey, 500),
 		provider: text(value.provider, 100),
 		model: text(value.model, 200),
 		language: text(value.language, 32) || "auto",
@@ -105,16 +113,28 @@ function envValue(...names: string[]): string {
 
 function withEnv(config: VoiceInputConfig): VoiceInputConfig {
 	return {
+		url: envValue("NIFE_WEBUI_VOICE_URL") || config.url,
+		apiKey: envValue("NIFE_WEBUI_VOICE_KEY", "NIFE_WEBUI_VOICE_API_KEY") || config.apiKey,
 		provider: envValue("NIFE_WEBUI_VOICE_PROVIDER") || config.provider,
 		model: envValue("NIFE_WEBUI_VOICE_MODEL") || config.model,
 		language: envValue("NIFE_WEBUI_VOICE_LANGUAGE") || config.language || "auto",
 	};
 }
 
-/** Merge a settings update over the current record; both model fields move together. */
+/** Merge a settings update over the current record; catalog mode keeps provider+model paired. */
 function mergeConfig(current: VoiceInputConfig, input: Record<string, unknown>): VoiceInputConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("voiceInput config must be an object");
 	const next: VoiceInputConfig = { ...current };
+	if ("url" in input) {
+		if (typeof input.url !== "string") throw new Error("url must be a string");
+		next.url = input.url.trim().slice(0, 500);
+	}
+	if ("apiKey" in input) {
+		if (typeof input.apiKey !== "string") throw new Error("apiKey must be a string");
+		// the page never echoes the key back: a blank field keeps the stored one
+		const value = input.apiKey.trim().slice(0, 500);
+		if (value) next.apiKey = value;
+	}
 	if ("provider" in input) {
 		if (typeof input.provider !== "string") throw new Error("provider must be a string");
 		next.provider = input.provider.trim().slice(0, 100);
@@ -123,7 +143,8 @@ function mergeConfig(current: VoiceInputConfig, input: Record<string, unknown>):
 		if (typeof input.model !== "string") throw new Error("model must be a string");
 		next.model = input.model.trim().slice(0, 200);
 	}
-	if ((next.provider && !next.model) || (!next.provider && next.model)) {
+	// standalone mode carries a free-text model id with no provider; catalog mode needs the pair
+	if (!next.url && ((next.provider && !next.model) || (!next.provider && next.model))) {
 		throw new Error("provider and model must be chosen together");
 	}
 	if ("language" in input) {
@@ -145,10 +166,13 @@ export async function saveVoiceInputConfig(input: Record<string, unknown>): Prom
 /** Validate a whole config (hub sync payload) from scratch. */
 export function normalizeVoiceInputConfig(input: Record<string, unknown>): VoiceInputConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("voiceInput config must be a JSON object");
+	const url = text(input.url, 500);
 	const provider = text(input.provider, 100);
 	const model = text(input.model, 200);
-	if ((provider && !model) || (!provider && model)) throw new Error("voiceInput.provider and voiceInput.model must be set together");
-	return { provider, model, language: text(input.language, 32) || "auto" };
+	if (!url && ((provider && !model) || (!provider && model))) {
+		throw new Error("voiceInput.provider and voiceInput.model must be set together");
+	}
+	return { url, apiKey: text(input.apiKey, 500), provider, model, language: text(input.language, 32) || "auto" };
 }
 
 /**
@@ -197,9 +221,27 @@ function secret(value: string): string {
 	return raw;
 }
 
-/** Resolve the selected (or auto-detected) catalog model into its endpoint, key and headers. */
+/** Resolve the configured model: the standalone endpoint when a url is set, else the catalog pick. */
 export async function resolveVoiceInputConfig(stored: VoiceInputConfig): Promise<ResolvedVoiceInputConfig> {
 	const config = withEnv(stored);
+	if (config.url) {
+		// standalone: the voiceInput record itself carries endpoint + key + model id
+		const model = config.model.trim();
+		if (!model) throw new Error("语音输入已配置独立接口地址，但缺少模型 id");
+		const apiKey = secret(config.apiKey);
+		const headers: Record<string, string> = {};
+		if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+		return {
+			provider: "",
+			model,
+			language: config.language || "auto",
+			endpoint: chatCompletionsUrl(config.url),
+			apiKey,
+			headers,
+			// a dedicated ASR endpoint is a deliberate choice; there is no catalog declaration to check
+			declaresAudio: true,
+		};
+	}
 	const root = await readModelsRoot();
 	let provider = config.provider;
 	let model = config.model;
@@ -241,6 +283,7 @@ export async function resolveVoiceInputConfig(stored: VoiceInputConfig): Promise
 }
 
 export async function publicVoiceInputConfig(stored: VoiceInputConfig) {
+	const withUrl = withEnv(stored);
 	let effective: ResolvedVoiceInputConfig | null = null;
 	let error = "";
 	try {
@@ -249,12 +292,17 @@ export async function publicVoiceInputConfig(stored: VoiceInputConfig) {
 		error = caught instanceof Error ? caught.message : String(caught);
 	}
 	const configured = Boolean(effective);
+	const standalone = Boolean(withUrl.url.trim());
 	return {
+		// the endpoint address is not a secret; the key never is
+		url: withUrl.url,
+		hasKey: Boolean(secret(withUrl.apiKey)),
+		standalone,
 		provider: effective?.provider ?? stored.provider,
 		model: effective?.model ?? stored.model,
 		language: stored.language || "auto",
 		configured,
-		auto: configured && !stored.provider && !stored.model,
+		auto: configured && !standalone && !stored.provider && !stored.model,
 		effective: effective
 			? { provider: effective.provider, model: effective.model, endpoint: effective.endpoint, declaresAudio: effective.declaresAudio }
 			: null,
@@ -707,7 +755,8 @@ export async function testVoiceInputConfig(
 		const silence = Buffer.alloc(SAMPLE_RATE * 2);
 		const text = await transcribeWavWithOmni(config, wavFromPcm16(silence, SAMPLE_RATE), config.language, s3Host);
 		const elapsed = Date.now() - started;
-		return { ok: true, message: `已连接 ${config.provider}/${config.model}（${elapsed} ms）${text ? ` · ${text.slice(0, 80)}` : ""}` };
+		const label = config.provider ? `${config.provider}/${config.model}` : config.model;
+		return { ok: true, message: `已连接 ${label}（${elapsed} ms）${text ? ` · ${text.slice(0, 80)}` : ""}` };
 	} catch (error) {
 		return { ok: false, message: error instanceof Error ? error.message : "voice input model test failed" };
 	}

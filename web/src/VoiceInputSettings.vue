@@ -2,13 +2,15 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { api } from "./bridge.js";
 
-// Voice input through an Omni LLM from the models.json catalog: pick one model (or let the bridge
-// auto-detect an omni/audio model) and record with the microphone; no separate ASR endpoint/key.
+// Voice input through an Omni model, two ways: a standalone endpoint the record carries itself
+// (url + key + model id — for ASR deployments outside the model catalog), or a models.json catalog
+// pick (provider/model dropdown, auto-detect when empty). Both talk OpenAI-compatible audio input.
 
 const models = ref([]);
 const selected = ref("");
-const form = reactive({ language: "auto" });
-const status = reactive({ configured: false, auto: false, effective: null, declaresAudio: true, error: "" });
+const form = reactive({ url: "", apiKey: "", model: "", language: "auto" });
+const status = reactive({ configured: false, auto: false, standalone: false, hasKey: false, effective: null, declaresAudio: true, error: "" });
+const standalone = computed(() => form.url.trim() !== "");
 const busy = ref(false);
 const message = ref("");
 const error = ref("");
@@ -40,14 +42,26 @@ const choices = computed(() => {
 function apply(data) {
 	const provider = typeof data?.provider === "string" ? data.provider : "";
 	const model = typeof data?.model === "string" ? data.model : "";
+	form.url = typeof data?.url === "string" ? data.url : "";
+	// the key is never echoed back: a blank field keeps the stored one
+	form.apiKey = "";
+	form.model = model;
 	form.language = typeof data?.language === "string" && data.language ? data.language : "auto";
 	status.configured = data?.configured === true;
 	status.auto = data?.auto === true;
+	status.standalone = data?.standalone === true;
+	status.hasKey = data?.hasKey === true;
 	status.effective = data?.effective && typeof data.effective === "object" ? data.effective : null;
 	// only an explicit false warns: older bridges may not report the declaration at all
 	status.declaresAudio = data?.effective?.declaresAudio !== false;
 	status.error = typeof data?.error === "string" ? data.error : "";
-	selected.value = provider && model ? JSON.stringify([provider, model]) : "";
+	selected.value = !form.url.trim() && provider && model ? JSON.stringify([provider, model]) : "";
+}
+
+/** Keep the free-text model in sync with the catalog dropdown so mode switches carry the id over. */
+function syncCatalogModel() {
+	if (standalone.value) return;
+	form.model = chosen().model;
 }
 
 async function load() {
@@ -89,12 +103,27 @@ async function save() {
 	busy.value = true;
 	error.value = "";
 	message.value = "";
-	const { provider, model } = chosen();
+	const body = { url: form.url.trim(), language: form.language.trim() || "auto" };
+	if (form.apiKey.trim()) body.apiKey = form.apiKey.trim();
+	if (standalone.value) {
+		const model = form.model.trim();
+		if (!model) {
+			busy.value = false;
+			error.value = "独立接口模式下请填写模型 id";
+			return;
+		}
+		body.model = model;
+		body.provider = "";
+	} else {
+		const { provider, model } = chosen();
+		body.provider = provider;
+		body.model = model;
+	}
 	try {
 		const response = await fetch(api("voice/config"), {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ provider, model, language: form.language.trim() || "auto" }),
+			body: JSON.stringify(body),
 		});
 		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "无法保存语音输入配置");
 		apply(await response.json());
@@ -133,24 +162,34 @@ onBeforeUnmount(() => controller.abort());
 	<div class="settings-section" data-settings-label="语音输入模型">
 		<div class="settings-section-head"><h2>语音输入模型（Omni）</h2></div>
 		<p class="mm-sync-note mm-sync-note-sub">
-			麦克风录音直接交给 models.json 中配置的 Omni 模型识别，不再使用单独的 ASR 服务。模型需要支持 OpenAI 兼容的音频输入。
+			麦克风录音直接交给配置的 Omni 模型识别：填了接口地址就用该独立部署的服务（地址 + 密钥 + 模型 id，不走模型目录），留空则沿用 models.json 目录里的 provider/model。模型需要支持 OpenAI 兼容的音频输入。
 		</p>
 		<div class="settings-form-grid">
 			<label class="settings-field settings-span-2">
-				<span>模型</span>
-				<select v-model="selected" :disabled="busy">
-					<option value="">自动检测（名称含 Omni 或声明音频输入）</option>
-					<option v-for="choice in choices" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
-				</select>
+				<span>接口地址 url（独立 ASR/Omni 服务，留空则用模型目录）</span>
+				<input v-model="form.url" type="url" spellcheck="false" autocomplete="off" :disabled="busy" placeholder="http://asr-host:8000/v1" />
+			</label>
+			<label class="settings-field">
+				<span>API 密钥</span>
+				<input v-model="form.apiKey" type="password" autocomplete="new-password" :disabled="busy" :placeholder="status.hasKey ? '已保存——留空则保留' : '无需则留空'" />
 			</label>
 			<label class="settings-field">
 				<span>语言 language</span>
 				<input v-model="form.language" type="text" spellcheck="false" autocomplete="off" :disabled="busy" placeholder="auto / zh / en" />
 			</label>
+			<label class="settings-field settings-span-2">
+				<span>模型</span>
+				<input v-if="standalone" v-model="form.model" type="text" spellcheck="false" autocomplete="off" :disabled="busy" placeholder="服务端提供的模型 id，如 Qwen/Qwen3-Omni" />
+				<select v-else v-model="selected" :disabled="busy" @change="syncCatalogModel">
+					<option value="">自动检测（名称含 Omni 或声明音频输入）</option>
+					<option v-for="choice in choices" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
+				</select>
+			</label>
 		</div>
 		<p v-if="status.configured && status.effective" class="settings-form-status">
-			当前使用：<code>{{ status.effective.provider }}/{{ status.effective.model }}</code>
+			当前使用：<template v-if="status.effective.provider"><code>{{ status.effective.provider }}/</code></template><code>{{ status.effective.model }}</code>
 			<template v-if="status.auto">（自动检测）</template>
+			<template v-else-if="status.standalone">（独立接口）</template>
 			· <code>{{ status.effective.endpoint }}</code>
 		</p>
 		<p v-else-if="status.error" class="settings-form-status bad" role="alert">{{ status.error }}</p>
