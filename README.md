@@ -87,11 +87,16 @@ In the CLI session:
 The first interactive start asks for an access password once (empty skips; `/webui pass` sets one
 any time). With a password the page URL carries no credential at all, so it can be shared as-is:
 an unauthenticated visitor meets a one-field login page, and logging in once remembers the browser
-for a year (HttpOnly cookie). **设置 → 通用 → 退出登录** ends the current browser's session for
-good - other logged-in browsers stay logged in. Wrong passwords are rate-limited (5 tries, then a
-minute of waiting). Without a password the old behaviour stays: the printed link carries a random
-`?t=` token. Changing or removing the password restarts the bridge and retires every logged-in
-browser at once.
+for a year (HttpOnly cookie). Every nife window on the machine shares that one login: sessions
+live in a single file all bridges read and merge into (a login in one window never retires the
+sessions another recorded), and the cookie rides along to every port of the host - so logging in
+once carries to the other windows, and a login page that notices the session became live elsewhere
+walks itself into the app instead of asking for the password a second time. Any call that meets a
+retired session (401 - logged out elsewhere, password changed, expired) is handed back to the login
+page. **设置 → 通用 → 退出登录** ends the current browser's session for good - other logged-in
+browsers stay logged in. Wrong passwords are rate-limited (5 tries, then a minute of waiting).
+Without a password the old behaviour stays: the printed link carries a random `?t=` token.
+Changing or removing the password restarts the bridge and retires every logged-in browser at once.
 
 Several windows are usually open at once, so the tab is named after what makes it different:
 `<machine> · <project>`. The machine half is `WSL:<distro>` inside WSL, `Windows`, `macOS`,

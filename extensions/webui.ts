@@ -196,7 +196,7 @@ const WEBUI_REPO = (() => {
 const WEBUI_DIR = resolve(join(dirname(fileURLToPath(import.meta.url)), ".."));
 
 const WEBUI_DATA_DIR = join(dirname(getAgentDir()), "webui");
-/** Login sessions every bridge process shares: one small file, read on a cache miss, written on login/logout. */
+/** Login sessions every bridge process shares: one small file, read on every check, merged into on login/logout. */
 const LOGINS_FILE = join(WEBUI_DATA_DIR, "logins.json");
 const WORK_SESSION_DIR = join(WEBUI_DATA_DIR, "work");
 const CHAT_SESSION_DIR = join(WEBUI_DATA_DIR, "chat");
@@ -356,8 +356,6 @@ interface Bridge {
 	 * link-token mode, where pages carry `?t=<token>`.
 	 */
 	password?: string;
-	/** Live login sessions (id -> issued at), loaded from the shared file and kept in step with it. */
-	logins?: Map<string, number>;
 	clients: Set<ServerResponse>;
 	eventId?: number;
 	pinWrite?: Promise<void>;
@@ -3922,15 +3920,11 @@ function authCookieOf(req: IncomingMessage): string {
 	return "";
 }
 
-function loginsOf(b: Bridge): Map<string, number> {
-	if (!b.logins) b.logins = new Map();
-	return b.logins;
-}
-
 /**
  * Login sessions live in one small file every bridge process on this machine shares: a login on
- * one port carries to the others, and a logout retires the id wherever it is read. The in-memory
- * map answers the hot path; a miss falls back to the file, which is the shared truth.
+ * one port carries to the others, and a logout retires the id wherever it is read. The file is the
+ * only truth - a per-process copy goes stale the moment another bridge writes, and a stale copy is
+ * how one window's login retires another's session, or a logged-out browser stays in.
  */
 async function loadLogins(): Promise<Map<string, number>> {
 	const logins = new Map<string, number>();
@@ -3960,10 +3954,26 @@ async function saveLogins(logins: Map<string, number>): Promise<void> {
 	await rename(temporary, LOGINS_FILE);
 }
 
+/**
+ * Record a fresh session by merging into the file, never by replacing it: every bridge holds the
+ * same truth, so a login here must not retire the sessions another bridge recorded in the
+ * meantime. Read-modify-write keeps the clash window at the width of one write.
+ */
+async function recordLogin(id: string): Promise<void> {
+	const logins = await loadLogins();
+	logins.set(id, Date.now());
+	await saveLogins(logins);
+}
+
+/** Retire exactly one session from the shared file; the sessions beside it stay. */
+async function retireLogin(id: string): Promise<void> {
+	const logins = await loadLogins();
+	if (!logins.delete(id)) return;
+	await saveLogins(logins);
+}
+
 /** A password change retires every login: the shared file goes, so no old id survives anywhere. */
 async function wipeLogins(): Promise<void> {
-	const b = store.__nifeWebui;
-	if (b) b.logins = new Map();
 	await rm(LOGINS_FILE, { force: true }).catch(() => {});
 }
 
@@ -3972,10 +3982,7 @@ async function sessionValid(b: Bridge, req: IncomingMessage): Promise<boolean> {
 	if (!b.password) return false;
 	const value = authCookieOf(req);
 	if (!value) return false;
-	if (loginsOf(b).has(value)) return true;
-	// Another process may have logged (or logged out) this browser since the last read: check the file.
-	b.logins = await loadLogins();
-	return b.logins.has(value);
+	return (await loadLogins()).has(value);
 }
 
 /** Login attempts per address, so a stranger on the machine cannot grind the password forever. */
@@ -4210,6 +4217,28 @@ function loginPage(title: string): string {
 		}
 	});
 
+	// Another window may log in while this form sits open - sessions are shared machine-wide, and
+	// the cookie rides along to every port on this machine. Walk into the app as soon as this
+	// browser holds a live session, instead of making the reader type the password a second time.
+	let checking = false;
+	async function recheck() {
+		if (checking || document.hidden) return;
+		checking = true;
+		try {
+			const probe = await fetch(base + "/api/ping", { cache: "no-store" });
+			if (probe.ok && (await probe.json())?.session) location.replace(base + "/");
+		} catch {
+			// the bridge is unreachable; the form stays until the next check
+		} finally {
+			checking = false;
+		}
+	}
+	setInterval(recheck, 2000);
+	window.addEventListener("focus", recheck);
+	document.addEventListener("visibilitychange", () => {
+		if (!document.hidden) recheck();
+	});
+
 	// The AI orb from the agent stage, idling: the same painting code, without the voice-reactive
 	// energy, at the idle frame rate. Reduced motion gets the single still frame.
 	const orb = document.getElementById("orb");
@@ -4359,8 +4388,7 @@ async function login(b: Bridge, req: IncomingMessage, res: ServerResponse): Prom
 	loginFails.delete(key);
 	// A fresh random id per login: two browsers hold two sessions, and logging one out leaves the other.
 	const id = randomBytes(24).toString("hex");
-	loginsOf(b).set(id, Date.now());
-	await saveLogins(loginsOf(b));
+	await recordLogin(id);
 	res.writeHead(200, {
 		"content-type": "application/json",
 		"cache-control": "no-store",
@@ -4413,9 +4441,12 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!sameOrigin.includes(origin)) return send(res, 403, "forbidden");
 	}
 	// The two doors that must work before anyone is through: the login form itself, and a probe the
-	// page uses to tell "wrong link" from "please log in" (it names the mode, nothing else).
+	// page uses to tell "wrong link" from "please log in" (it names the mode, nothing else). The
+	// form reads `session` from the same probe: another window may have logged in while it sat
+	// open, and the gate then walks into the app instead of asking for the password a second time.
 	if (req.method === "GET" && path === "/api/ping") {
-		return send(res, 200, JSON.stringify({ auth: b.password ? "password" : "token" }), "application/json");
+		const session = b.password ? await sessionValid(b, req) : true;
+		return send(res, 200, JSON.stringify({ auth: b.password ? "password" : "token", session }), "application/json");
 	}
 	if (req.method === "POST" && path === "/api/login") {
 		return login(b, req, res);
@@ -4426,7 +4457,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	// password again on the next visit.
 	if (req.method === "POST" && path === "/api/logout") {
 		const value = authCookieOf(req);
-		if (value && loginsOf(b).delete(value)) await saveLogins(loginsOf(b));
+		if (value) await retireLogin(value);
 		res.writeHead(200, {
 			"content-type": "application/json",
 			"cache-control": "no-store",
@@ -6747,7 +6778,6 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 		port: 0,
 		token,
 		password,
-		logins: password ? await loadLogins() : undefined,
 		clients: new Set(),
 		pending: new Map(),
 		patchedUI: undefined,

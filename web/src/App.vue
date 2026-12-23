@@ -7,7 +7,7 @@ import MessageEdit from "./MessageEdit.vue";
 import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
 import ImageSettings from "./ImageSettings.vue";
-import { api, base, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
+import { api, base, passwordGate, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
 import { createConversations, observeAbort, sendHead } from "./conversations.js";
 import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
@@ -2926,24 +2926,6 @@ const transcriptEvents = new Set(["message_start", "message_update", "message_en
 let snapshotId = 0;
 let syncing;
 let firstConnection = true;
-
-/**
- * A 401 has two faces: a stale ?t= link (token mode) or a browser without the login cookie
- * (password mode). The probe names the mode; in password mode the way back is the login page at
- * the root, so send the reader there instead of leaving a dead page behind.
- */
-async function passwordGate() {
-	try {
-		const probe = await fetch(`${base}/api/ping`);
-		if (probe.ok && (await probe.json())?.auth === "password") {
-			location.replace(`${base}/`);
-			return true;
-		}
-	} catch {
-		// the bridge is unreachable: the retry loop will say so
-	}
-	return false;
-}
 
 function connect() {
 	source?.close();

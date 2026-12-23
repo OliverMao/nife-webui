@@ -4,7 +4,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks, createRequire } from "node:module";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -155,6 +155,9 @@ test("the page is a login gate, and every API call waits behind it", async () =>
 	assert.equal((await fetch(url("/api/state?sid=host"))).status, 401);
 	const ping = await (await fetch(url("/api/ping"))).json();
 	assert.equal(ping.auth, "password");
+	assert.equal(ping.session, false, "the probe must say whether this browser holds a live session");
+	// the gate re-checks the probe so a login made in another window walks it into the app
+	assert.match(html, /api\/ping/, "the gate should re-check whether the session is already live");
 });
 
 test("the password logs in once and the cookie carries it from there", async () => {
@@ -192,6 +195,36 @@ test("the password logs in once and the cookie carries it from there", async () 
 	assert.equal((await fetch(url("/api/state?sid=host"), { headers: { cookie } })).status, 401);
 	assert.equal((await fetch(url("/api/state?sid=host"), { headers: { cookie: second } })).status, 200);
 	assert.ok((await (await fetch(url("/"), { headers: { cookie } })).text()).includes(`type="password"`), "the gate should be back");
+});
+
+test("the shared login file is the only truth: logins merge, retires land at once", async () => {
+	const loginsPath = join(scratch, "webui", "logins.json");
+	const ok = await fetch(url("/api/login"), { method: "POST", body: JSON.stringify({ password: PASSWORD }) });
+	assert.equal(ok.status, 200);
+	const mine = (ok.headers.get("set-cookie") ?? "").split(";")[0].split("=")[1];
+
+	// Another bridge process records its own session in the shared file meanwhile.
+	const foreign = "f00".repeat(16);
+	const current = JSON.parse(await readFile(loginsPath, "utf8"));
+	current.sessions.push({ id: foreign, at: Date.now() });
+	await writeFile(loginsPath, JSON.stringify(current));
+
+	// This bridge logs in again: the merge must keep what the other process recorded - writing the
+	// whole in-memory map over the file is what used to retire every other window's login.
+	const again = await fetch(url("/api/login"), { method: "POST", body: JSON.stringify({ password: PASSWORD }) });
+	assert.equal(again.status, 200);
+	const ids = JSON.parse(await readFile(loginsPath, "utf8")).sessions.map((s) => s.id);
+	assert.ok(ids.includes(foreign), "a login here must not retire a session another bridge recorded");
+	assert.ok(ids.includes(mine), "and not this bridge's own earlier session either");
+
+	// A session that exists only in the file is accepted here - every bridge reads the same truth.
+	assert.equal((await fetch(url("/api/state?sid=host"), { headers: { cookie: `nife_webui=${foreign}` } })).status, 200);
+
+	// ...and one retired by another process is rejected here at once: no stale cache to revive it.
+	const pruned = JSON.parse(await readFile(loginsPath, "utf8"));
+	pruned.sessions = pruned.sessions.filter((s) => s.id !== foreign);
+	await writeFile(loginsPath, JSON.stringify(pruned));
+	assert.equal((await fetch(url("/api/state?sid=host"), { headers: { cookie: `nife_webui=${foreign}` } })).status, 401);
 });
 
 test("repeated wrong passwords lock the door for a minute", async () => {

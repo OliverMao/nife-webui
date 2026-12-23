@@ -5,6 +5,42 @@
 export const token = new URLSearchParams(location.search).get("t") ?? "";
 export const base = location.pathname.replace(/\/(?:index\.html)?$/, "");
 
+const nativeFetch = globalThis.fetch.bind(globalThis);
+
+/**
+ * A 401 has two faces: a stale ?t= link (token mode) or a browser without the login cookie
+ * (password mode). The probe names the mode; in password mode the way back is the login page at
+ * the root, so send the reader there instead of leaving a dead page behind. Token mode answers
+ * false: the caller keeps its own "stale link" message. The probe itself never goes through the
+ * wrapper below, so a failing bridge cannot turn this into a loop.
+ */
+let gateRedirecting = false;
+export async function passwordGate() {
+	if (gateRedirecting) return true;
+	try {
+		const probe = await nativeFetch(`${base}/api/ping`);
+		if (probe.ok && (await probe.json())?.auth === "password") {
+			gateRedirecting = true;
+			location.replace(`${base}/`);
+			return true;
+		}
+	} catch {
+		// the bridge is unreachable: the retry loop will say so
+	}
+	return false;
+}
+
+/**
+ * Every API answer passes through here: once the session is gone - logged out in another window,
+ * password changed, expired - the first 401 hands the reader back to the login page instead of
+ * letting clicks die on error toasts. The response still reaches its caller untouched.
+ */
+globalThis.fetch = async (...args) => {
+	const response = await nativeFetch(...args);
+	if (response.status === 401) void passwordGate();
+	return response;
+};
+
 /**
  * Session the page is looking at. "host" is the terminal's own session; anything else is a
  * background runtime the bridge keeps alive while the reader moves between conversations. Every
@@ -40,6 +76,7 @@ export function uploadFile(file, onProgress, sid) {
 			if (event.lengthComputable) onProgress(event.loaded / event.total);
 		};
 		request.onload = () => {
+			if (request.status === 401) void passwordGate();
 			if (request.status < 200 || request.status >= 300) {
 				reject(new Error((request.responseText || `upload failed (${request.status})`).slice(0, 200)));
 				return;
