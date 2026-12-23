@@ -468,6 +468,7 @@ const DEFAULT_SETTINGS = {
 	voiceBargeIn: true,
 	voiceSendDelay: 1500,
 	approvalMode: "full",
+	shortcutsEnabled: true,
 };
 function readStoredSettings() {
 	try {
@@ -479,6 +480,7 @@ function readStoredSettings() {
 		}
 		if (typeof stored.ttsEnabled !== "boolean") delete stored.ttsEnabled;
 		if (typeof stored.voiceBargeIn !== "boolean") delete stored.voiceBargeIn;
+		if (typeof stored.shortcutsEnabled !== "boolean") delete stored.shortcutsEnabled;
 		if (!Number.isFinite(Number(stored.voiceSendDelay))) delete stored.voiceSendDelay;
 		else stored.voiceSendDelay = Math.min(8000, Math.max(800, Number(stored.voiceSendDelay)));
 		return { ...DEFAULT_SETTINGS, ...stored };
@@ -513,6 +515,7 @@ const ACCENTS = [
 const settingsTabs = [
 	{ id: "general", label: "通用", group: "", icon: "gear", keywords: "appearance theme accent density font motion 外观 主题 强调色 密度 动效" },
 	{ id: "chat", label: "对话", group: "", icon: "chat", keywords: "composer send shortcut scroll stats 输入框 发送 快捷键 滚动 统计" },
+	{ id: "shortcuts", label: "快捷键", group: "", icon: "keyboard", keywords: "shortcut keybinding keyboard shift tab ctrl model thinking mode work chat 快捷键 键盘 按键 思考强度 切换模型 工作模式" },
 	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input speech microphone agent voice barge in interrupt tts read aloud behavior 语音 输入 识别 麦克风 朗读 打断 停顿 延迟" },
 	{ id: "images", label: "图像生成", group: "", icon: "image", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
@@ -543,6 +546,7 @@ const SETTINGS_INDEX = [
 	{ tab: "chat", label: "自动滚动", keywords: "auto scroll follow transcript 滚动 跟随" },
 	{ tab: "chat", label: "命令说明", keywords: "command explanations worker tool call explain narration 工具 调用 说明" },
 	{ tab: "chat", label: "用量统计", keywords: "usage stats tokens context cache hit rate price cost 用量 token 上下文 缓存 花费" },
+	{ tab: "shortcuts", label: "快捷键", keywords: "shortcut keybinding keyboard shift tab ctrl m l 快捷键 键盘 按键 思考强度 切换模型 工作模式 启用" },
 	{ tab: "voice", label: "Agent 语音", keywords: "agent voice barge in interrupt voice interruption silence delay send after pause 打断 停顿 延迟" },
 	{ tab: "images", label: "图像生成", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen 图片生成" },
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
@@ -4933,6 +4937,35 @@ async function pickMode(next) {
 	await openDestination(result.data);
 }
 
+/**
+ * Global keyboard shortcuts (listed on the 快捷键 settings page): Shift+Tab cycles the thinking
+ * level, Ctrl/Cmd+L cycles the models this session can use, Ctrl/Cmd+M toggles Work and Chat.
+ * They stand down while the page is busy elsewhere - a dialog returns earlier, the settings card,
+ * the image viewer and the search palette own their keys - and IME composition owns every key.
+ * The switch on the settings page turns all three off together.
+ */
+function shortcutsIdle() {
+	return appSettings.shortcutsEnabled && !settingsOpen.value && !viewerImage.value && !searchOpen.value;
+}
+
+function cycleThinkingLevel() {
+	const levels = thinkingLevels.value;
+	if (levels.length < 2) return showNotice("当前模型没有可切换的思考强度");
+	void onThinkingChange((thinkingValue.value + 1) % levels.length);
+}
+
+function cycleModel() {
+	const models = state.value.models ?? [];
+	if (models.length < 2) return showNotice("没有可切换的模型");
+	const current = models.findIndex(isCurrentModel);
+	void pickModel(models[(current + 1) % models.length]);
+}
+
+function toggleWorkChat() {
+	if (isAgent.value && agentCall.active) return;
+	void pickMode(isChat.value ? "work" : "chat");
+}
+
 async function pickModel(model) {
 	menu.value = null;
 	if (await post("model", { provider: model.provider, id: model.id })) await refreshMeta();
@@ -5843,6 +5876,23 @@ onMounted(async () => {
 			if (settingsOpen.value) closeSettings();
 			else void openSettings("general");
 			return;
+		}
+		if (shortcutsIdle()) {
+			if (event.key === "Tab" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+				event.preventDefault();
+				cycleThinkingLevel();
+				return;
+			}
+			if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "l") {
+				event.preventDefault();
+				cycleModel();
+				return;
+			}
+			if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "m") {
+				event.preventDefault();
+				toggleWorkChat();
+				return;
+			}
 		}
 		if (event.key !== "Escape") return;
 		if (isAgent.value && !settingsOpen.value && !dialog.value && !viewerImage.value && !searchOpen.value &&
@@ -7655,6 +7705,10 @@ onBeforeUnmount(() => {
 								<rect x="2.5" y="3" width="11" height="10" rx="1.5" />
 								<path d="M5 6l2 2-2 2M9 10h2.5" />
 							</svg>
+							<svg v-else-if="tab.icon === 'keyboard'" viewBox="0 0 16 16" aria-hidden="true" stroke-linecap="round">
+								<rect x="1.8" y="4.2" width="12.4" height="7.6" rx="1.6" />
+								<path d="M4.3 6.7h.01M6.9 6.7h.01M9.5 6.7h.01M11.9 6.7h.01M4.3 8.9h.01M6.9 8.9h.01M9.5 8.9h.01M11.9 8.9h.01M5.8 10.6h4.4" />
+							</svg>
 							<svg v-else viewBox="0 0 16 16" aria-hidden="true">
 								<circle cx="8" cy="8" r="5.5" />
 								<path d="M8 7.2v3.2M8 5.2v.2" />
@@ -7879,6 +7933,84 @@ onBeforeUnmount(() => {
 							</button>
 						</div>
 					</div>
+					</section>
+
+					<section v-else-if="settingsTab === 'shortcuts'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>快捷键</h1>
+								<p>全局键盘快捷键。弹窗、设置、图片查看与搜索面板打开时不会触发。</p>
+							</div>
+						</header>
+						<div class="settings-section" data-settings-label="快捷键">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">启用全局快捷键</span>
+									<span class="settings-row-desc">关闭后，下面三个快捷键不再响应。</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: appSettings.shortcutsEnabled }"
+									role="switch"
+									:aria-checked="appSettings.shortcutsEnabled"
+									@click="appSettings.shortcutsEnabled = !appSettings.shortcutsEnabled"
+								>
+									<span></span>
+								</button>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">切换思考强度</span>
+									<span class="settings-row-desc">在模型支持的强度间循环切换。</span>
+								</div>
+								<span class="settings-keys"><kbd>Shift</kbd>+<kbd>Tab</kbd></span>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">切换模型</span>
+									<span class="settings-row-desc">在当前会话可用的模型列表间循环切换。</span>
+								</div>
+								<span class="settings-keys"><kbd>Ctrl / ⌘</kbd>+<kbd>L</kbd></span>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">切换 Work / Chat</span>
+									<span class="settings-row-desc">在两种工作模式间切换，落地为新的空对话。</span>
+								</div>
+								<span class="settings-keys"><kbd>Ctrl / ⌘</kbd>+<kbd>M</kbd></span>
+							</div>
+						</div>
+						<div class="settings-section" data-settings-label="其他快捷键">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">搜索对话</span>
+									<span class="settings-row-desc">全文搜索当前工作区的所有项目。</span>
+								</div>
+								<span class="settings-keys"><kbd>Ctrl / ⌘</kbd>+<kbd>K</kbd></span>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">打开 / 关闭设置</span>
+									<span class="settings-row-desc">随时呼出设置面板。</span>
+								</div>
+								<span class="settings-keys"><kbd>Ctrl / ⌘</kbd>+<kbd>,</kbd></span>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">发送消息</span>
+									<span class="settings-row-desc">另一种组合用于换行，可在「对话」设置里交换。</span>
+								</div>
+								<span class="settings-keys"><kbd>Enter</kbd>或<kbd>Ctrl / ⌘ + Enter</kbd></span>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">关闭弹层 / 停止语音</span>
+									<span class="settings-row-desc">退出当前弹层、选择或语音输入。</span>
+								</div>
+								<span class="settings-keys"><kbd>Esc</kbd></span>
+							</div>
+						</div>
 					</section>
 
 					<section v-else-if="settingsTab === 'voice'" class="settings-panel">

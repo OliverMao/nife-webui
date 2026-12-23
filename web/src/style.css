@@ -6355,6 +6355,29 @@ html[data-theme="light"] .approval-command {
 	line-height: 1.45;
 }
 
+/* Key caps for the 快捷键 settings page: a row's right-hand column of <kbd> chips. */
+.settings-keys {
+	flex: 0 0 auto;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	color: var(--muted);
+	font-size: 11px;
+}
+.settings-keys kbd {
+	display: inline-block;
+	min-width: 20px;
+	padding: 2px 7px;
+	border: 1px solid var(--line);
+	border-bottom-width: 2px;
+	border-radius: 6px;
+	background: var(--surface-2);
+	color: var(--text);
+	font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+	text-align: center;
+	white-space: nowrap;
+}
+
 .settings-segmented {
 	flex: 0 0 auto;
 	display: inline-flex;

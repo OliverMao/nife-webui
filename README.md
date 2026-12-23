@@ -581,7 +581,7 @@ From the browser:
   session so the terminal switches too; models without credentials are reported, not switched
 - one **Settings** dialog holds the page's preferences. Open it from the gear in the sidebar footer,
   the gear in the topbar, the gear beside the composer stats, `Ctrl/Cmd+,`, or `Manage models` in the
-  model menu. The left rail includes `General`, `Chat`, `Voice`, `About`, and the `Workspace` tabs
+  model menu. The left rail includes `General`, `Chat`, `Shortcuts` (快捷键), `Voice`, `About`, and the `Workspace` tabs
   `Models`, `Sync` (同步) and `Devices`. Search indexes setting names, model names, provider ids and
   device names, and clicking a result switches tab and flashes the row. On narrow windows the rail
   becomes a horizontal tab row and the dialog goes full-screen.
@@ -594,7 +594,12 @@ From the browser:
   switch that appears only when the tool is registered. The switch adds `codemode` to the active
   tools of the terminal session and of every background runtime; the choice is kept for the rest of
   the nife process, so a conversation started while it was on comes up with the same tools, while
-  `settings.json` stays the terminal's own source of truth across restarts. **About**
+  `settings.json` stays the terminal's own source of truth across restarts. **Shortcuts** lists the global
+  keyboard shortcuts and their key caps, and its switch turns all of them off together: `Shift+Tab` cycles
+  the thinking level, `Ctrl/Cmd+L` cycles the models the current session can use, and `Ctrl/Cmd+M` toggles
+  Work and Chat (landing on a new empty conversation). They stand down while a dialog, the settings card,
+  the image viewer or the search palette is open, and never fire during IME composition. The page also
+  lists the existing ones (`Ctrl/Cmd+K` search, `Ctrl/Cmd+,` settings, send, `Esc`). **About**
   shows the extension version, machine identity and the agent/models/session paths from the snapshot.
 - the **Models** tab is the editor for `~/.nife/agent/models.json` (the path sits under the title and
   in the search index). A provider rail on the left, alphabetical with row counts, filters the
