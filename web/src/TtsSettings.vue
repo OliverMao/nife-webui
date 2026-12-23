@@ -642,7 +642,9 @@ onBeforeUnmount(() => {
 	align-items: center;
 	gap: 8px;
 	width: 100%;
-	padding: 7px 10px;
+	/* one fixed row height for every voice, with or without the inline buttons */
+	height: var(--control-h);
+	padding: 0 10px;
 	border: 1px solid transparent;
 	border-radius: 8px;
 	background: transparent;
@@ -671,6 +673,10 @@ onBeforeUnmount(() => {
 }
 .voice-row .settings-btn {
 	flex-shrink: 0;
+	height: 24px;
+	padding: 0 8px;
+	font-size: 11.5px;
+	border-radius: 6px;
 }
 .voice-add {
 	margin-top: 8px;
