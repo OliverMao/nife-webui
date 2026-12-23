@@ -549,16 +549,30 @@ async function createSessionFile(dir: string, cwd: string, device?: string): Pro
 	return path;
 }
 
-/** The session the selector should land on for this project: last active, recent, or a fresh one. */
-async function workspaceSessionPath(b: Bridge, workspace: Workspace, cwd: string, device?: string): Promise<string> {
+/** True when the file exists but holds no messages: a conversation nobody has typed in yet. */
+function isEmptySessionFile(path: string): boolean {
+	try {
+		const manager = SessionManager.open(path);
+		if (!manager.getHeader()) return false;
+		return !manager.getEntries().some((entry) => entry.type === "message");
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * The conversation a workspace switch lands on: a new empty one. The live terminal session is the
+ * exception - it anchors its own workspace, so switching back to it returns to the host session
+ * instead of orphaning it. A remembered session that is still empty is reused rather than
+ * replaced, so moving between workspaces back and forth does not pile up header-only files.
+ */
+async function switchDestinationPath(b: Bridge, workspace: Workspace, cwd: string, device?: string): Promise<string> {
 	const remembered = b.workspaceFiles[workspaceKey(workspace, cwd, device)];
 	const host = hostFile(b);
 	// attachSession recognizes the live terminal path even before it exists.
-	// A missing file from a former session may have been deleted intentionally.
-	if (remembered && ((host && samePath(host, remembered)) || existsSync(remembered))) return remembered;
-	const sessions = await projectSessionsForCwd(b, workspace, cwd, device);
-	const recent = sessions.find((session) => session.messageCount > 0 && (!device || session.cwd === cwd));
-	return recent?.path ?? createSessionFile(workspaceDir(b, workspace), cwd, device);
+	if (remembered && host && samePath(host, remembered)) return remembered;
+	if (remembered && existsSync(remembered) && isEmptySessionFile(remembered)) return remembered;
+	return createSessionFile(workspaceDir(b, workspace), cwd, device);
 }
 
 /** Create a header for a project and move the runtime there. */
@@ -1593,12 +1607,12 @@ async function createAttachedSession(
 }
 
 /**
- * 隐私对话 (private conversation): the same background runtime as any new Work session, but the
- * session manager keeps everything in memory. No session file is ever written, so the conversation
- * cannot be restored from disk or indexed for search. The synthetic path is a row key for
- * the sidebar and the event stream, not a file.
+ * 隐私对话 (private conversation): the same background runtime as any new Work or Chat session,
+ * but the session manager keeps everything in memory. No session file is ever written, so the
+ * conversation cannot be restored from disk or indexed for search. The synthetic path is a row key
+ * for the sidebar and the event stream, not a file.
  */
-function createPrivateSession(b: Bridge, cwd: string): AttachOutcome & { path?: string; cwd?: string; workspace?: Workspace } {
+function createPrivateSession(b: Bridge, cwd: string, workspace: Workspace): AttachOutcome & { path?: string; cwd?: string; workspace?: Workspace } {
 	// Reading and running share the same pool: a private conversation is a conversation.
 	if (b.workers.size >= MAX_ATTACHED) {
 		const victim = evictable(b);
@@ -1614,7 +1628,7 @@ function createPrivateSession(b: Bridge, cwd: string): AttachOutcome & { path?: 
 	const worker: Worker = {
 		sid: randomUUID(),
 		cwd,
-		workspace: "work",
+		workspace,
 		manager,
 		path: `private:${manager.getSessionId()}`,
 		private: true,
@@ -1631,7 +1645,7 @@ function createPrivateSession(b: Bridge, cwd: string): AttachOutcome & { path?: 
 	void ensureWorkerSession(b, worker).then((opened) => {
 		if (opened.ok) broadcast(b, { type: "state_changed", sid: worker.sid });
 	});
-	return { ok: true, sid: worker.sid, path: worker.path, cwd, workspace: "work" };
+	return { ok: true, sid: worker.sid, path: worker.path, cwd, workspace };
 }
 
 /**
@@ -5669,7 +5683,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// Chat has no device tools. Never reinterpret a device directory as a local directory.
 		const cwd = device && mode === "chat" ? b.ctx.cwd : targetCwd(b, viewed);
 		const nextDevice = mode === "chat" ? undefined : device;
-		const sessionPath = await workspaceSessionPath(b, mode, cwd, nextDevice);
+		const sessionPath = await switchDestinationPath(b, mode, cwd, nextDevice);
 		const outcome = attachSession(b, sessionPath);
 		if (!outcome.ok) return send(res, 409, outcome.message);
 		b.workspaceFiles[workspaceKey(mode, cwd, nextDevice)] = sessionPath;
@@ -5833,11 +5847,11 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		if (!viewed) return send(res, 404, "unknown session");
 		const mode: Workspace = parseWorkspace(body.mode) ?? targetWorkspace(b, viewed);
 		const device = typeof body.host === "string" ? body.host.trim() : "";
-		// 隐私模式: a Work conversation that is never written to disk. Chat, Agent and device
+		// 隐私模式: a Work or Chat conversation that is never written to disk. Agent and device
 		// conversations keep their usual recorded behaviour, so the request says so instead of
 		// silently downgrading to a session that would be saved.
 		const wantsPrivate = body.private === true;
-		if (wantsPrivate && mode !== "work") return send(res, 400, "隐私模式仅支持 Work 模式");
+		if (wantsPrivate && mode !== "work" && mode !== "chat") return send(res, 400, "隐私模式仅支持 Work / Chat 模式");
 		if (wantsPrivate && device) return send(res, 400, "隐私模式暂不支持设备上的对话");
 		let cwd: string;
 		let remoteDevice: string | undefined;
@@ -5868,7 +5882,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		if (wantsPrivate) {
 			// Nothing lands on disk: the runtime holds the whole conversation in memory.
-			const outcome = createPrivateSession(b, cwd);
+			const outcome = createPrivateSession(b, cwd, mode);
 			if (!outcome.ok) return send(res, 409, outcome.message);
 			return send(
 				res,

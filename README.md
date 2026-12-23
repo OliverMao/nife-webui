@@ -118,19 +118,20 @@ token when no password is set), so several sessions can be open in several tabs 
 
 ## Private conversations (隐私对话)
 
-Use the privacy switch in the Work toolbar to open a private conversation in the current local
-project. It uses the usual tools and model. The session manager keeps its transcript in memory,
-creates no session JSONL and skips automatic title generation. Recents and search exclude it.
-Its row in Running stays available even between turns. New local Work conversations created
-from this view inherit the private setting. Turn the switch off and confirm to discard the
-current conversation. Other connected tabs receive a close event.
+Use the privacy switch in the Work or Chat toolbar to open a private conversation in the current
+local project. A Work private conversation uses the usual tools and model; a Chat one keeps
+chat's no-tools rules. The session manager keeps its transcript in memory, creates no session
+JSONL and skips automatic title generation. Recents and search exclude it. Its row in Running
+stays available even between turns. New local Work or Chat conversations created from this view
+inherit the private setting. Turn the switch off and confirm to discard the current conversation.
+Other connected tabs receive a close event.
 
 A private transcript cannot be restored once the bridge discards its session, including idle
 eviction, or when nife exits. The switch controls local session storage only. Model providers
 can receive prompts, uploads can create temporary files and tools can still change files or
 contact external services.
 
-Chat, Agent and device conversations are always recorded, and the bridge rejects a `private`
+Agent and device conversations are always recorded, and the bridge rejects a `private`
 request for them instead of quietly saving it. A bridge started before this feature existed
 answers `/api/new` without the private flag; the page then says so instead of pretending.
 
@@ -470,12 +471,14 @@ From the browser:
   even while a turn is running, and the choice is stored with the page settings.
 - **usage stats**: the composer shows context, cache hit rate and cost; hovering it reveals
   messages, tools, `in`/`out` tokens, cache reads and the full price.
-- the mode selector switches workspace but keeps the current project directory: it opens that
-  project's last session in the target workspace, or an empty New Work / New Chat for it. Each
-  workspace has its own Recents, pins and search. Within a tab, each conversation has its own
-  draft, paste markers, attachments and queue. Switching back restores them. Choosing a different
-  local directory for an empty conversation moves its draft once within the same privacy mode.
-  The terminal keeps its current session.
+- the mode selector switches workspace but keeps the current project directory, and always lands
+  on a new empty conversation in the target workspace - the one exception is the live terminal
+  session, which keeps anchoring its own workspace when you switch back to it. A remembered
+  conversation that is still empty is reused instead of duplicated, so moving between workspaces
+  back and forth does not pile up files. Each workspace has its own Recents, pins and search.
+  Within a tab, each conversation has its own draft, paste markers, attachments and queue.
+  Switching back restores them. Choosing a different local directory for an empty conversation
+  moves its draft once within the same privacy mode. The terminal keeps its current session.
 - Chat workspace sessions always declare no tools and use nife's chat system prompt. The workspace
   is derived from the session file location, so `/new`, `/resume` and `/fork` stay inside it.
   Dropped images attach as image content for vision models; text, code, CSV, Markdown, JSON and

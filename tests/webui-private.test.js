@@ -213,8 +213,21 @@ test("private mode: click creates the conversation at once, on disk nothing", as
 	assert.equal(gone.status, 404, "a closed private conversation is gone");
 	assert.deepEqual(await jsonlFiles(), [], "closing must not leave a record either");
 
-	// The mode is Work-only: asking for privacy elsewhere is an error, not a quiet downgrade.
-	const rejected = await call("POST", "new", { cwd: projectDir, mode: "chat", private: true });
+	// Chat is private too - the same no-file guarantee, with the chat runtime's rules.
+	const chatPrivate = await call("POST", "new", { cwd: projectDir, mode: "chat", private: true });
+	assert.equal(chatPrivate.status, 200);
+	assert.equal(chatPrivate.data?.private, true);
+	assert.match(chatPrivate.data?.path ?? "", /^private:/, "the path is a label, not a file");
+	const chatState = await call("GET", "state", undefined, chatPrivate.data.sid);
+	assert.equal(chatState.status, 200);
+	assert.equal(chatState.data?.mode, "chat");
+	assert.equal(chatState.data?.private, true);
+	assert.equal(chatState.data?.sessionFile, undefined, "a private chat has no file");
+	assert.equal((await call("POST", "close", { sid: chatPrivate.data.sid })).status, 200);
+	assert.deepEqual(await jsonlFiles(), [], "a private chat must not write any session file either");
+
+	// Agent stays recorded: asking for privacy there is an error, not a quiet downgrade.
+	const rejected = await call("POST", "new", { cwd: projectDir, mode: "agent", private: true });
 	assert.equal(rejected.status, 400);
 	t.diagnostic?.("private flow verified");
 });
@@ -262,6 +275,49 @@ test("sidebar and workspace selection use the requesting tab, even with another 
 	const mode = await (await request("mode", chat.sid, { mode: "work" })).json();
 	const snapshot = await (await request("state", mode.sid)).json();
 	assert.equal(snapshot.cwd, cwd);
+});
+
+test("switching workspace lands on a new empty conversation, reusing a still-empty one", async t => {
+	const bridge = globalThis.__nifeWebui;
+	const previous = bridge.workspaceFiles;
+	t.after(() => {
+		bridge.workspaceFiles = previous;
+	});
+	bridge.workspaceFiles = {};
+	const chatDir = join(scratch, "webui", "chat");
+	const chatFiles = async () => {
+		try {
+			return (await readdir(chatDir)).filter((name) => name.endsWith(".jsonl")).length;
+		} catch {
+			return 0;
+		}
+	};
+	const baseline = await chatFiles();
+
+	// The host has no file of its own here: the first switch to Chat creates a fresh empty one.
+	const toChat = await (await request("mode", "host", { mode: "chat" })).json();
+	assert.ok(toChat.sid && toChat.sid !== "host", "a new conversation, not the host");
+	assert.match(toChat.path ?? "", /\.jsonl$/, "the fresh conversation is a real file");
+	assert.equal(await chatFiles(), baseline + 1, "exactly one new chat file");
+
+	// Back to Work: another fresh empty conversation.
+	const toWork = await (await request("mode", toChat.sid, { mode: "work" })).json();
+	assert.ok(toWork.sid && toWork.sid !== toChat.sid);
+	assert.match(toWork.path ?? "", /\.jsonl$/);
+
+	// Work -> Chat again: the chat conversation is still empty, so it is reused - no second file.
+	const backToChat = await (await request("mode", toWork.sid, { mode: "chat" })).json();
+	assert.equal(backToChat.sid, toChat.sid, "the still-empty chat conversation is reused");
+	assert.equal(backToChat.path, toChat.path);
+	assert.equal(await chatFiles(), baseline + 1, "reusing must not create another file");
+
+	// Once it holds a message, switching away and back creates a new empty conversation instead.
+	await writeFile(toChat.path, JSON.stringify({ type: "message", id: "m1" }) + "\n", { flag: "a" });
+	const away = await (await request("mode", backToChat.sid, { mode: "work" })).json();
+	const fresh = await (await request("mode", away.sid, { mode: "chat" })).json();
+	assert.notEqual(fresh.sid, toChat.sid, "a used conversation is not landed on again");
+	assert.notEqual(fresh.path, toChat.path);
+	assert.equal(await chatFiles(), baseline + 2, "the fresh conversation gets its own file");
 });
 
 test("scanning a temp directory hides sessions without deleting a different process's file", async () => {

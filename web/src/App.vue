@@ -4154,7 +4154,7 @@ async function togglePrivateMode() {
 	const cwd = state.value.cwd || projectRoot.value || "~/.nife/project";
 	let result;
 	try {
-		result = await postDetailed("new", { cwd, mode: "work", private: true });
+		result = await postDetailed("new", { cwd, mode: mode.value, private: true });
 	} finally {
 		privateBusy.value = false;
 	}
@@ -5672,9 +5672,9 @@ async function startNewSession(path, { inline = false, host = "" } = {}) {
 	newError.value = "";
 	// On a device the path is checked there and comes back as `ssh://<alias>/<path>`; locally it is
 	// still a directory to create. Inside a private conversation the new one is private too (an
-	// incognito window stays incognito); Chat, Agent and device conversations are always recorded,
-	// so the flag is not even sent for them.
-	const wantedPrivate = isPrivateSession.value && mode.value === "work" && !host;
+	// incognito window stays incognito); Agent and device conversations are always recorded, so the
+	// flag is not even sent for them.
+	const wantedPrivate = isPrivateSession.value && !isAgent.value && !host;
 	const body = host ? { host, path: cwd, mode: mode.value } : { cwd, mode: mode.value };
 	if (wantedPrivate) body.private = true;
 	const result = await postDetailed("new", body);
@@ -6549,7 +6549,7 @@ onBeforeUnmount(() => {
 						<span class="material-badge">{{ materialImages.length > 99 ? "99+" : materialImages.length }}</span>
 					</button>
 					<button
-						v-if="!isChat && !isAgent"
+						v-if="!isAgent"
 						type="button"
 						class="iconbtn private-toggle"
 						:class="{ active: privateMode }"
@@ -6596,9 +6596,9 @@ onBeforeUnmount(() => {
 						<h1>{{ isChat ? "What's on your mind?" : "What should we build?" }}</h1>
 						<p class="muted">
 							{{
-								isChat
-									? "A quieter space for questions, ideas, and thinking out loud."
-									: isPrivateSession ? "隐私对话不会写入会话历史。关闭后无法恢复。"
+								isPrivateSession
+									? "隐私对话不会写入会话历史。关闭后无法恢复。"
+									: isChat ? "A quieter space for questions, ideas, and thinking out loud."
 									: state.sid === "host" ? "This page drives the session running in your terminal. Anything you send here shows up in the CLI too."
 									: "Start a task in this project. You can switch conversations while it runs."
 							}}
