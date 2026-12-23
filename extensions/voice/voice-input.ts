@@ -1,14 +1,14 @@
 /**
  * Voice input through an Omni LLM instead of a dedicated ASR service.
  *
- * A selected model from models.json's provider catalog receives the recorded utterance as an
- * OpenAI-compatible chat-completions audio part (`input_audio`, falling back to `audio_url` when a
- * server rejects that shape) and answers with the transcript. The audio rides as inline base64 by
- * default; uploading it to an upstream S3 and sending its URL instead is opt-in via the `modelUrls`
- * switch, because many inference servers cannot fetch an external URL. The config lives in the `voiceInput`
- * section of models.json (`{ provider, model, language }`); the provider's baseUrl, key and headers
- * are reused, so there is no second endpoint to configure. When nothing is selected, a model whose
- * id/name contains "omni" or declares audio input is picked automatically.
+ * The `voiceInput` section of models.json is a self-contained record — `{ url, apiKey, model,
+ * language }` — pointing at an OpenAI-compatible endpoint of its own; it is deliberately not tied
+ * to the provider catalog, so editing catalog models never touches (or is touched by) the ASR
+ * config. The recorded utterance goes to that endpoint as a chat-completions audio part
+ * (`input_audio`, falling back to `audio_url` when a server rejects that shape) and the answer is
+ * the transcript. The audio rides as inline base64 by default; uploading it to an upstream S3 and
+ * sending its URL instead is opt-in via the `modelUrls` switch, because many inference servers
+ * cannot fetch an external URL.
  *
  * The browser-facing stream keeps the same shape as a streaming recognizer: `POST /api/voice/start`
  * opens a PCM16 session, `/api/voice/audio` feeds chunks, `/api/voice/events` streams `partial` /
@@ -23,26 +23,21 @@ import { updateConfig } from "../config/store.ts";
 import { putObjectToUpstream, putS3Bytes, resolveUpstream, UPLOADS_BUCKET, type S3Host } from "../files/s3.ts";
 
 export interface VoiceInputConfig {
-	/** Standalone OpenAI-compatible base URL (e.g. http://asr-host:8000/v1). When set, the model
-	 * runs on this endpoint with its own key — no models.json provider catalog involved. Empty
-	 * keeps the catalog behavior: provider/model below name a catalog entry. */
+	/** OpenAI-compatible base URL of the ASR/Omni service (e.g. http://asr-host:8000/v1). */
 	url: string;
-	/** API key for the standalone endpoint ($ENV_VAR supported); blank keeps the stored one. */
+	/** API key for the endpoint ($ENV_VAR supported); blank keeps the stored one. */
 	apiKey: string;
-	provider: string;
+	/** Model id sent to the endpoint (e.g. Qwen/Qwen3-Omni). */
 	model: string;
 	language: string;
 }
 
 export interface ResolvedVoiceInputConfig {
-	provider: string;
 	model: string;
 	language: string;
 	endpoint: string;
 	apiKey: string;
 	headers: Record<string, string>;
-	/** Whether the catalog entry declares audio input; false means the model may not listen at all. */
-	declaresAudio: boolean;
 }
 
 export type VoiceInputEvent =
@@ -52,7 +47,7 @@ export type VoiceInputEvent =
 	| { type: "error"; message: string }
 	| { type: "done" };
 
-export const DEFAULT_VOICE_INPUT_CONFIG: VoiceInputConfig = { url: "", apiKey: "", provider: "", model: "", language: "auto" };
+export const DEFAULT_VOICE_INPUT_CONFIG: VoiceInputConfig = { url: "", apiKey: "", model: "", language: "auto" };
 
 const SSE_HEADERS = {
 	"content-type": "text/event-stream; charset=utf-8",
@@ -93,7 +88,6 @@ function storedConfig(root: Record<string, any>): VoiceInputConfig {
 	return {
 		url: text(value.url, 500),
 		apiKey: text(value.apiKey, 500),
-		provider: text(value.provider, 100),
 		model: text(value.model, 200),
 		language: text(value.language, 32) || "auto",
 	};
@@ -115,13 +109,12 @@ function withEnv(config: VoiceInputConfig): VoiceInputConfig {
 	return {
 		url: envValue("NIFE_WEBUI_VOICE_URL") || config.url,
 		apiKey: envValue("NIFE_WEBUI_VOICE_KEY", "NIFE_WEBUI_VOICE_API_KEY") || config.apiKey,
-		provider: envValue("NIFE_WEBUI_VOICE_PROVIDER") || config.provider,
 		model: envValue("NIFE_WEBUI_VOICE_MODEL") || config.model,
 		language: envValue("NIFE_WEBUI_VOICE_LANGUAGE") || config.language || "auto",
 	};
 }
 
-/** Merge a settings update over the current record; catalog mode keeps provider+model paired. */
+/** Merge a settings update over the current record. */
 function mergeConfig(current: VoiceInputConfig, input: Record<string, unknown>): VoiceInputConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("voiceInput config must be an object");
 	const next: VoiceInputConfig = { ...current };
@@ -135,17 +128,9 @@ function mergeConfig(current: VoiceInputConfig, input: Record<string, unknown>):
 		const value = input.apiKey.trim().slice(0, 500);
 		if (value) next.apiKey = value;
 	}
-	if ("provider" in input) {
-		if (typeof input.provider !== "string") throw new Error("provider must be a string");
-		next.provider = input.provider.trim().slice(0, 100);
-	}
 	if ("model" in input) {
 		if (typeof input.model !== "string") throw new Error("model must be a string");
 		next.model = input.model.trim().slice(0, 200);
-	}
-	// standalone mode carries a free-text model id with no provider; catalog mode needs the pair
-	if (!next.url && ((next.provider && !next.model) || (!next.provider && next.model))) {
-		throw new Error("provider and model must be chosen together");
 	}
 	if ("language" in input) {
 		if (typeof input.language !== "string") throw new Error("language must be a string");
@@ -166,36 +151,12 @@ export async function saveVoiceInputConfig(input: Record<string, unknown>): Prom
 /** Validate a whole config (hub sync payload) from scratch. */
 export function normalizeVoiceInputConfig(input: Record<string, unknown>): VoiceInputConfig {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("voiceInput config must be a JSON object");
-	const url = text(input.url, 500);
-	const provider = text(input.provider, 100);
-	const model = text(input.model, 200);
-	if (!url && ((provider && !model) || (!provider && model))) {
-		throw new Error("voiceInput.provider and voiceInput.model must be set together");
-	}
-	return { url, apiKey: text(input.apiKey, 500), provider, model, language: text(input.language, 32) || "auto" };
-}
-
-/**
- * Auto-detect the voice input model. A model that declares audio input wins; otherwise the first
- * omni-named one is taken (a weaker signal — the name may match a model that never hears audio).
- */
-function autoOmniModel(root: Record<string, any>): { provider: string; model: string } | null {
-	const providers = root.providers;
-	if (!providers || typeof providers !== "object") return null;
-	const catalog: { provider: string; model: string; declared: boolean }[] = [];
-	for (const [provider, entry] of Object.entries(providers)) {
-		if (!entry || typeof entry !== "object") continue;
-		const models = Array.isArray((entry as any).models) ? (entry as any).models : [];
-		for (const model of models) {
-			if (!model || typeof model !== "object" || typeof model.id !== "string" || !model.id) continue;
-			const input = Array.isArray(model.input) ? model.input.map(String) : [];
-			const haystack = `${provider} ${model.id} ${typeof model.name === "string" ? model.name : ""}`;
-			const declared = input.includes("audio");
-			if (declared || /omni/i.test(haystack)) catalog.push({ provider, model: model.id, declared });
-		}
-	}
-	const pick = catalog.find((row) => row.declared) ?? catalog[0] ?? null;
-	return pick ? { provider: pick.provider, model: pick.model } : null;
+	return {
+		url: text(input.url, 500),
+		apiKey: text(input.apiKey, 500),
+		model: text(input.model, 200),
+		language: text(input.language, 32) || "auto",
+	};
 }
 
 function chatCompletionsUrl(baseUrl: string): string {
@@ -221,69 +182,27 @@ function secret(value: string): string {
 	return raw;
 }
 
-/** Resolve the configured model: the standalone endpoint when a url is set, else the catalog pick. */
+/** Resolve the voiceInput record into the endpoint, key and headers to call. */
 export async function resolveVoiceInputConfig(stored: VoiceInputConfig): Promise<ResolvedVoiceInputConfig> {
 	const config = withEnv(stored);
-	if (config.url) {
-		// standalone: the voiceInput record itself carries endpoint + key + model id
-		const model = config.model.trim();
-		if (!model) throw new Error("语音输入已配置独立接口地址，但缺少模型 id");
-		const apiKey = secret(config.apiKey);
-		const headers: Record<string, string> = {};
-		if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-		return {
-			provider: "",
-			model,
-			language: config.language || "auto",
-			endpoint: chatCompletionsUrl(config.url),
-			apiKey,
-			headers,
-			// a dedicated ASR endpoint is a deliberate choice; there is no catalog declaration to check
-			declaresAudio: true,
-		};
-	}
-	const root = await readModelsRoot();
-	let provider = config.provider;
-	let model = config.model;
-	if (!provider || !model) {
-		const auto = autoOmniModel(root);
-		if (!auto) throw new Error("语音输入模型未配置：在设置 → 语音选择支持音频的 Omni 模型");
-		provider = auto.provider;
-		model = auto.model;
-	}
-	const providerEntry = root.providers?.[provider];
-	if (!providerEntry || typeof providerEntry !== "object" || Array.isArray(providerEntry)) {
-		throw new Error(`语音输入模型 ${provider}/${model} 未在 models.json 中配置`);
-	}
-	const models = Array.isArray(providerEntry.models) ? providerEntry.models : [];
-	const modelEntry = models.find((entry: any) => entry && typeof entry === "object" && entry.id === model);
-	if (!modelEntry) throw new Error(`语音输入模型 ${provider}/${model} 不在 models.json 的模型列表中`);
-	const catalogInput = Array.isArray(modelEntry.input) ? modelEntry.input.map(String) : [];
-	const baseUrl = (typeof modelEntry.baseUrl === "string" && modelEntry.baseUrl.trim()) ||
-		(typeof providerEntry.baseUrl === "string" && providerEntry.baseUrl.trim()) || "";
-	if (!baseUrl) throw new Error(`语音输入模型 ${provider}/${model} 没有配置 baseUrl`);
+	const url = config.url.trim();
+	if (!url) throw new Error("语音输入未配置：在设置 → 语音填写接口地址（url）与模型 id");
+	const model = config.model.trim();
+	if (!model) throw new Error("语音输入已配置接口地址，但缺少模型 id");
+	const apiKey = secret(config.apiKey);
 	const headers: Record<string, string> = {};
-	for (const source of [providerEntry.headers, modelEntry.headers]) {
-		if (!source || typeof source !== "object" || Array.isArray(source)) continue;
-		for (const [name, value] of Object.entries(source)) if (typeof value === "string") headers[name] = value;
-	}
-	const apiKey = secret(typeof providerEntry.apiKey === "string" ? providerEntry.apiKey : typeof modelEntry.apiKey === "string" ? modelEntry.apiKey : "");
-	if (apiKey && !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")) {
-		headers.Authorization = `Bearer ${apiKey}`;
-	}
+	if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
 	return {
-		provider,
 		model,
 		language: config.language || "auto",
-		endpoint: chatCompletionsUrl(baseUrl),
+		endpoint: chatCompletionsUrl(url),
 		apiKey,
 		headers,
-		declaresAudio: catalogInput.includes("audio"),
 	};
 }
 
 export async function publicVoiceInputConfig(stored: VoiceInputConfig) {
-	const withUrl = withEnv(stored);
+	const config = withEnv(stored);
 	let effective: ResolvedVoiceInputConfig | null = null;
 	let error = "";
 	try {
@@ -292,20 +211,14 @@ export async function publicVoiceInputConfig(stored: VoiceInputConfig) {
 		error = caught instanceof Error ? caught.message : String(caught);
 	}
 	const configured = Boolean(effective);
-	const standalone = Boolean(withUrl.url.trim());
 	return {
 		// the endpoint address is not a secret; the key never is
-		url: withUrl.url,
-		hasKey: Boolean(secret(withUrl.apiKey)),
-		standalone,
-		provider: effective?.provider ?? stored.provider,
-		model: effective?.model ?? stored.model,
+		url: config.url,
+		hasKey: Boolean(secret(config.apiKey)),
+		model: effective?.model ?? config.model,
 		language: stored.language || "auto",
 		configured,
-		auto: configured && !standalone && !stored.provider && !stored.model,
-		effective: effective
-			? { provider: effective.provider, model: effective.model, endpoint: effective.endpoint, declaresAudio: effective.declaresAudio }
-			: null,
+		effective: effective ? { model: effective.model, endpoint: effective.endpoint } : null,
 		...(error && !configured ? { error } : {}),
 	};
 }
@@ -755,7 +668,7 @@ export async function testVoiceInputConfig(
 		const silence = Buffer.alloc(SAMPLE_RATE * 2);
 		const text = await transcribeWavWithOmni(config, wavFromPcm16(silence, SAMPLE_RATE), config.language, s3Host);
 		const elapsed = Date.now() - started;
-		const label = config.provider ? `${config.provider}/${config.model}` : config.model;
+		const label = config.model;
 		return { ok: true, message: `已连接 ${label}（${elapsed} ms）${text ? ` · ${text.slice(0, 80)}` : ""}` };
 	} catch (error) {
 		return { ok: false, message: error instanceof Error ? error.message : "voice input model test failed" };

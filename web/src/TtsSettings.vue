@@ -300,7 +300,6 @@ const referenceFileInput = ref(null);
 const referenceBusy = ref(false);
 const referenceHint = ref("");
 const referenceDrag = ref(false);
-const referenceWarning = ref("");
 // the flow in flight: its own controller backs the cancel button and the hard timeout
 const referenceAbort = ref(null);
 const REFERENCE_MAX_BYTES = 20 * 1024 * 1024;
@@ -394,7 +393,6 @@ async function useReferenceFile(file) {
 		return;
 	}
 	referenceBusy.value = true;
-	referenceWarning.value = "";
 	clearFeedback();
 	const abort = new AbortController();
 	referenceAbort.value = abort;
@@ -432,7 +430,6 @@ async function useReferenceFile(file) {
 		}
 		const data = await response.json();
 		const text = typeof data.text === "string" ? data.text.trim() : "";
-		referenceWarning.value = typeof data.warning === "string" ? data.warning : "";
 		if (text) {
 			form.referenceText = text;
 			status.value = "已填入参考音频与转写文本，请核对后点「保存设置」生效。";
@@ -659,7 +656,6 @@ onBeforeUnmount(() => {
 							</span>
 						</div>
 						<input ref="referenceFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onReferenceFileChange" />
-						<p v-if="referenceWarning" class="settings-form-status warn" role="alert">{{ referenceWarning }}</p>
 					</div>
 					<label class="settings-field settings-span-2">
 						<span>参考文本（参考音频说了什么）</span>

@@ -66,7 +66,7 @@ test("speech reconnect replays only undelivered words and stop runs once", async
 	assert.equal(stops, 1);
 });
 
-test("voice input settings select a catalog model and merge concurrent updates", async t => {
+test("voice input settings round-trip the standalone record and merge concurrent updates", async t => {
 	const dir = await scratch(t);
 	const previous = process.env.NIFE_CODING_AGENT_DIR;
 	t.after(() => {
@@ -75,20 +75,22 @@ test("voice input settings select a catalog model and merge concurrent updates",
 	});
 	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
 	await Promise.all([
-		saveVoiceInputConfig({ provider: "omni", model: "Qwen/Qwen3-Omni" }),
-		assert.rejects(saveVoiceInputConfig({ provider: 42 }), /provider must be a string/),
+		saveVoiceInputConfig({ url: "http://asr.invalid/v1", apiKey: "sk-test", model: "Qwen/Qwen3-Omni" }),
+		assert.rejects(saveVoiceInputConfig({ url: 42 }), /url must be a string/),
 		saveVoiceInputConfig({ language: "zh" }),
 	]);
 	const latest = await loadVoiceInputConfig();
-	assert.equal(latest.provider, "omni");
+	assert.equal(latest.url, "http://asr.invalid/v1");
+	assert.equal(latest.apiKey, "sk-test");
 	assert.equal(latest.model, "Qwen/Qwen3-Omni");
 	assert.equal(latest.language, "zh");
-	// the config rides in models.json next to the catalog, not in a separate file
+	// the config rides in models.json's own voiceInput section, separate from the catalog
 	const root = JSON.parse(await readFile(join(dir, "agent", "models.json"), "utf8"));
-	assert.equal(root.voiceInput.provider, "omni");
+	assert.equal(root.voiceInput.model, "Qwen/Qwen3-Omni");
+	assert.deepEqual(root.providers, {}, "the voice record never populates the provider catalog");
 });
 
-test("voice input resolves an Omni model and transcribes with chat-completions audio parts", async t => {
+test("voice input resolves its own endpoint and transcribes with chat-completions audio parts", async t => {
 	const dir = await scratch(t);
 	const previous = process.env.NIFE_CODING_AGENT_DIR;
 	t.after(() => {
@@ -96,23 +98,16 @@ test("voice input resolves an Omni model and transcribes with chat-completions a
 		else process.env.NIFE_CODING_AGENT_DIR = previous;
 	});
 	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
-	await mkdir(join(dir, "agent"), { recursive: true });
-	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({
-		providers: {
-			omni: {
-				baseUrl: "http://omni.invalid/v1",
-				apiKey: "secret",
-				models: [{ id: "Qwen/Qwen3-Omni", input: ["text", "audio"] }],
-			},
-		},
+	// no catalog involved: the voiceInput record carries endpoint + key + model id itself
+	const resolved = await resolveVoiceInputConfig(await saveVoiceInputConfig({
+		url: "http://omni.invalid/v1",
+		apiKey: "secret",
+		model: "Qwen/Qwen3-Omni",
+		language: "zh",
 	}));
-	// nothing pinned: an omni/audio model is auto-detected
-	const resolved = await resolveVoiceInputConfig(await loadVoiceInputConfig());
-	assert.equal(resolved.provider, "omni");
 	assert.equal(resolved.model, "Qwen/Qwen3-Omni");
 	assert.equal(resolved.endpoint, "http://omni.invalid/v1/chat/completions");
 	assert.equal(resolved.apiKey, "secret");
-	assert.equal(resolved.declaresAudio, true, "the catalog entry declares audio input");
 	const previousFetch = globalThis.fetch;
 	const requests = [];
 	t.after(() => { globalThis.fetch = previousFetch; });
@@ -133,7 +128,7 @@ test("voice input resolves an Omni model and transcribes with chat-completions a
 	assert.equal(requests[1].model, "Qwen/Qwen3-Omni");
 });
 
-test("voice input auto-detection prefers a declared-audio model over an omni-named one", async t => {
+test("voice input configuration resolves its endpoint and never echoes the key", async t => {
 	const dir = await scratch(t);
 	const previous = process.env.NIFE_CODING_AGENT_DIR;
 	t.after(() => {
@@ -141,41 +136,6 @@ test("voice input auto-detection prefers a declared-audio model over an omni-nam
 		else process.env.NIFE_CODING_AGENT_DIR = previous;
 	});
 	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
-	await mkdir(join(dir, "agent"), { recursive: true });
-	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({
-		providers: {
-			p1: {
-				baseUrl: "http://p1.invalid/v1",
-				models: [
-					// omni in the name but no audio declaration: a weaker signal than a real declaration
-					{ id: "OmniLite", input: ["text", "image"] },
-					{ id: "Plain", input: ["text"] },
-					{ id: "RealAudio", name: "Audio Capable", input: ["text", "audio"] },
-				],
-			},
-		},
-	}));
-	// nothing pinned: the declared-audio model wins even though an omni-named one comes first
-	const resolved = await resolveVoiceInputConfig(await loadVoiceInputConfig());
-	assert.equal(resolved.model, "RealAudio");
-	assert.equal(resolved.declaresAudio, true);
-	// pinning the omni-named model still resolves, and its missing declaration is reported
-	const pinned = await resolveVoiceInputConfig({ provider: "p1", model: "OmniLite", language: "auto" });
-	assert.equal(pinned.model, "OmniLite");
-	assert.equal(pinned.declaresAudio, false);
-});
-
-test("voice input standalone mode runs on its own endpoint without the catalog", async t => {
-	const dir = await scratch(t);
-	const previous = process.env.NIFE_CODING_AGENT_DIR;
-	t.after(() => {
-		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
-		else process.env.NIFE_CODING_AGENT_DIR = previous;
-	});
-	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
-	await mkdir(join(dir, "agent"), { recursive: true });
-	// an empty catalog: standalone mode must not need providers at all
-	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({}));
 	const saved = await saveVoiceInputConfig({
 		url: "http://asr.invalid/v1",
 		apiKey: "sk-test",
@@ -187,29 +147,25 @@ test("voice input standalone mode runs on its own endpoint without the catalog",
 	const resolved = await resolveVoiceInputConfig(saved);
 	assert.equal(resolved.endpoint, "http://asr.invalid/v1/chat/completions");
 	assert.equal(resolved.model, "Qwen/Qwen3-Omni");
-	assert.equal(resolved.provider, "");
 	assert.equal(resolved.apiKey, "sk-test");
 	assert.equal(resolved.headers.Authorization, "Bearer sk-test");
-	assert.equal(resolved.declaresAudio, true, "a dedicated endpoint is trusted: no declaration warning");
 	// the public config echoes the address but never the key
 	const pub = await publicVoiceInputConfig(saved);
 	assert.equal(pub.url, "http://asr.invalid/v1");
 	assert.equal(pub.hasKey, true);
-	assert.equal(pub.standalone, true);
 	assert.equal(pub.configured, true);
-	assert.equal(pub.auto, false);
+	assert.equal(pub.effective.endpoint, "http://asr.invalid/v1/chat/completions");
 	// a blank key keeps the stored one; a missing model id is refused at resolve time
 	const kept = await saveVoiceInputConfig({ apiKey: "  " });
 	assert.equal(kept.apiKey, "sk-test");
 	const noModel = await saveVoiceInputConfig({ model: "" });
 	assert.equal(noModel.url, "http://asr.invalid/v1");
 	await assert.rejects(resolveVoiceInputConfig(noModel), /缺少模型 id/);
-	// clearing the url drops back to catalog mode (empty here: nothing is configured)
-	const catalog = await saveVoiceInputConfig({ url: "", model: "", provider: "" });
-	assert.equal(catalog.url, "");
-	const plain = await publicVoiceInputConfig(catalog);
-	assert.equal(plain.standalone, false);
-	assert.equal(plain.configured, false, "the empty catalog has no omni model to fall back to");
+	// without a url nothing is configured, and the report says so
+	const empty = await saveVoiceInputConfig({ url: "", model: "" });
+	const plain = await publicVoiceInputConfig(empty);
+	assert.equal(plain.configured, false);
+	assert.match(plain.error, /未配置/);
 });
 
 test("voice input audio rides inline base64 by default and the S3 URL only with the modelUrls switch", async t => {
@@ -220,17 +176,12 @@ test("voice input audio rides inline base64 by default and the S3 URL only with 
 		else process.env.NIFE_CODING_AGENT_DIR = previous;
 	});
 	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
-	await mkdir(join(dir, "agent"), { recursive: true });
-	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({
-		providers: {
-			omni: {
-				baseUrl: "http://omni.invalid/v1",
-				apiKey: "secret",
-				models: [{ id: "Qwen/Qwen3-Omni", input: ["text", "audio"] }],
-			},
-		},
+	const resolved = await resolveVoiceInputConfig(await saveVoiceInputConfig({
+		url: "http://omni.invalid/v1",
+		apiKey: "secret",
+		model: "Qwen/Qwen3-Omni",
+		language: "auto",
 	}));
-	const resolved = await resolveVoiceInputConfig(await loadVoiceInputConfig());
 	// an upstream is configured, so only the switch decides whether the WAV rides as a URL
 	const host = {
 		port: 0,

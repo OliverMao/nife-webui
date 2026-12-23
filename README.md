@@ -140,25 +140,19 @@ answers `/api/new` without the private flag; the page then says so instead of pr
 
 The microphone button in the composer footer records until clicked again, or
 until `Esc` / `取消`. Audio is captured as mono 16 kHz PCM16, streamed to the bridge while
-speaking, and transcribed by an audio-capable **Omni LLM** from the `models.json` provider
-catalog. Interim `partial` text replaces itself in place and `final` utterances are committed with
+speaking, and transcribed by the **Omni LLM** configured in the `voiceInput` section of
+`models.json`. Interim `partial` text replaces itself in place and `final` utterances are committed with
 CJK-aware spacing. Sending while listening keeps whatever text is visible and stops the microphone
-first. There is no separate ASR service to configure: the selected model reuses its provider
-`baseUrl`, API key and headers.
+first. The endpoint is self-contained: the record carries its own URL, API key and model id, and is
+deliberately not tied to the provider catalog — editing catalog models never touches (or is
+touched by) the ASR configuration.
 
-The settings → 语音 page configures the Omni model two ways: a **standalone endpoint** — fill in
-`url` + API key + model id and the bridge talks to that ASR/Omni service directly, leaving the
-model catalog behind — or a **catalog pick** (provider/model dropdown; entries whose `input` lacks
-`audio` are marked 未声明音频). The record lives in the `voiceInput` section of
-`~/.nife/agent/models.json` (`{ url, apiKey, provider, model, language }`), which the hub sync can
-also carry. In catalog mode, left empty, the bridge auto-detects a catalog model that declares
-`audio` input, falling back to the first whose id/name contains `omni`. A catalog model that never
-declares audio input often sits behind a gateway that silently drops the audio part, so the
-settings page and the reference transcription answer with a warning (a standalone endpoint is a
-deliberate choice and is trusted). Env overrides: `NIFE_WEBUI_VOICE_URL`, `NIFE_WEBUI_VOICE_KEY`,
-`NIFE_WEBUI_VOICE_PROVIDER`, `NIFE_WEBUI_VOICE_MODEL`, `NIFE_WEBUI_VOICE_LANGUAGE`.
+The settings → 语音 page edits that `voiceInput` section (`{ url, apiKey, model, language }`): the
+ASR/Omni endpoint address, its API key, the model id to send, and the transcription language. The
+hub sync can carry the section too. Env overrides: `NIFE_WEBUI_VOICE_URL`, `NIFE_WEBUI_VOICE_KEY`
+(or `NIFE_WEBUI_VOICE_API_KEY`), `NIFE_WEBUI_VOICE_MODEL`, `NIFE_WEBUI_VOICE_LANGUAGE`.
 
-Transcription calls the provider's OpenAI-compatible `POST {baseUrl}/v1/chat/completions` with
+Transcription calls the configured endpoint's OpenAI-compatible `POST {url}/v1/chat/completions` with
 the utterance as a WAV audio part. The audio rides as inline base64 by default: it tries
 `input_audio` (`{ data, format: "wav" }`) first and falls back to `audio_url`
 (`data:audio/wav;base64,...`) when the server rejects that field shape. With the S3 store's
@@ -352,9 +346,8 @@ waveform in the header to return to the orb.
   first line of the current request and recognizes common Chinese and English phrases.
   For ambiguous requests, start with “只聊天，…” or “请使用工具，…” to make your intent clear.
   Work and Chat keep their own tool policies.
-- **Voice input.** Transcription uses an Omni model selected from the `models.json` catalog
-  (the `voiceInput` section, synced via the **同步** page or picked in settings); TTS synthesis is
-  optional.
+- **Voice input.** Transcription uses the Omni endpoint configured in the `voiceInput` section of
+  `models.json` (synced via the **同步** page or edited in settings); TTS synthesis is optional.
   A pause in speech and recognition updates sends the phrase after 1.5 seconds by default.
   Adjust the delay in Agent voice, or tap 立即发送 to send early. Tap 修改 to pause the
   microphone and edit the phrase, or 重说 to discard it and listen again. Corrections stay
