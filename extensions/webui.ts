@@ -750,7 +750,7 @@ function publishPrompt(b: Bridge, target: Target, message: object): void {
 	const path = target.kind === "worker" ? target.worker.path : hostFile(b);
 	const tag = { sid, path, ...(target.kind === "worker" && target.worker.private ? { private: true } : {}) };
 	broadcast(b, { ...tag, type: "message_end", message: { ...message, promptKey: key } });
-	if (target.kind === "host") announceSessionFile(b);
+	if (target.kind === "host") announceSessionFile(b, manager);
 	const attempt = (left: number) => {
 		if (store.__nifeWebui !== b) return;
 		if (target.kind === "host" ? b.ctx.sessionManager !== manager : b.workers.get(sid) !== target.worker) return;
@@ -765,10 +765,13 @@ function publishPrompt(b: Bridge, target: Target, message: object): void {
 }
 
 /** A new session file is created with its first prompt, a microtask after `message_end`. Tell the
- * page to reload the sidebar once it is actually on disk; every later prompt reuses the same file. */
-function announceSessionFile(b: Bridge, left = 5): void {
-	if (store.__nifeWebui !== b) return;
-	const file = b.ctx.sessionManager.getSessionFile();
+ * page to reload the sidebar once it is actually on disk; every later prompt reuses the same file.
+ * The retries stay bound to the manager they started from: if the host session is replaced in the
+ * meantime, this prompt's file will never appear, and announcing a different session's file is not
+ * this job. */
+function announceSessionFile(b: Bridge, manager: { getSessionFile(): string | undefined }, left = 5): void {
+	if (store.__nifeWebui !== b || b.ctx.sessionManager !== manager) return;
+	const file = manager.getSessionFile();
 	if (file && file !== b.persistedFile && existsSync(file)) {
 		b.persistedFile = file;
 		invalidateSessions(b);
@@ -776,7 +779,7 @@ function announceSessionFile(b: Bridge, left = 5): void {
 		return;
 	}
 	// Persistence happens after the extension handler returns; retry briefly instead of guessing.
-	if (left > 0) setTimeout(() => announceSessionFile(b, left - 1), 80);
+	if (left > 0) setTimeout(() => announceSessionFile(b, manager, left - 1), 80);
 }
 
 /** Keep a model-written title on one line and strip the wrappers models like to add. */
@@ -7183,7 +7186,7 @@ export default function webui(api: ExtensionAPI) {
 			b.hostLive = null;
 			b.hostDone = b.viewSid !== "host";
 			hostStatus(b);
-			announceSessionFile(b);
+			announceSessionFile(b, b.ctx.sessionManager);
 			void autoTitle(b);
 		}
 	});

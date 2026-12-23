@@ -551,9 +551,11 @@ const readImageGen = async () => JSON.parse(await readFile(modelsFile, "utf8")).
 // The image config lives in the imageGen section of models.json now.
 async function setupImages(t, config) {
 	await mkdir(join(scratch, "agent"), { recursive: true });
-	t.after(() => {
-		rm(modelsFile, { force: true });
-		rm(legacyImageFile, { force: true });
+	// Awaited on purpose: a cleanup promise that lands after the next test wrote its own models.json
+	// would delete that file, and the next test would then read a catalog that is not its own.
+	t.after(async () => {
+		await rm(modelsFile, { force: true });
+		await rm(legacyImageFile, { force: true });
 	});
 	await writeFile(modelsFile, JSON.stringify(config ? { providers: {}, imageGen: config } : { providers: {} }));
 }
@@ -603,9 +605,9 @@ test("concurrent image settings saves merge independent fields", async t => {
 
 test("legacy image-gen.json is adopted into models.json and removed", async t => {
 	await mkdir(join(scratch, "agent"), { recursive: true });
-	t.after(() => {
-		rm(modelsFile, { force: true });
-		rm(legacyImageFile, { force: true });
+	t.after(async () => {
+		await rm(modelsFile, { force: true });
+		await rm(legacyImageFile, { force: true });
 	});
 	await writeFile(modelsFile, JSON.stringify({ providers: { keep: { models: [{ id: "m" }] } } }));
 	await writeFile(legacyImageFile, JSON.stringify({ endpoint: imageEndpoint, apiKey: "legacy-key", model: "legacy-model" }));
