@@ -8,7 +8,7 @@ import { api } from "./bridge.js";
 const models = ref([]);
 const selected = ref("");
 const form = reactive({ language: "auto" });
-const status = reactive({ configured: false, auto: false, effective: null, error: "" });
+const status = reactive({ configured: false, auto: false, effective: null, declaresAudio: true, error: "" });
 const busy = ref(false);
 const message = ref("");
 const error = ref("");
@@ -25,10 +25,16 @@ const choices = computed(() => {
 			|| String(left.provider).localeCompare(String(right.provider))
 			|| String(left.id).localeCompare(String(right.id));
 	});
-	return rows.map((row) => ({
-		value: JSON.stringify([row.provider, row.id]),
-		label: `${row.name || row.id} — ${row.provider}/${row.id}`,
-	}));
+	return rows.map((row) => {
+		// models whose catalog entry never declares audio often sit behind a gateway that
+		// silently drops the audio part; mark them so the choice is informed
+		const input = Array.isArray(row.input) ? row.input.map(String) : [];
+		const suffix = input.includes("audio") ? "" : "（未声明音频）";
+		return {
+			value: JSON.stringify([row.provider, row.id]),
+			label: `${row.name || row.id} — ${row.provider}/${row.id}${suffix}`,
+		};
+	});
 });
 
 function apply(data) {
@@ -38,6 +44,8 @@ function apply(data) {
 	status.configured = data?.configured === true;
 	status.auto = data?.auto === true;
 	status.effective = data?.effective && typeof data.effective === "object" ? data.effective : null;
+	// only an explicit false warns: older bridges may not report the declaration at all
+	status.declaresAudio = data?.effective?.declaresAudio !== false;
 	status.error = typeof data?.error === "string" ? data.error : "";
 	selected.value = provider && model ? JSON.stringify([provider, model]) : "";
 }
@@ -146,6 +154,9 @@ onBeforeUnmount(() => controller.abort());
 			· <code>{{ status.effective.endpoint }}</code>
 		</p>
 		<p v-else-if="status.error" class="settings-form-status bad" role="alert">{{ status.error }}</p>
+		<p v-if="status.configured && status.effective && !status.declaresAudio" class="settings-form-status warn" role="alert">
+			该模型在目录中未声明音频输入：服务端可能收不到音频（转写结果不可用或为幻觉）。请换一个声明了音频输入的模型，或确认其服务端真正支持 OpenAI 兼容音频输入。
+		</p>
 		<div class="settings-form-actions">
 			<button type="button" class="settings-btn primary" :disabled="busy" @click="save">{{ busy ? "处理中…" : "保存" }}</button>
 			<button type="button" class="settings-btn ghost" :disabled="busy" @click="test">测试模型</button>

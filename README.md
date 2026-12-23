@@ -147,11 +147,13 @@ first. There is no separate ASR service to configure: the selected model reuses 
 `baseUrl`, API key and headers.
 
 The settings → 语音 page has an Omni model dropdown (all catalog models are listed, omni/audio
-models first). The choice lives in the `voiceInput` section of `~/.nife/agent/models.json`
-(`{ provider, model, language }`), which the hub sync can also carry; left empty, the bridge
-auto-detects the first catalog model whose id/name contains `omni` or whose `input` includes
-`audio`. Env overrides: `NIFE_WEBUI_VOICE_PROVIDER`, `NIFE_WEBUI_VOICE_MODEL`,
-`NIFE_WEBUI_VOICE_LANGUAGE`.
+models first; entries whose `input` lacks `audio` are marked 未声明音频). The choice lives in the
+`voiceInput` section of `~/.nife/agent/models.json` (`{ provider, model, language }`), which the hub
+sync can also carry; left empty, the bridge auto-detects a catalog model that declares `audio`
+input, falling back to the first whose id/name contains `omni`. A model whose catalog entry never
+declares audio input often sits behind a gateway that silently drops the audio part, so both the
+settings page and the reference transcription answer with a warning. Env overrides:
+`NIFE_WEBUI_VOICE_PROVIDER`, `NIFE_WEBUI_VOICE_MODEL`, `NIFE_WEBUI_VOICE_LANGUAGE`.
 
 Transcription calls the provider's OpenAI-compatible `POST {baseUrl}/v1/chat/completions` with
 the utterance as a WAV audio part. The audio rides as inline base64 by default: it tries
@@ -218,8 +220,10 @@ models.json; the endpoint and key still arrive via the **同步** page). The 自
 a dragged or picked audio file (选择音频…): the bytes upload to `POST /api/tts/reference`, which
 stores them on a persistent local path (`~/.nife/webui/tts-voices`, generated key) and answers with
 the locator; the page then decodes/resamples the file to 16 kHz WAV and transcribes it through
-`POST /api/voice/transcribe` (the same Omni voice-input model), filling 参考文本 automatically.
-Typing a path/URL by hand still works. Below the form, the
+`POST /api/voice/transcribe` (the same Omni voice-input model), filling 参考文本 automatically —
+the field shows a spinner with the current phase, a 取消 button, and a 150 s timeout, and the
+answer carries a warning when the model never declared audio input. Typing a path/URL by hand
+still works. Below the form, the
 **试听播放** section takes any text, synthesizes it through `POST /api/tts` and plays the clip
 directly in the browser, so the configured voice can be heard without leaving the settings. The
 preview uses the saved settings — save first after changing them.

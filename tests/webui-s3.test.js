@@ -860,6 +860,7 @@ test("voice transcription answers a picked reference file through the Omni model
 		assert.equal(response.status, 200, await response.clone().text());
 		const answer = await response.json();
 		assert.equal(answer.text, "这是参考音频的转写文本");
+		assert.equal(answer.warning, undefined, "a model that declares audio input gets no warning");
 		assert.equal(hits.length, 1);
 		assert.match(hits[0].url, /chat\/completions$/);
 		const payload = JSON.parse(hits[0].body);
@@ -871,6 +872,25 @@ test("voice transcription answers a picked reference file through the Omni model
 		const bad = await fetch(`${base}/api/voice/transcribe?t=${bridge.token}`, { method: "POST", body: Buffer.from("not-a-wav") });
 		assert.equal(bad.status, 400);
 		assert.equal(hits.length, 1, "the rejected body never reached the model");
+		// a catalog entry without an audio declaration comes back with a warning: gateways in
+		// front of such models often drop the audio part silently
+		await writeFile(modelsPath, JSON.stringify({
+			providers: {
+				omni: {
+					baseUrl: `http://127.0.0.1:${mockOmni.address().port}`,
+					models: [{ id: "Qwen/Qwen3-Omni", input: ["text"] }],
+				},
+			},
+		}));
+		const flagged = await fetch(`${base}/api/voice/transcribe?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "audio/wav" },
+			body: wav,
+		});
+		assert.equal(flagged.status, 200);
+		const flaggedAnswer = await flagged.json();
+		assert.equal(flaggedAnswer.text, "这是参考音频的转写文本");
+		assert.match(flaggedAnswer.warning, /未.*声明音频输入/);
 	} finally {
 		mockOmni.closeAllConnections?.();
 		await new Promise((resolve) => mockOmni.close(resolve));

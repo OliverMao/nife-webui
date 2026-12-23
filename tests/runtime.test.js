@@ -111,6 +111,7 @@ test("voice input resolves an Omni model and transcribes with chat-completions a
 	assert.equal(resolved.model, "Qwen/Qwen3-Omni");
 	assert.equal(resolved.endpoint, "http://omni.invalid/v1/chat/completions");
 	assert.equal(resolved.apiKey, "secret");
+	assert.equal(resolved.declaresAudio, true, "the catalog entry declares audio input");
 	const previousFetch = globalThis.fetch;
 	const requests = [];
 	t.after(() => { globalThis.fetch = previousFetch; });
@@ -129,6 +130,38 @@ test("voice input resolves an Omni model and transcribes with chat-completions a
 	assert.equal(requests[1].messages[0].content[1].type, "audio_url");
 	assert.match(requests[1].messages[0].content[1].audio_url.url, /^data:audio\/wav;base64,/);
 	assert.equal(requests[1].model, "Qwen/Qwen3-Omni");
+});
+
+test("voice input auto-detection prefers a declared-audio model over an omni-named one", async t => {
+	const dir = await scratch(t);
+	const previous = process.env.NIFE_CODING_AGENT_DIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
+		else process.env.NIFE_CODING_AGENT_DIR = previous;
+	});
+	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
+	await mkdir(join(dir, "agent"), { recursive: true });
+	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({
+		providers: {
+			p1: {
+				baseUrl: "http://p1.invalid/v1",
+				models: [
+					// omni in the name but no audio declaration: a weaker signal than a real declaration
+					{ id: "OmniLite", input: ["text", "image"] },
+					{ id: "Plain", input: ["text"] },
+					{ id: "RealAudio", name: "Audio Capable", input: ["text", "audio"] },
+				],
+			},
+		},
+	}));
+	// nothing pinned: the declared-audio model wins even though an omni-named one comes first
+	const resolved = await resolveVoiceInputConfig(await loadVoiceInputConfig());
+	assert.equal(resolved.model, "RealAudio");
+	assert.equal(resolved.declaresAudio, true);
+	// pinning the omni-named model still resolves, and its missing declaration is reported
+	const pinned = await resolveVoiceInputConfig({ provider: "p1", model: "OmniLite", language: "auto" });
+	assert.equal(pinned.model, "OmniLite");
+	assert.equal(pinned.declaresAudio, false);
 });
 
 test("voice input audio rides inline base64 by default and the S3 URL only with the modelUrls switch", async t => {

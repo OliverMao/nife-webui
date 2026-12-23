@@ -35,6 +35,8 @@ export interface ResolvedVoiceInputConfig {
 	endpoint: string;
 	apiKey: string;
 	headers: Record<string, string>;
+	/** Whether the catalog entry declares audio input; false means the model may not listen at all. */
+	declaresAudio: boolean;
 }
 
 export type VoiceInputEvent =
@@ -149,9 +151,14 @@ export function normalizeVoiceInputConfig(input: Record<string, unknown>): Voice
 	return { provider, model, language: text(input.language, 32) || "auto" };
 }
 
+/**
+ * Auto-detect the voice input model. A model that declares audio input wins; otherwise the first
+ * omni-named one is taken (a weaker signal — the name may match a model that never hears audio).
+ */
 function autoOmniModel(root: Record<string, any>): { provider: string; model: string } | null {
 	const providers = root.providers;
 	if (!providers || typeof providers !== "object") return null;
+	const catalog: { provider: string; model: string; declared: boolean }[] = [];
 	for (const [provider, entry] of Object.entries(providers)) {
 		if (!entry || typeof entry !== "object") continue;
 		const models = Array.isArray((entry as any).models) ? (entry as any).models : [];
@@ -159,10 +166,12 @@ function autoOmniModel(root: Record<string, any>): { provider: string; model: st
 			if (!model || typeof model !== "object" || typeof model.id !== "string" || !model.id) continue;
 			const input = Array.isArray(model.input) ? model.input.map(String) : [];
 			const haystack = `${provider} ${model.id} ${typeof model.name === "string" ? model.name : ""}`;
-			if (input.includes("audio") || /omni/i.test(haystack)) return { provider, model: model.id };
+			const declared = input.includes("audio");
+			if (declared || /omni/i.test(haystack)) catalog.push({ provider, model: model.id, declared });
 		}
 	}
-	return null;
+	const pick = catalog.find((row) => row.declared) ?? catalog[0] ?? null;
+	return pick ? { provider: pick.provider, model: pick.model } : null;
 }
 
 function chatCompletionsUrl(baseUrl: string): string {
@@ -207,6 +216,7 @@ export async function resolveVoiceInputConfig(stored: VoiceInputConfig): Promise
 	const models = Array.isArray(providerEntry.models) ? providerEntry.models : [];
 	const modelEntry = models.find((entry: any) => entry && typeof entry === "object" && entry.id === model);
 	if (!modelEntry) throw new Error(`语音输入模型 ${provider}/${model} 不在 models.json 的模型列表中`);
+	const catalogInput = Array.isArray(modelEntry.input) ? modelEntry.input.map(String) : [];
 	const baseUrl = (typeof modelEntry.baseUrl === "string" && modelEntry.baseUrl.trim()) ||
 		(typeof providerEntry.baseUrl === "string" && providerEntry.baseUrl.trim()) || "";
 	if (!baseUrl) throw new Error(`语音输入模型 ${provider}/${model} 没有配置 baseUrl`);
@@ -226,6 +236,7 @@ export async function resolveVoiceInputConfig(stored: VoiceInputConfig): Promise
 		endpoint: chatCompletionsUrl(baseUrl),
 		apiKey,
 		headers,
+		declaresAudio: catalogInput.includes("audio"),
 	};
 }
 
@@ -244,7 +255,9 @@ export async function publicVoiceInputConfig(stored: VoiceInputConfig) {
 		language: stored.language || "auto",
 		configured,
 		auto: configured && !stored.provider && !stored.model,
-		effective: effective ? { provider: effective.provider, model: effective.model, endpoint: effective.endpoint } : null,
+		effective: effective
+			? { provider: effective.provider, model: effective.model, endpoint: effective.endpoint, declaresAudio: effective.declaresAudio }
+			: null,
 		...(error && !configured ? { error } : {}),
 	};
 }

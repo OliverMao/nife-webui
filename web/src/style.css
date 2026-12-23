@@ -6758,6 +6758,9 @@ html[data-theme="light"] .approval-command {
 .settings-form-status.bad {
 	color: var(--error);
 }
+.settings-form-status.warn {
+	color: var(--warn);
+}
 .settings-form-note {
 	display: flex;
 	align-items: flex-start;

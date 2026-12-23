@@ -172,7 +172,11 @@ const referenceFileInput = ref(null);
 const referenceBusy = ref(false);
 const referenceHint = ref("");
 const referenceDrag = ref(false);
+const referenceWarning = ref("");
+// the flow in flight: its own controller backs the cancel button and the hard timeout
+const referenceAbort = ref(null);
 const REFERENCE_MAX_BYTES = 20 * 1024 * 1024;
+const REFERENCE_TIMEOUT_MS = 150_000;
 const AUDIO_NAME_RE = /\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|webm)$/i;
 
 function pickReferenceFile() {
@@ -262,7 +266,12 @@ async function useReferenceFile(file) {
 		return;
 	}
 	referenceBusy.value = true;
+	referenceWarning.value = "";
 	clearFeedback();
+	const abort = new AbortController();
+	referenceAbort.value = abort;
+	// an omni gateway can hang for a long time; never wait forever, and let the user cancel
+	const signal = AbortSignal.any([controller.signal, abort.signal, AbortSignal.timeout(REFERENCE_TIMEOUT_MS)]);
 	try {
 		referenceHint.value = "正在上传参考音频…";
 		const upload = await fetch(api("tts/reference"), {
@@ -272,7 +281,7 @@ async function useReferenceFile(file) {
 				"x-file-name": encodeURIComponent(file.name || "reference.wav"),
 			},
 			body: file,
-			signal: controller.signal,
+			signal,
 		});
 		if (!upload.ok) {
 			error.value = (await upload.text()).slice(0, 240) || `参考音频上传失败（${upload.status}）`;
@@ -287,7 +296,7 @@ async function useReferenceFile(file) {
 			method: "POST",
 			headers: { "content-type": "audio/wav" },
 			body: wav,
-			signal: controller.signal,
+			signal,
 		});
 		if (!response.ok) {
 			error.value = `参考音频已填入，但转写失败：${(await response.text()).slice(0, 160) || response.status}`;
@@ -295,18 +304,28 @@ async function useReferenceFile(file) {
 		}
 		const data = await response.json();
 		const text = typeof data.text === "string" ? data.text.trim() : "";
+		referenceWarning.value = typeof data.warning === "string" ? data.warning : "";
 		if (text) {
 			form.referenceText = text;
-			status.value = "已填入参考音频与转写文本，点「保存设置」生效。";
+			status.value = "已填入参考音频与转写文本，请核对后点「保存设置」生效。";
 		} else {
 			status.value = "已填入参考音频，但未识别出文本——参考文本可手动填写。";
 		}
 	} catch (err) {
-		if (!controller.signal.aborted) error.value = err instanceof Error ? err.message : "参考音频处理失败";
+		if (controller.signal.aborted) {
+			// the settings dialog is closing; say nothing
+		} else if (abort.signal.aborted) {
+			status.value = "已取消转写；参考音频路径已填入，转写文本可手动填写。";
+		} else if (signal.reason?.name === "TimeoutError") {
+			error.value = `转写超时（超过 ${Math.round(REFERENCE_TIMEOUT_MS / 1000)} 秒）：参考音频已填入，可点「重新载入」后重试或更换转写模型。`;
+		} else {
+			error.value = err instanceof Error ? err.message : "参考音频处理失败";
+		}
 	} finally {
 		referenceBusy.value = false;
 		referenceHint.value = "";
 		referenceDrag.value = false;
+		referenceAbort.value = null;
 	}
 }
 
@@ -477,11 +496,16 @@ onBeforeUnmount(() => {
 					>
 						<span>自定义参考音频（拖拽或点击「选择音频」上传，Omni 模型自动转写；也可填写路径/URL，覆盖上方音色/随机选择）</span>
 						<div class="reference-row">
-							<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="留空则使用上方选择的音色" />
-							<button type="button" class="settings-btn ghost" :disabled="busy || !saved || referenceBusy" @click="pickReferenceFile">选择音频…</button>
+							<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved || referenceBusy" placeholder="留空则使用上方选择的音色" />
+							<button v-if="!referenceBusy" type="button" class="settings-btn ghost" :disabled="busy || !saved" @click="pickReferenceFile">选择音频…</button>
+							<span v-else class="reference-busy" role="status">
+								<span class="reference-spinner" aria-hidden="true"></span>
+								{{ referenceHint }}
+								<button type="button" class="settings-btn ghost" @click="referenceAbort?.abort()">取消</button>
+							</span>
 						</div>
 						<input ref="referenceFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onReferenceFileChange" />
-						<p v-if="referenceBusy" class="settings-form-status">{{ referenceHint }}</p>
+						<p v-if="referenceWarning" class="settings-form-status warn" role="alert">{{ referenceWarning }}</p>
 					</div>
 					<label class="settings-field settings-span-2">
 						<span>参考文本（参考音频说了什么）</span>
@@ -549,5 +573,32 @@ onBeforeUnmount(() => {
 .reference-row .settings-btn {
 	flex-shrink: 0;
 	white-space: nowrap;
+}
+.reference-busy {
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	flex-shrink: 0;
+	white-space: nowrap;
+	color: var(--muted);
+	font-size: 11.5px;
+}
+.reference-spinner {
+	width: 14px;
+	height: 14px;
+	border: 2px solid var(--muted);
+	border-top-color: transparent;
+	border-radius: 50%;
+	animation: reference-spin 0.8s linear infinite;
+}
+@keyframes reference-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	.reference-spinner {
+		animation: none;
+	}
 }
 </style>

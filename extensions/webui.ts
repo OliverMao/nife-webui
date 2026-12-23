@@ -5300,7 +5300,12 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		try {
 			const config = await resolveVoiceInputConfig(await loadVoiceInputConfig());
 			const text = await transcribeWavWithOmni(config, wav, config.language, b);
-			return send(res, 200, JSON.stringify({ text }), "application/json");
+			// A catalog entry without an audio declaration often fronts a gateway that silently
+			// drops the audio part — flag it so the page can tell the user to double-check.
+			const warning = config.declaresAudio
+				? ""
+				: `所选模型 ${config.provider}/${config.model} 未在模型目录中声明音频输入，转写结果可能不准确。`;
+			return send(res, 200, JSON.stringify(warning ? { text, warning } : { text }), "application/json");
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "transcription failed";
 			const unconfigured = /未配置|不在 models\.json|没有配置 baseUrl/.test(message);
