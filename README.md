@@ -216,7 +216,8 @@ bridge unchanged.
 voice / model / format / speed (saved into the `tts` section of models.json; the endpoint and key
 still arrive via the **同步** page). The **音色** list is the single place voices are managed:
 click a row to select it (随机音色 / 跟随默认 / any library voice) and each row carries inline
-编辑 / 删除. **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
+编辑 / 删除 — the voice marked（默认）is the stable anchor and its 编辑 stays disabled (add a new
+voice instead). **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
 transcribes it through `POST /api/voice/transcribe` (the same Omni voice-input model) so the
 reference text fills itself; confirming name + text runs one multipart add that stores the audio
 (a public URL when an upstream is configured). 编辑 changes the name/text and can swap the audio —

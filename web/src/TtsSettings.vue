@@ -266,6 +266,8 @@ async function prepareVoice(file) {
 
 function startEdit(voice) {
 	if (voicesBusy.value || voiceBusy.value || voiceSaving.value || !voice?.id) return;
+	// the default voice is the stable anchor: it is not editable, user-added voices are
+	if (voice.isDefault) return;
 	clearFeedback();
 	voiceForm.value = {
 		mode: "edit",
@@ -564,7 +566,15 @@ onBeforeUnmount(() => {
 					@click="chooseVoice(item.id)"
 				>
 					<span class="voice-row-name">{{ item.name }}<template v-if="item.isDefault">（默认）</template></span>
-					<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="startEdit(item)">编辑</button>
+					<button
+						type="button"
+						class="settings-btn ghost"
+						:disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm || item.isDefault"
+						:title="item.isDefault ? '默认音色不可编辑；要换参考内容请添加新音色' : ''"
+						@click.stop="startEdit(item)"
+					>
+						编辑
+					</button>
 					<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="removeVoice(item)">删除</button>
 				</div>
 			</div>
