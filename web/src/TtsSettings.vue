@@ -1,0 +1,351 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
+import { api } from "./bridge.js";
+
+// Text-to-speech settings, the voice library picker, and a play preview — the voice counterpart of
+// ImageSettings. The endpoint / API key live in the tts section of models.json and arrive through
+// the 同步 page (like imageGen); this form edits the synthesis settings and the cloning reference.
+// Voices are a curated library (its own `ttsVoices` section): pick one, or leave it on the default.
+// An explicit referenceAudio in the form overrides the picked voice; otherwise the active/default
+// voice supplies the reference and synthesis composes the rest automatically.
+const FORMATS = ["wav", "mp3", "flac", "opus", "aac"];
+const REFERENCE_MODES = [
+	{ v: "auto", l: "auto（自动）" },
+	{ v: "url", l: "url（服务端直接下载）" },
+	{ v: "voice", l: "voice（vLLM-Omni 上传）" },
+	{ v: "inline", l: "inline（base64 内联）" },
+	{ v: "input-id", l: "input-id（传统）" },
+];
+const SAMPLE_TEXT = "文章本天成，妙手偶得之。[pause] 粹然无疵瑕，[pause] 岂复须人为？";
+
+const saved = ref(null); // the public tts config the server reports
+const form = reactive({
+	voice: "",
+	model: "",
+	format: "wav",
+	speed: 1,
+	stream: false,
+	referenceMode: "auto",
+	referenceAudio: "",
+	referenceText: "",
+});
+const models = ref([]); // model ids the endpoint serves, for the model dropdown
+const busy = ref(false); // config load/save in flight
+const playing = ref(false); // preview synthesis in flight
+const error = ref("");
+const status = ref("");
+const previewText = ref(SAMPLE_TEXT);
+const previewUrl = ref("");
+const previewError = ref("");
+const previewAudioEl = ref(null);
+const controller = new AbortController();
+let previewObjectUrl = "";
+
+// The voice library: which voice is active ("" = follow default) and the resolved one in use.
+const voices = reactive({ active: "", defaultId: "", resolvedId: "", voices: [] });
+const voicesBusy = ref(false);
+const activeVoice = ref("");
+
+const dirty = computed(() => saved.value !== null && (
+	form.voice.trim() !== (saved.value.voice ?? "")
+	|| form.model.trim() !== (saved.value.model ?? "")
+	|| form.format !== (saved.value.format ?? "wav")
+	|| Number(form.speed) !== Number(saved.value.speed ?? 1)
+	|| form.stream !== (saved.value.stream ?? false)
+	|| form.referenceMode !== (saved.value.referenceMode ?? "auto")
+	|| form.referenceAudio.trim() !== (saved.value.referenceAudio ?? "")
+	|| form.referenceText !== (saved.value.referenceText ?? "")
+));
+const modelOptions = computed(() => {
+	const list = [...models.value];
+	const current = form.model.trim();
+	if (current && !list.includes(current)) list.unshift(current);
+	return list;
+});
+const defaultVoiceName = computed(() => voices.voices.find((voice) => voice.id === voices.defaultId)?.name ?? "");
+const resolvedVoiceName = computed(() => voices.voices.find((voice) => voice.id === voices.resolvedId)?.name ?? "");
+
+function allowLeave() {
+	if (busy.value || playing.value) return false;
+	return !dirty.value || window.confirm("放弃尚未保存的文字转语音设置？");
+}
+defineExpose({ allowLeave });
+
+function clearFeedback() {
+	error.value = "";
+	status.value = "";
+}
+
+function reset() {
+	form.voice = saved.value.voice ?? "";
+	form.model = saved.value.model ?? "";
+	form.format = saved.value.format ?? "wav";
+	form.speed = saved.value.speed ?? 1;
+	form.stream = saved.value.stream ?? false;
+	form.referenceMode = saved.value.referenceMode ?? "auto";
+	form.referenceAudio = saved.value.referenceAudio ?? "";
+	form.referenceText = saved.value.referenceText ?? "";
+	clearFeedback();
+}
+
+function applyVoices(data) {
+	voices.active = typeof data?.active === "string" ? data.active : "";
+	voices.defaultId = typeof data?.defaultId === "string" ? data.defaultId : "";
+	voices.resolvedId = typeof data?.resolvedId === "string" ? data.resolvedId : "";
+	voices.voices = Array.isArray(data?.voices) ? data.voices : [];
+	activeVoice.value = voices.active;
+}
+
+async function load() {
+	busy.value = true;
+	clearFeedback();
+	try {
+		const response = await fetch(api("tts/config"), { signal: controller.signal });
+		if (!response.ok) {
+			error.value =
+				response.status === 400
+					? await response.text()
+					: "无法读取文字转语音配置，请检查连接和 models.json 权限。";
+			return;
+		}
+		saved.value = await response.json();
+		reset();
+	} catch {
+		if (!controller.signal.aborted) error.value = "无法连接 Nife，请稍后重试。";
+	} finally {
+		busy.value = false;
+	}
+}
+
+async function loadVoices() {
+	voicesBusy.value = true;
+	try {
+		const response = await fetch(api("tts/voices"), { signal: controller.signal });
+		if (response.ok) applyVoices(await response.json());
+	} catch {
+		// the picker is supplementary: a failed load must not break the settings page
+	} finally {
+		voicesBusy.value = false;
+	}
+}
+
+async function loadModels() {
+	try {
+		const response = await fetch(api("tts/models"), { signal: controller.signal });
+		if (response.ok) {
+			const data = await response.json();
+			models.value = Array.isArray(data.models) ? data.models.filter((m) => typeof m === "string") : [];
+		}
+	} catch {
+		// the model list is supplementary: a failed load leaves the dropdown on the saved model
+	}
+}
+
+async function selectVoice() {
+	voicesBusy.value = true;
+	try {
+		const response = await fetch(api("tts/voices/select"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ active: activeVoice.value }),
+			signal: controller.signal,
+		});
+		if (response.ok) applyVoices(await response.json());
+	} catch {
+		if (!controller.signal.aborted) error.value = "无法保存音色选择。";
+	} finally {
+		voicesBusy.value = false;
+	}
+}
+
+async function save() {
+	if (!saved.value || !dirty.value || busy.value) return;
+	busy.value = true;
+	clearFeedback();
+	try {
+		const response = await fetch(api("tts/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				voice: form.voice.trim(),
+				model: form.model.trim(),
+				format: form.format,
+				speed: Number(form.speed),
+				stream: form.stream,
+				referenceMode: form.referenceMode,
+				referenceAudio: form.referenceAudio.trim(),
+				referenceText: form.referenceText,
+			}),
+		});
+		if (!response.ok) {
+			error.value =
+				response.status === 400
+					? await response.text()
+					: "无法保存文字转语音配置，请检查连接和 models.json 权限。";
+			return;
+		}
+		saved.value = await response.json();
+		reset();
+		status.value = "已保存，试听与朗读将使用新配置。";
+	} catch {
+		if (!controller.signal.aborted) error.value = "无法连接 Nife，请稍后重试。";
+	} finally {
+		busy.value = false;
+	}
+}
+
+async function preview() {
+	const text = previewText.value.trim();
+	if (!text || playing.value) return;
+	playing.value = true;
+	previewError.value = "";
+	try {
+		const response = await fetch(api("tts"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text }),
+			signal: controller.signal,
+		});
+		if (!response.ok) {
+			previewError.value = (await response.text()).slice(0, 240) || `合成失败（${response.status}）`;
+			return;
+		}
+		const blob = await response.blob();
+		if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+		previewObjectUrl = URL.createObjectURL(blob);
+		previewUrl.value = previewObjectUrl;
+		// The click is a user gesture; play once the element has the new src. Browsers that block
+		// autoplay still show native controls so the clip is one tap away.
+		await nextTick();
+		const audio = previewAudioEl.value;
+		if (audio) void audio.play().catch(() => {});
+	} catch (err) {
+		if (!controller.signal.aborted) previewError.value = err instanceof Error ? err.message : "无法连接 Nife。";
+	} finally {
+		playing.value = false;
+	}
+}
+
+function clearPreview() {
+	if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+	previewObjectUrl = "";
+	previewUrl.value = "";
+	previewError.value = "";
+}
+
+onMounted(() => {
+	void load();
+	void loadVoices();
+	void loadModels();
+});
+onBeforeUnmount(() => {
+	controller.abort();
+	clearPreview();
+});
+</script>
+
+<template>
+	<section class="settings-panel">
+		<header class="settings-panel-head">
+			<div>
+				<h1>文字转语音</h1>
+				<p>配置合成语音、选择音色并直接试听播放。接口地址与 API Key 在 models.json 的 tts 节配置，经「同步」页拉取（与图像生成一致）。</p>
+			</div>
+		</header>
+
+		<div class="settings-form" data-settings-label="合成设置">
+			<div class="settings-section-head"><h2>合成设置</h2></div>
+			<div class="settings-form-grid">
+				<label class="settings-field">
+					<span>模型 model</span>
+					<select v-model="form.model" :disabled="busy || !saved">
+						<option v-for="m in modelOptions" :key="m" :value="m">{{ m }}</option>
+					</select>
+				</label>
+				<label class="settings-field">
+					<span>输出格式 format</span>
+					<select v-model="form.format" :disabled="busy || !saved">
+						<option v-for="item in FORMATS" :key="item" :value="item">{{ item }}</option>
+					</select>
+				</label>
+				<label class="settings-field">
+					<span>语速 speed（0.25–4）</span>
+					<input v-model="form.speed" type="number" min="0.25" max="4" step="0.05" :disabled="busy || !saved" />
+				</label>
+				<label class="settings-check">
+					<input v-model="form.stream" type="checkbox" :disabled="busy || !saved" />
+					<span>流式响应 stream — 边生成边推送 PCM，避免慢合成触发网关超时（524）；输出自动封装为 WAV</span>
+				</label>
+			</div>
+
+			<div class="settings-section-head"><h2>音色</h2></div>
+			<div class="settings-form-grid">
+				<label class="settings-field settings-span-2">
+					<span>音色</span>
+					<select v-model="activeVoice" :disabled="voicesBusy || !voices.voices.length" @change="selectVoice">
+						<option value="">跟随默认音色{{ defaultVoiceName ? `（${defaultVoiceName}）` : "" }}</option>
+						<option v-for="item in voices.voices" :key="item.id" :value="item.id">{{ item.name }}{{ item.isDefault ? "（默认）" : "" }}</option>
+					</select>
+				</label>
+			</div>
+			<p v-if="!voices.voices.length" class="settings-form-status">音色库为空：添加音色后即可在这里选择（未指定时自动使用默认音色）。</p>
+			<p v-else class="settings-form-status">当前使用：{{ resolvedVoiceName || "无" }}<template v-if="form.referenceAudio.trim()">（已填写自定义参考音频，将以它为准）</template></p>
+
+			<details class="settings-advanced">
+				<summary>高级声音克隆（可选）</summary>
+				<div class="settings-form-grid">
+					<label class="settings-field">
+						<span>说话人 voice</span>
+						<input v-model="form.voice" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="default / alloy / 已上传音色名" />
+					</label>
+					<label class="settings-field">
+						<span>参考模式 referenceMode</span>
+						<select v-model="form.referenceMode" :disabled="busy || !saved">
+							<option v-for="item in REFERENCE_MODES" :key="item.v" :value="item.v">{{ item.l }}</option>
+						</select>
+					</label>
+					<label class="settings-field settings-span-2">
+						<span>自定义参考音频（路径/URL，填写则覆盖上方音色）</span>
+						<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="留空则使用上方选择的音色" />
+					</label>
+					<label class="settings-field settings-span-2">
+						<span>参考文本（参考音频说了什么）</span>
+						<textarea v-model="form.referenceText" rows="2" :disabled="busy || !saved" placeholder="参考音频的转录文本"></textarea>
+					</label>
+				</div>
+			</details>
+
+			<p v-if="saved" class="settings-form-status">
+				接口：<code>{{ saved.effective?.url || "未配置" }}</code>
+				<template v-if="saved.hasKey"> · 密钥已配置</template>
+				<template v-else> · 密钥未配置</template>
+			</p>
+
+			<div class="settings-form-actions">
+				<button type="button" class="settings-btn primary" :disabled="!saved || !dirty || busy" @click="save">
+					{{ busy ? "保存中…" : "保存设置" }}
+				</button>
+				<button type="button" class="settings-btn ghost" :disabled="busy" @click="load">重新载入</button>
+			</div>
+			<p v-if="error" class="settings-form-status bad" role="alert">{{ error }}</p>
+			<p v-else-if="status" class="settings-form-status">{{ status }}</p>
+		</div>
+
+		<div class="settings-form" data-settings-label="试听播放">
+			<div class="settings-section-head"><h2>试听播放</h2></div>
+			<label class="settings-field settings-span-2">
+				<span>要合成的文本</span>
+				<textarea v-model="previewText" rows="3" :disabled="playing" placeholder="输入文本，点「生成并播放」"></textarea>
+			</label>
+			<div class="settings-form-actions">
+				<button type="button" class="settings-btn primary" :disabled="playing || !previewText.trim()" @click="preview">
+					{{ playing ? "合成中…" : "生成并播放" }}
+				</button>
+				<button v-if="previewUrl" type="button" class="settings-btn ghost" @click="clearPreview">清除</button>
+			</div>
+			<p v-if="previewError" class="settings-form-status bad" role="alert">{{ previewError }}</p>
+			<audio v-if="previewUrl" ref="previewAudioEl" :src="previewUrl" controls style="width: 100%; margin-top: 8px;"></audio>
+			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色；改了设置或音色请先保存。配置了上游 S3 时，参考音频会自动上传并以公网 URL 合成。</p>
+		</div>
+	</section>
+</template>

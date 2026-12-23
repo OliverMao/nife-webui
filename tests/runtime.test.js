@@ -6,7 +6,17 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ownerPid, sweepCacheTmp } from "../extensions/cache/temporary.ts";
 import { AsrSession, loadAsrConfig, saveAsrConfig } from "../extensions/voice/asr.ts";
-import { loadTtsConfig, saveTtsConfig } from "../extensions/voice/tts.ts";
+import {
+	effectiveCloneMode,
+	loadTtsConfig,
+	localFileFingerprint,
+	normalizeTtsConfig,
+	referenceCacheValid,
+	saveTtsConfig,
+	synthesizeTts,
+	uploadTtsReference,
+	voiceNameForReference,
+} from "../extensions/voice/tts.ts";
 import { RemoteHost } from "../extensions/ssh/transport.ts";
 
 async function scratch(t) {
@@ -90,6 +100,172 @@ test("TTS reference ids are scoped to their provider and stale uploads cannot re
 	assert.equal(latest.referenceInputId, "");
 	assert.equal(latest.voice, "updated");
 	assert.equal(latest.url, "https://second.invalid");
+});
+
+test("TTS voice names are stable, locator-specific and server-safe", () => {
+	const name = voiceNameForReference("/data/refs/My Voice #1.wav");
+	assert.match(name, /^nife-my-voice-1-[0-9a-f]{8}$/);
+	assert.equal(name, voiceNameForReference("/data/refs/My Voice #1.wav"));
+	// the same basename in another directory is a different voice
+	assert.notEqual(name, voiceNameForReference("/other/My Voice #1.wav"));
+	// an unusable basename falls back to a safe placeholder
+	assert.match(voiceNameForReference("???"), /^nife-reference-[0-9a-f]{8}$/);
+});
+
+test("TTS clone mode resolves explicit dialects, cached ids and the auto probe", async t => {
+	// explicit modes need no probe; a cached id keeps the dialect it was uploaded with
+	assert.equal(await effectiveCloneMode({ referenceMode: "voice", referenceAudio: "ref.wav", referenceInputId: "nife-ref", referenceIdKind: "voice" }), "voice");
+	assert.equal(await effectiveCloneMode({ referenceMode: "inline", referenceAudio: "ref.wav" }), "inline");
+	assert.equal(await effectiveCloneMode({ referenceMode: "auto", referenceAudio: "ref.wav", referenceInputId: "old-id", referenceIdKind: "input-id" }), "input-id");
+	assert.equal(await effectiveCloneMode({ referenceMode: "auto" }), "");
+	// url mode hands an http(s) locator to the TTS server untouched; a local path cannot use it
+	assert.equal(await effectiveCloneMode({ referenceMode: "url", referenceAudio: "http://127.0.0.1:9077/uploads/ref.wav" }), "url");
+	assert.equal(await effectiveCloneMode({ referenceMode: "url", referenceAudio: "ref.wav" }), "");
+	// auto prefers a locator the server can fetch itself, over probing
+	assert.equal(await effectiveCloneMode({ referenceMode: "auto", referenceAudio: "http://omni-auto.invalid/ref.wav" }), "url");
+	const previous = globalThis.fetch;
+	t.after(() => {
+		globalThis.fetch = previous;
+	});
+	const calls = [];
+	globalThis.fetch = async url => {
+		calls.push(String(url));
+		return { ok: true, headers: { get: () => "application/json" }, text: async () => '{"voices":["default"],"uploaded_voices":[]}' };
+	};
+	const probed = { referenceMode: "auto", referenceAudio: "ref.wav", url: "http://omni-probe.invalid" };
+	assert.equal(await effectiveCloneMode(probed), "voice");
+	// the probe result caches per origin: the second call makes no request
+	assert.equal(await effectiveCloneMode(probed), "voice");
+	assert.equal(calls.length, 1);
+	assert.match(calls[0], /http:\/\/omni-probe\.invalid\/v1\/audio\/voices$/);
+	// a server without the voice API keeps the legacy upload flow
+	globalThis.fetch = async () => ({ ok: false, status: 404, headers: { get: () => "text/html" }, text: async () => "not found" });
+	assert.equal(await effectiveCloneMode({ referenceMode: "auto", referenceAudio: "ref.wav", url: "http://legacy-probe.invalid" }), "input-id");
+});
+
+test("TTS voice cache invalidates when the local reference file changes", async t => {
+	const dir = await scratch(t);
+	const refFile = join(dir, "voice.wav");
+	await writeFile(refFile, "RIFF-wav-data");
+	const fingerprint = await localFileFingerprint(refFile);
+	assert.ok(fingerprint);
+	const config = { referenceAudio: refFile, referenceInputId: "nife-voice", referenceIdKind: "voice", referenceFingerprint: fingerprint };
+	assert.equal(await referenceCacheValid(config, "voice"), true);
+	// an in-place edit changes size/mtime and forces a re-upload of the same voice name
+	await new Promise(resolve => setTimeout(resolve, 10));
+	await writeFile(refFile, "RIFF-wav-data-longer");
+	assert.notEqual(await localFileFingerprint(refFile), fingerprint);
+	assert.equal(await referenceCacheValid(config, "voice"), false);
+	// a dialect mismatch is invalid too, and URL references never fingerprint
+	assert.equal(await referenceCacheValid({ ...config, referenceIdKind: "input-id" }, "voice"), false);
+	assert.equal(await localFileFingerprint("https://example.com/ref.wav"), "");
+});
+
+test("TTS config validates referenceMode and drops cached uploads with the reference", async t => {
+	const dir = await scratch(t);
+	const previous = process.env.NIFE_CODING_AGENT_DIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
+		else process.env.NIFE_CODING_AGENT_DIR = previous;
+	});
+	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
+	await assert.rejects(saveTtsConfig({ referenceMode: "telepathy" }), /referenceMode must be one of/);
+	const saved = await saveTtsConfig({ url: "http://omni.invalid", referenceMode: "voice", referenceAudio: "voice.wav", referenceText: "hello" });
+	assert.equal(saved.referenceMode, "voice");
+	const withUpload = await saveTtsConfig({
+		referenceInputId: "nife-voice-abcd1234",
+		referenceIdKind: "voice",
+		referenceFingerprint: "123:456",
+	}, saved);
+	assert.equal(withUpload.referenceIdKind, "voice");
+	assert.equal(withUpload.referenceFingerprint, "123:456");
+	// a different reference clears the cached voice, dialect and fingerprint together
+	const changed = await saveTtsConfig({ referenceAudio: "other.wav" }, withUpload);
+	assert.equal(changed.referenceInputId, "");
+	assert.equal(changed.referenceIdKind, "");
+	assert.equal(changed.referenceFingerprint, "");
+	// hub sync payloads carry the new fields through normalizeTtsConfig
+	assert.equal(normalizeTtsConfig({ url: "http://x.invalid", referenceMode: "INLINE" }).referenceMode, "inline");
+	assert.equal(normalizeTtsConfig({}).referenceMode, "auto");
+	assert.throws(() => normalizeTtsConfig({ referenceMode: "nope" }), /referenceMode must be one of/);
+});
+
+test("TTS voice upload posts the multipart form to /v1/audio/voices", async t => {
+	const dir = await scratch(t);
+	const refFile = join(dir, "克隆 样本.wav");
+	await writeFile(refFile, "RIFF-wav");
+	const previousFetch = globalThis.fetch;
+	t.after(() => {
+		globalThis.fetch = previousFetch;
+	});
+	let seen = null;
+	globalThis.fetch = async (url, init) => {
+		seen = { url: String(url), init };
+		return { ok: true, headers: { get: () => "application/json" }, text: async () => '{"success":true,"id":"NIFE-CLONED","voice":{}}' };
+	};
+	const config = { url: "http://omni-upload.invalid", apiKey: "k", referenceAudio: refFile, referenceText: "transcript", referenceMode: "voice" };
+	const uploaded = await uploadTtsReference(config, "voice");
+	assert.equal(uploaded.id, "nife-cloned");
+	assert.equal(uploaded.kind, "voice");
+	assert.equal(uploaded.expiresAt, "");
+	assert.match(seen.url, /\/v1\/audio\/voices$/);
+	assert.equal(seen.init.headers.Authorization, "Bearer k");
+	assert.ok(seen.init.body instanceof FormData);
+	assert.equal(seen.init.body.get("name"), voiceNameForReference(refFile));
+	assert.equal(seen.init.body.get("consent"), "nife-webui");
+	assert.equal(seen.init.body.get("ref_text"), "transcript");
+	const sample = seen.init.body.get("audio_sample");
+	assert.ok(sample instanceof Blob);
+	assert.equal(sample.type, "audio/wav");
+});
+
+test("TTS synthesis carries the cloning payload of the resolved mode", async t => {
+	const dir = await scratch(t);
+	const refFile = join(dir, "ref.wav");
+	await writeFile(refFile, "fake-wav-bytes");
+	const previousFetch = globalThis.fetch;
+	t.after(() => {
+		globalThis.fetch = previousFetch;
+	});
+	const requests = [];
+	globalThis.fetch = async (url, init) => {
+		requests.push(init);
+		return { ok: true, headers: { get: () => "audio/wav" }, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer };
+	};
+	const base = {
+		url: "http://omni-synth.invalid", apiKey: "", model: "fishaudio/drama-3", voice: "default",
+		format: "wav", speed: 1, xVectorOnlyMode: true, referenceAudio: refFile, referenceText: "参考文本",
+	};
+	const lastPayload = () => JSON.parse(requests.at(-1).body);
+	// voice mode: the cached voice name replaces the speaker and ref_text rides along
+	await synthesizeTts({ ...base, referenceMode: "voice", referenceInputId: "nife-ref-abcd1234", referenceIdKind: "voice" }, "你好");
+	let payload = lastPayload();
+	assert.equal(payload.voice, "nife-ref-abcd1234");
+	assert.equal(payload.ref_text, "参考文本");
+	assert.equal(payload.reference, undefined);
+	// inline mode: the bytes travel with the request as a data URL
+	await synthesizeTts({ ...base, referenceMode: "inline" }, "你好");
+	payload = lastPayload();
+	assert.equal(payload.ref_audio, `data:audio/wav;base64,${Buffer.from("fake-wav-bytes").toString("base64")}`);
+	assert.equal(payload.ref_text, "参考文本");
+	// url mode: the locator rides as ref_audio and the TTS server downloads it itself
+	await synthesizeTts({ ...base, referenceMode: "url", referenceAudio: "http://127.0.0.1:9077/uploads/ref.wav" }, "你好");
+	payload = lastPayload();
+	assert.equal(payload.ref_audio, "http://127.0.0.1:9077/uploads/ref.wav");
+	assert.equal(payload.ref_text, "参考文本");
+	assert.equal(payload.voice, "default");
+	// no reference at all: plain synthesis keeps the configured speaker
+	await synthesizeTts({ ...base, referenceAudio: "", referenceText: "" }, "你好");
+	payload = lastPayload();
+	assert.equal(payload.voice, "default");
+	assert.equal(payload.ref_audio, undefined);
+	assert.equal(payload.reference, undefined);
+	// legacy input-id mode keeps its own payload shape
+	await synthesizeTts({ ...base, referenceMode: "input-id", referenceInputId: "inp-1", referenceIdKind: "input-id" }, "你好");
+	payload = lastPayload();
+	assert.deepEqual(payload.reference, { input_id: "inp-1" });
+	assert.equal(payload.reference_text, "参考文本");
+	assert.deepEqual(payload.audio_options, { x_vector_only_mode: true });
 });
 
 test("legacy standalone voice files are adopted into models.json and removed", async t => {

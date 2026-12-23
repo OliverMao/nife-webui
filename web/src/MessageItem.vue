@@ -4,7 +4,7 @@ import BlockItem from "./BlockItem.vue";
 import FileIcon from "./FileIcon.vue";
 import { splitAttachments } from "./files.js";
 import { openViewer } from "./image-viewer.js";
-import { blocksOf, dataUrl, imagesOf, stampOf, textOf } from "./message-utils.js";
+import { audioOf, blocksOf, dataUrl, imagesOf, stampOf, textOf } from "./message-utils.js";
 import { failedTool, groupBlocks, stepLabel } from "./transcript.js";
 
 const props = defineProps({
@@ -62,6 +62,21 @@ const images = computed(() => imagesOf(props.item.message.content));
 const resultImages = computed(() =>
 	props.item.kind === "result" && props.item.message?.toolName === "image_gen" ? imagesOf(props.item.message?.content) : [],
 );
+
+// The tools whose result IS the answer: a generated picture or a spoken clip. Their media is lifted
+// out of the collapsed "Worked" run and shown right under it — in the answer, not buried in a fold.
+const GENERATIVE_TOOLS = new Set(["image_gen", "tts"]);
+const segmentMedia = (segment) => {
+	if (segment.kind !== "process") return [];
+	const media = [];
+	for (const block of segment.blocks) {
+		if (block?.type !== "toolCall" || !GENERATIVE_TOOLS.has(block.name)) continue;
+		const result = props.item.results?.[block.id];
+		if (!result) continue;
+		media.push(...imagesOf(result.content), ...audioOf(result.content));
+	}
+	return media;
+};
 
 // Thinking and tool calls collapse into one row per run, so a message reads as answer-first.
 const segments = computed(() => {
@@ -159,16 +174,28 @@ const noticeText = (message) => {
 
 	<div v-else-if="item.kind === 'assistant'" class="msg assistant">
 		<template v-for="(segment, i) in segments" :key="i">
-			<details v-if="segment.kind === 'process'" class="process" :class="{ failed: segmentFailed(segment) }">
-				<summary>
-					<span class="chev"></span>
-					<span class="tool-verb">Worked</span>
-					<span class="tool-arg ellipsis">{{ stepLabel(segment.counts) }}</span>
-				</summary>
-				<div class="process-body">
-					<BlockItem v-for="(block, j) in segment.blocks" :key="j" :block="block" :results="item.results" />
+			<template v-if="segment.kind === 'process'">
+				<details class="process" :class="{ failed: segmentFailed(segment) }">
+					<summary>
+						<span class="chev"></span>
+						<span class="tool-verb">Worked</span>
+						<span class="tool-arg ellipsis">{{ stepLabel(segment.counts) }}</span>
+					</summary>
+					<div class="process-body">
+						<BlockItem v-for="(block, j) in segment.blocks" :key="j" :block="block" :results="item.results" />
+					</div>
+				</details>
+				<!-- Generated media belongs to the answer: it shows right under the run that made it,
+				     while the run itself stays folded. -->
+				<div v-if="segmentMedia(segment).length > 0" class="answer-media">
+					<template v-for="(media, k) in segmentMedia(segment)" :key="k">
+						<audio v-if="media.type === 'audio'" :src="dataUrl(media)" controls preload="metadata"></audio>
+						<button v-else type="button" class="promoted-image" :aria-label="`Show image ${k + 1}`" @click="openViewer(media)">
+							<img :src="dataUrl(media)" alt="" />
+						</button>
+					</template>
 				</div>
-			</details>
+			</template>
 			<BlockItem v-else :block="segment.block" :results="item.results" />
 		</template>
 		<div v-if="item.message.errorMessage" class="text error">{{ item.message.errorMessage }}</div>

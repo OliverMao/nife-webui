@@ -1,7 +1,7 @@
 <script setup>
 import { computed } from "vue";
 import { openViewer } from "./image-viewer.js";
-import { dataUrl, imagesOf, mdOf, textOf, toolArg, toolLabel } from "./message-utils.js";
+import { dataUrl, mdOf, textOf, toolArg, toolLabel } from "./message-utils.js";
 
 // One content block of an assistant message. Split out so a run of thinking/tool blocks can be
 // collapsed as a group without duplicating the markup.
@@ -10,13 +10,12 @@ const props = defineProps({
 	results: { type: Object, required: true },
 });
 
-// A tool can hand pictures back inside its result content. Only the pictures that ARE the answer
-// (image_gen) show inline here; the intermediate ones a tool picked up along the way (read, and any
-// other non-generating tool) are collected by the material drawer instead, so the transcript stays
-// clean. The text stays the headline either way.
+// A tool's result text is the headline inside this collapsible row. The media a generating tool
+// produced (image_gen pictures, tts clips) IS the answer, not working-out detail, so it is surfaced
+// in the answer flow — right under the run that made it (MessageItem) or in the promoted strip below
+// a folded row (App.vue) — never buried inside here where a click hides it again.
 const result = computed(() => props.results?.[props.block.id]);
 const resultText = computed(() => textOf(result.value?.content));
-const resultImages = computed(() => (props.block.name === "image_gen" ? imagesOf(result.value?.content) : []));
 </script>
 
 <template>
@@ -36,18 +35,6 @@ const resultImages = computed(() => (props.block.name === "image_gen" ? imagesOf
 		<div class="tool-body">
 			<pre class="code">{{ JSON.stringify(block.arguments ?? {}, null, 2) }}</pre>
 			<div v-if="resultText" class="text">{{ resultText }}</div>
-			<div v-if="resultImages.length > 0" class="result-images">
-				<button
-					v-for="(image, i) in resultImages"
-					:key="i"
-					type="button"
-					class="result-image"
-					:aria-label="`Show image ${i + 1}`"
-					@click="openViewer(image)"
-				>
-					<img :src="dataUrl(image)" alt="" />
-				</button>
-			</div>
 		</div>
 	</details>
 </template>

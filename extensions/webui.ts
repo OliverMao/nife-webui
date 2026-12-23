@@ -71,14 +71,46 @@ import {
 	type AsrSession,
 } from "./voice/asr.ts";
 import {
+	effectiveCloneMode,
+	loadReferenceAudio,
 	loadTtsConfig,
+	localFileFingerprint,
+	listTtsModels,
 	normalizeTtsConfig,
 	publicTtsConfig,
+	referenceCacheValid,
 	resolveTtsConfig,
 	saveTtsConfig,
+	type StoredTtsConfig,
 	synthesizeTts,
 	uploadTtsReference,
+	voiceNameForReference,
 } from "./voice/tts.ts";
+import {
+	addTtsVoice,
+	loadTtsVoices,
+	publicTtsVoices,
+	removeTtsVoice,
+	resolveVoiceReference,
+	setDefaultVoice,
+	setActiveVoice,
+	type TtsVoicesConfig,
+} from "./voice/voices.ts";
+import { synthesizeSpeech } from "./voice/synthesize.ts";
+import {
+	generateS3Keys,
+	handleS3Request,
+	normalizeS3ConfigInput,
+	parseS3ConfigRecord,
+	pruneS3Store,
+	putObjectToUpstream,
+	putS3Bytes,
+	resolveUpstream,
+	s3PublicConfig,
+	s3RequestShape,
+	type S3Config,
+	UPLOADS_BUCKET,
+} from "./files/s3.ts";
 
 /** Whatever ctx.model is; the package does not export the model type itself. */
 type AnyModel = NonNullable<ExtensionContext["model"]>;
@@ -146,9 +178,9 @@ type TextBlock = { type: "text"; text: string };
 /**
  * Dropped non-image files. A browser drop never reveals the local path, so the page uploads the
  * bytes and gets one back: the prompt then carries the path and the agent reads it with a tool,
- * exactly like a terminal drop. Files live under the nife cache (`~/.nife/cache/tmp`, shared with
- * the ssh askpass scripts) and are removed when this process exits; the sweep at bridge start
- * deletes whatever dead runs left behind.
+ * exactly like a terminal drop. Drops are stored in the S3 file store (./files/s3.ts) like every
+ * other upload; this cache root stays for the ssh askpass scripts, and the sweep at bridge start
+ * deletes whatever dead runs left behind there.
  */
 const UPLOAD_ROOT = join(dirname(getAgentDir()), "cache", "tmp");
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -385,7 +417,9 @@ interface Bridge {
 	 * visible after the page moves the runtime into the global web-ui directories.
 	 */
 	legacyWorkDir: string | undefined;
-	/** Uploaded drop target for this bridge; created on first drop, removed when the process exits. */
+	/** S3 file store settings; off by default, edited in Settings → 文件存储. */
+	s3Config: S3Config;
+	/** Uploaded drop target for this bridge; only used while the S3 store is off. */
 	uploadDir: string | undefined;
 	/** no_proxy values saved when the page switched the proxy off, so it can be restored. */
 	proxyBypassSaved: { lower: string | undefined; upper: string | undefined } | undefined;
@@ -976,13 +1010,14 @@ function slimMessage(message: TranscriptMessage): TranscriptMessage {
 	if (message.role === "toolResult") {
 		const empty = !message.content || (Array.isArray(message.content) && message.content.length === 0);
 		if (empty) return message;
-		const images = Array.isArray(message.content) ? message.content.filter((block) => block?.type === "image") : [];
-		if (images.length === 0) return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, trimmed: true };
-		// Pictures ride along so a row can show what its tools produced without being unfolded - the
-		// transcript promotes them below the row. The text stays lazy; `trimmed` still marks the
-		// payload, so opening the row fetches the rest. `toolName` rides along too: the page sorts
-		// generated pictures (image_gen, inline) from intermediate ones (read, into the material drawer).
-		return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, content: images, trimmed: true };
+		// Media blocks ride along so a row can show what its tools produced without being unfolded - the
+		// transcript promotes them below the row: generated pictures (image_gen) and speech clips (tts)
+		// render inline, while intermediate pictures a tool picked up along the way (read) go to the
+		// material drawer. The text stays lazy; `trimmed` still marks the payload, so opening the row
+		// fetches the rest. `toolName` rides along too: the page sorts inline media from drawer media.
+		const media = Array.isArray(message.content) ? message.content.filter((block) => block?.type === "image" || block?.type === "audio") : [];
+		if (media.length === 0) return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, trimmed: true };
+		return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, content: media, trimmed: true };
 	}
 	if (!Array.isArray(message.content)) return message;
 	let changed = false;
@@ -4416,6 +4451,25 @@ async function authorized(b: Bridge, req: IncomingMessage, url: URL): Promise<bo
 	return url.searchParams.get("t") === b.token;
 }
 
+/** Local home for uploaded voice-audio files; deliberately outside the TTL-pruned S3 store. */
+const VOICE_AUDIO_DIR = join(dirname(getAgentDir()), "webui", "tts-voices");
+
+/**
+ * Store the audio for a new voice and return the locator synthesis should use: the upstream S3
+ * public URL when one is configured (the TTS server then downloads it directly), else a persistent
+ * local path the bridge reads. The key is generated, never taken from the upload name.
+ */
+async function uploadVoiceAudio(b: Bridge, bytes: Buffer, filename: string): Promise<string> {
+	const extension = extname(filename.split("?")[0]).toLowerCase();
+	const key = `voice-${randomBytes(6).toString("hex")}${/^\.[a-z0-9]{1,5}$/.test(extension) ? extension : ".wav"}`;
+	const upstream = b.s3Config.enabled ? resolveUpstream(b.s3Config) : null;
+	if (upstream) return putObjectToUpstream(upstream, `tts-voices/${key}`, bytes);
+	await mkdir(VOICE_AUDIO_DIR, { recursive: true });
+	const path = join(VOICE_AUDIO_DIR, key);
+	await writeFile(path, bytes);
+	return path;
+}
+
 async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Promise<void> {
 	// `new URL("//x/y")` parses as a scheme-relative host, so the leading slash is collapsed first:
 	// a doubled slash must stay a path, not become a hostname.
@@ -4423,6 +4477,16 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	const { path, mount } = routePath(req, url.pathname);
 	// NIFE_WEBUI_DEBUG=1 shows what a tunnel actually forwarded, prefix included.
 	if (DEBUG && (mount || req.url !== path)) console.error(`webui ${req.method} ${url.pathname} -> ${path}`);
+
+	// The S3-protocol object store owns /{bucket}/{key} once it is enabled in Settings → 文件存储:
+	// every upload lands here and the returned URL is what models fetch. Object reads are public
+	// (a model downloads by bare URL); writes and listings authenticate with SigV4, a presigned URL,
+	// or the bridge token inside handleS3Request. Disabled, the routes stay dark.
+	const s3Shape = b.s3Config.enabled ? s3RequestShape(req.method ?? "", path) : null;
+	if (s3Shape) {
+		await handleS3Request(b, req, res, url, s3Shape, { bridgeAuthorized: (r, u) => authorized(b, r, u) });
+		return;
+	}
 
 	// Static assets carry no session data and are requested without the token.
 	if (req.method === "GET" && !path.startsWith("/api/")) {
@@ -5063,6 +5127,39 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		return send(res, 200, JSON.stringify(publicTtsConfig(stored)), "application/json");
 	}
 
+	// The S3 file store's settings page data. Authenticated like every /api route: the token
+	// already is this bridge's capability. The secret key is never echoed back (hasSecret only).
+	if (req.method === "GET" && path === "/api/s3/config") {
+		return send(res, 200, JSON.stringify(await s3PublicConfig(b)), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/s3/config") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 16 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad body";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		try {
+			let next = normalizeS3ConfigInput(body, b.s3Config);
+			// Enabled without a key pair: mint one now and persist it, so restarts and any S3
+			// tooling keep answering with the same credentials.
+			if (next.enabled && (!next.accessKey || !next.secretKey)) {
+				const keys = generateS3Keys();
+				next = { ...next, accessKey: next.accessKey || keys.accessKey, secretKey: next.secretKey || keys.secretKey };
+			}
+			const prefs = await loadPrefs();
+			prefs.s3 = next;
+			await savePrefs(prefs);
+			b.s3Config = next;
+			void pruneS3Store(next).catch(() => {});
+			return send(res, 200, JSON.stringify(await s3PublicConfig(b)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not save S3 settings");
+		}
+	}
+
 	if (req.method === "POST" && path === "/api/tts/config") {
 		let body: Record<string, unknown>;
 		try {
@@ -5089,42 +5186,113 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		const input = typeof body.text === "string" ? body.text : "";
 		if (!input.trim()) return send(res, 400, "text is empty");
-		let stored = await loadTtsConfig();
-		let config = resolveTtsConfig(stored);
-		if (!config.url) return send(res, 409, "TTS endpoint is not configured (Settings → Voice)");
+		// The whole speak flow — voice-library resolution, upstream staging of a local reference,
+		// server-side reference upload, and the one stale-reference retry — is the shared orchestration
+		// the agent `tts` tool runs too, so the settings preview and agent speech can never diverge.
 		try {
-			// Voice cloning: upload the reference audio once and cache the returned input_id in models.json.
-			if (config.referenceAudio && !config.referenceInputId) {
-				const uploaded = await uploadTtsReference(config);
-				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
-				if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
-					stored = await saveTtsConfig({
-						referenceInputId: uploaded.id,
-						referenceExpiresAt: uploaded.expiresAt,
-					}, config).catch(() => stored);
-				}
-			}
-			let result;
-			try {
-				result = await synthesizeTts(config, input);
-			} catch (error) {
-				const message = error instanceof Error ? error.message : "TTS failed";
-				// A cached reference can expire or be dropped by the server; re-upload once and retry.
-				const expiredReference = Boolean(config.referenceInputId) && /reference|input|expired|not found|404|410/i.test(message);
-				if (!expiredReference || !config.referenceAudio) throw error;
-				const uploaded = await uploadTtsReference(config);
-				config = { ...config, referenceInputId: uploaded.id, referenceExpiresAt: uploaded.expiresAt };
-				if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
-					stored = await saveTtsConfig({
-						referenceInputId: uploaded.id,
-						referenceExpiresAt: uploaded.expiresAt,
-					}, config).catch(() => stored);
-				}
-				result = await synthesizeTts(config, input);
-			}
+			const result = await synthesizeSpeech(input, { s3Config: b.s3Config });
 			return send(res, 200, result.audio, result.contentType);
 		} catch (error) {
-			return send(res, 502, error instanceof Error ? error.message : "TTS failed");
+			const message = error instanceof Error ? error.message : "TTS failed";
+			return send(res, /not configured/i.test(message) ? 409 : 502, message);
+		}
+	}
+
+	// The model ids the configured TTS endpoint serves, for the settings model dropdown. The key
+	// stays server-side; a backend without the route answers an empty list, not a hard failure.
+	if (req.method === "GET" && path === "/api/tts/models") {
+		try {
+			const config = resolveTtsConfig(await loadTtsConfig());
+			if (!config.url) return send(res, 409, "TTS endpoint is not configured");
+			return send(res, 200, JSON.stringify({ models: await listTtsModels(config) }), "application/json");
+		} catch (error) {
+			return send(res, 502, error instanceof Error ? error.message : "could not fetch the model list");
+		}
+	}
+
+	// TTS voice library — the curated cloning voices offered under Settings → 文字转语音. GET lists
+	// them; POST adds one (uploading audio bytes, or registering an existing locator via JSON);
+	// POST …/select picks the active/default voice; DELETE removes one by ?id=.
+	if (req.method === "GET" && path === "/api/tts/voices") {
+		return send(res, 200, JSON.stringify(publicTtsVoices(await loadTtsVoices())), "application/json");
+	}
+
+	if (req.method === "POST" && path === "/api/tts/voices") {
+		try {
+			const voiceId = `voice-${randomBytes(4).toString("hex")}`;
+			const header = (name: string): string => {
+				const value = req.headers[name];
+				if (typeof value !== "string") return "";
+				try {
+					return decodeURIComponent(value);
+				} catch {
+					return value;
+				}
+			};
+			const flag = (name: string): boolean => header(name) === "1" || header(name) === "true";
+			let updated: TtsVoicesConfig;
+			if (/application\/json/i.test(req.headers["content-type"] ?? "")) {
+				const body = await readJson(req, 32 * 1024);
+				const refAudio = typeof body.refAudio === "string" ? body.refAudio.trim() : "";
+				if (!refAudio) return send(res, 400, "refAudio is required");
+				updated = await addTtsVoice({
+					id: voiceId,
+					name: typeof body.name === "string" ? body.name : "",
+					refAudio,
+					refText: typeof body.refText === "string" ? body.refText : "",
+					isDefault: body.isDefault === true || body.isDefault === "1",
+				});
+				if (body.active === true || body.active === "1") updated = await setActiveVoice(voiceId);
+			} else {
+				let bytes: Buffer;
+				try {
+					bytes = await readBody(req, 20 * 1024 * 1024);
+				} catch (error) {
+					const message = error instanceof Error ? error.message : "bad upload";
+					return send(res, message === "body too large" ? 413 : 400, message);
+				}
+				if (!bytes.length) return send(res, 400, "empty audio");
+				const filename = header("x-file-name") || "voice.wav";
+				const refAudio = await uploadVoiceAudio(b, bytes, filename);
+				updated = await addTtsVoice({
+					id: voiceId,
+					name: header("x-voice-name") || sanitizeFileName(filename),
+					refAudio,
+					refText: header("x-ref-text"),
+					isDefault: flag("x-voice-default"),
+				});
+				if (flag("x-voice-active")) updated = await setActiveVoice(voiceId);
+			}
+			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not add voice");
+		}
+	}
+
+	if (req.method === "POST" && path === "/api/tts/voices/select") {
+		let body: Record<string, unknown>;
+		try {
+			body = await readJson(req, 4096);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad body";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		try {
+			let updated = await loadTtsVoices();
+			if (typeof body.active === "string") updated = await setActiveVoice(body.active.trim());
+			if (typeof body.default === "string") updated = await setDefaultVoice(body.default.trim());
+			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not select voice");
+		}
+	}
+
+	if (req.method === "DELETE" && path === "/api/tts/voices") {
+		try {
+			const updated = await removeTtsVoice(url.searchParams.get("id") ?? "");
+			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
+		} catch (error) {
+			return send(res, 400, error instanceof Error ? error.message : "could not remove voice");
 		}
 	}
 
@@ -5148,8 +5316,27 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		if (bytes.length === 0) return send(res, 400, "empty file");
 		try {
+			const key = storedFileName(name);
+			if (b.s3Config.enabled) {
+				// Drops ride the S3 store like every other upload: the page keeps using the returned
+				// path (the agent reads it like a terminal drop) and the URL is model-fetchable. With a
+				// configured upstream (the user's own S3) the object is pushed there too and its public
+				// URL wins; a remote hiccup falls back to the bridge's own URL.
+				const stored = await putS3Bytes(b, UPLOADS_BUCKET, key, bytes);
+				let url = stored.url;
+				const upstream = resolveUpstream(b.s3Config);
+				if (upstream) {
+					try {
+						url = await putObjectToUpstream(upstream, key, bytes);
+					} catch (error) {
+						console.error(`webui: upstream upload failed: ${error instanceof Error ? error.message : error}`);
+					}
+				}
+				return send(res, 200, JSON.stringify({ path: stored.path, name, url }), "application/json");
+			}
+			// Not configured: the original way — a cache dir that dies with the process.
 			const dir = await ensureUploadDir(b);
-			const file = join(dir, storedFileName(name));
+			const file = join(dir, key);
 			await writeFile(file, bytes);
 			return send(res, 200, JSON.stringify({ path: file, name }), "application/json");
 		} catch (error) {
@@ -5999,6 +6186,8 @@ type Prefs = {
 	password?: string;
 	/** The first-start password question was asked, so a skip is not repeated. */
 	passAsked?: boolean;
+	/** S3 file store settings (Settings → 文件存储); absent means the defaults, store off. */
+	s3?: S3Config;
 };
 
 function prefsPath(): string {
@@ -6007,15 +6196,16 @@ function prefsPath(): string {
 
 async function loadPrefs(): Promise<Prefs> {
 	try {
-		const raw = JSON.parse(await readFile(prefsPath(), "utf8")) as { auto?: unknown; password?: unknown; passAsked?: unknown };
+		const raw = JSON.parse(await readFile(prefsPath(), "utf8")) as { auto?: unknown; password?: unknown; passAsked?: unknown; s3?: unknown };
 		return {
 			auto: raw.auto !== false,
 			// a record this build cannot verify is treated as unset: token mode, never a lockout
 			password: parsePasswordRecord(raw.password) ? (raw.password as string) : undefined,
 			passAsked: raw.passAsked === true,
+			s3: parseS3ConfigRecord(raw.s3),
 		};
 	} catch {
-		return { auto: true };
+		return { auto: true, s3: parseS3ConfigRecord(undefined) };
 	}
 }
 
@@ -6779,14 +6969,25 @@ async function listenBridge(server: Server): Promise<number> {
 }
 
 async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> {
-	// Whatever crashed runs left under the cache tmp goes at every start.
-	await sweepCacheTmp(UPLOAD_ROOT);
 	const token = randomBytes(16).toString("hex");
 	const server = createServer();
 	const sessionFile = ctx.sessionManager.getSessionFile();
 	// The auth mode is fixed for the life of the bridge: /webui pass rebuilds it around a new record.
 	const prefs = await loadPrefs();
 	const password = prefs.password && parsePasswordRecord(prefs.password) ? prefs.password : undefined;
+	// The S3 store is opt-in; enabled without a key pair, mint one and persist it so the
+	// credentials survive restarts.
+	let s3Config = prefs.s3 ?? parseS3ConfigRecord(undefined);
+	if (s3Config.enabled && (!s3Config.accessKey || !s3Config.secretKey)) {
+		const keys = generateS3Keys();
+		s3Config = { ...s3Config, accessKey: s3Config.accessKey || keys.accessKey, secretKey: s3Config.secretKey || keys.secretKey };
+		prefs.s3 = s3Config;
+		await savePrefs(prefs);
+	}
+	// Whatever crashed runs left under the cache tmp goes at every start.
+	await sweepCacheTmp(UPLOAD_ROOT);
+	// Expired S3 store objects go too; a slow sweep must not hold the bridge up.
+	void pruneS3Store(s3Config).catch(() => {});
 	const b: Bridge = {
 		api,
 		ctx,
@@ -6807,6 +7008,7 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 		sessionIndexCache: {},
 		projectSessionCache: {},
 		legacyWorkDir: legacyWorkDirOf(ctx.sessionManager.getSessionDir()),
+		s3Config,
 		uploadDir: undefined,
 		proxyBypassSaved: undefined,
 		publicUrls: new Map(),

@@ -40,6 +40,9 @@ export function stampOf(message) {
 
 export const imagesOf = (content) => (Array.isArray(content) ? content.filter((b) => b?.type === "image") : []);
 
+/** Speech clips a tool (tts) handed back; same base64+mimeType shape as image blocks. */
+export const audioOf = (content) => (Array.isArray(content) ? content.filter((b) => b?.type === "audio") : []);
+
 export const dataUrl = (image) => `data:${image.mimeType};base64,${image.data}`;
 
 export const textOf = (content) => {

@@ -7,13 +7,14 @@ import MessageEdit from "./MessageEdit.vue";
 import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
 import ImageSettings from "./ImageSettings.vue";
+import TtsSettings from "./TtsSettings.vue";
 import { api, base, passwordGate, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
 import { createConversations, observeAbort, sendHead } from "./conversations.js";
 import { previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
 import { formatBytes } from "./files.js";
 import { INLINE_MAX_CHARS, INLINE_TOTAL_CHARS, inlineTextOf } from "./inline.js";
-import { blocksOf, dataUrl, imagesOf, textOf } from "./message-utils.js";
+import { audioOf, blocksOf, dataUrl, imagesOf, textOf } from "./message-utils.js";
 import { closeViewer, openViewer, viewerImage } from "./image-viewer.js";
 import {
 	IMAGE_MAX_COUNT,
@@ -434,6 +435,24 @@ const modelhubLastSync = computed(() => {
 	const records = Object.values(modelhubConfig.lastSync ?? {});
 	return records.length ? records.reduce((best, item) => (String(item.at) > String(best.at) ? item : best)) : null;
 });
+// S3 file store (Settings → 文件存储): opt-in object storage. When enabled, every upload (page
+// drops, voice references, images) lands in the store and comes back as a URL models can download
+// themselves; when off, uploads keep the legacy cache-dir flow. Keys live on the bridge
+// (webui.json); the secret is never echoed back to the page.
+const s3Config = reactive({
+	enabled: false,
+	accessKey: "", secretKey: "", hasSecret: false, secretFromEnv: false,
+	ttlDays: 7, maxMb: 256,
+	endpointLocal: "", endpointPublic: "", buckets: [],
+	upstream: { endpoint: "", bucket: "", region: "us-east-1", accessKey: "", secretKey: "", hasSecret: false, publicBase: "", active: false },
+});
+const s3Busy = ref(false);
+const s3Error = ref("");
+const s3UpstreamPreview = computed(() => {
+	const up = s3Config.upstream;
+	const base = (up.publicBase || `${up.endpoint}/${up.bucket}`).replace(/\/+$/, "");
+	return base ? `${base}/文件名` : "";
+});
 // The model manager: the catalog as rows, with create/edit/delete backed by models.json.
 const modelManager = ref(null); // { models, providers, path, writable, warning }
 const modelManagerBusy = ref(false);
@@ -494,6 +513,7 @@ const appSettings = reactive(readStoredSettings());
 const settingsOpen = ref(false);
 const settingsTab = ref("general");
 const imageSettings = ref(null);
+const ttsSettings = ref(null);
 const updateBusy = ref(false);
 const codemodeBusy = ref(false);
 let updateNotified = false;
@@ -520,6 +540,8 @@ const settingsTabs = [
 	{ id: "shortcuts", label: "快捷键", group: "", icon: "keyboard", keywords: "shortcut keybinding keyboard shift tab ctrl model thinking mode work chat 快捷键 键盘 按键 思考强度 切换模型 工作模式" },
 	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input speech microphone agent voice barge in interrupt tts read aloud behavior 语音 输入 识别 麦克风 朗读 打断 停顿 延迟" },
 	{ id: "images", label: "图像生成", group: "", icon: "image", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen" },
+	{ id: "tts", label: "文字转语音", group: "", icon: "speaker", keywords: "tts text to speech voice model format speed reference preview play synthesize 文字转语音 合成 试听 播放 语音 模型 格式 语速 参考 克隆" },
+	{ id: "files", label: "文件存储", group: "", icon: "database", keywords: "s3 file storage upload bucket object url 文件 存储 上传 桶 对象 直链 模型下载" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
 	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen asr tts 图像生成 语音" },
 	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
@@ -551,6 +573,11 @@ const SETTINGS_INDEX = [
 	{ tab: "shortcuts", label: "快捷键", keywords: "shortcut keybinding keyboard shift tab ctrl m l 快捷键 键盘 按键 思考强度 切换模型 工作模式 启用" },
 	{ tab: "voice", label: "Agent 语音", keywords: "agent voice barge in interrupt voice interruption silence delay send after pause 打断 停顿 延迟" },
 	{ tab: "images", label: "图像生成", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen 图片生成" },
+	{ tab: "tts", label: "试听播放", keywords: "tts preview play synthesize audio 试听 播放 合成 语音" },
+	{ tab: "tts", label: "合成设置", keywords: "tts voice model format speed reference clone 语音 模型 格式 语速 参考 克隆" },
+	{ tab: "files", label: "启用 S3 文件存储", keywords: "s3 enable file storage upload 启用 文件 存储 上传 直链" },
+	{ tab: "files", label: "S3 密钥", keywords: "s3 access key secret credentials 密钥 访问 签名" },
+	{ tab: "files", label: "保留与限额", keywords: "s3 ttl retention max size days mb 保留 天数 上限 清理" },
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
@@ -639,6 +666,7 @@ async function openSettings(tab = "general") {
 	settingsQuery.value = "";
 	menu.value = null;
 	if (tab === "sync") void loadModelhubConfig();
+	if (tab === "files") void loadS3Config();
 	if (tab === "models") await openModelManager();
 	else if (!modelManager.value) void loadModelManager();
 	if (tab === "devices" && !hostsLoaded.value) await loadHosts({ force: true });
@@ -662,7 +690,7 @@ async function logout() {
 }
 
 function closeSettings() {
-	if (modelManagerBusy.value || imageSettings.value?.allowLeave() === false) return;
+	if (modelManagerBusy.value || imageSettings.value?.allowLeave() === false || ttsSettings.value?.allowLeave() === false) return;
 	if (modelForm.value && modelFormDirty.value && !window.confirm("Discard unsaved changes?")) return;
 	settingsOpen.value = false;
 	settingsTab.value = "general";
@@ -675,7 +703,7 @@ function closeSettings() {
 }
 
 async function switchSettingsTab(tab) {
-	if (tab !== "images" && imageSettings.value?.allowLeave() === false) return;
+	if ((tab !== "images" && imageSettings.value?.allowLeave() === false) || (tab !== "tts" && ttsSettings.value?.allowLeave() === false)) return;
 	if (tab === "sync") void loadModelhubConfig();
 	if (tab === "models") {
 		if (!modelManager.value) await openModelManager();
@@ -689,7 +717,7 @@ async function switchSettingsTab(tab) {
 }
 
 async function openSettingsResult(row) {
-	if (row.tab !== "images" && imageSettings.value?.allowLeave() === false) return;
+	if ((row.tab !== "images" && imageSettings.value?.allowLeave() === false) || (row.tab !== "tts" && ttsSettings.value?.allowLeave() === false)) return;
 	settingsQuery.value = "";
 	if (row.tab === "models" && modelForm.value) {
 		cancelModelForm();
@@ -1849,24 +1877,25 @@ const rowWorking = (row) => {
 };
 
 /**
- * The pictures a process row carried, in step order. A generated image is the answer, not the
- * working out: the strip below the row shows them while the row stays folded, and the click opens
- * the shared overlay. Only image_gen pictures are promoted - the intermediate ones a tool picked up
- * along the way (read, and friends) are collected by the material drawer instead, so a session full
- * of inspection renders does not scatter thumbnails down the transcript. Slimmed tool results keep
- * their image blocks and `toolName` (see the bridge), so this works right after a load.
+ * The media a process row produced, in step order. A generated picture or a spoken clip is the
+ * answer, not the working out: the strip below the row shows them while the row stays folded - an
+ * image click opens the shared overlay, a clip plays right there. Only generating tools (image_gen,
+ * tts) are promoted; the intermediate pictures a tool picked up along the way (read, and friends)
+ * go to the material drawer instead, so a session full of inspection renders does not scatter
+ * thumbnails down the transcript. Slimmed tool results keep their media blocks and `toolName` (see
+ * the bridge), so this works right after a load.
  */
-function promotedImages(row) {
+const GENERATIVE_TOOLS = new Set(["image_gen", "tts"]);
+function promotedMedia(row) {
 	if (row.kind !== "process") return [];
 	const out = [];
+	const collect = (toolName, content) => {
+		if (!GENERATIVE_TOOLS.has(toolName)) return;
+		out.push(...imagesOf(content), ...audioOf(content));
+	};
 	for (const step of row.steps) {
-		if (step.kind === "result") {
-			if (step.message?.toolName === "image_gen") out.push(...imagesOf(step.message?.content));
-		} else {
-			for (const result of Object.values(step.results ?? {})) {
-				if (result?.toolName === "image_gen") out.push(...imagesOf(result?.content));
-			}
-		}
+		if (step.kind === "result") collect(step.message?.toolName, step.message?.content);
+		else for (const result of Object.values(step.results ?? {})) collect(result?.toolName, result?.content);
 	}
 	return out;
 }
@@ -5545,6 +5574,83 @@ async function saveModelhubSettings({ silent = false } = {}) {
 		modelhubBusy.value = false;
 	}
 }
+
+function applyS3Config(data) {
+	s3Config.enabled = Boolean(data?.enabled);
+	s3Config.accessKey = typeof data?.accessKey === "string" ? data.accessKey : "";
+	s3Config.secretKey = "";
+	s3Config.hasSecret = Boolean(data?.hasSecret);
+	s3Config.secretFromEnv = Boolean(data?.secretFromEnv);
+	s3Config.ttlDays = Number.isFinite(Number(data?.ttlDays)) ? Number(data.ttlDays) : 7;
+	s3Config.maxMb = Number.isFinite(Number(data?.maxMb)) ? Number(data.maxMb) : 256;
+	s3Config.endpointLocal = typeof data?.endpointLocal === "string" ? data.endpointLocal : "";
+	s3Config.endpointPublic = typeof data?.endpointPublic === "string" ? data.endpointPublic : "";
+	s3Config.buckets = Array.isArray(data?.buckets) ? data.buckets : [];
+	const up = data?.upstream && typeof data.upstream === "object" ? data.upstream : null;
+	s3Config.upstream.endpoint = typeof up?.endpoint === "string" ? up.endpoint : "";
+	s3Config.upstream.bucket = typeof up?.bucket === "string" ? up.bucket : "";
+	s3Config.upstream.region = typeof up?.region === "string" && up.region ? up.region : "us-east-1";
+	s3Config.upstream.accessKey = typeof up?.accessKey === "string" ? up.accessKey : "";
+	s3Config.upstream.secretKey = "";
+	s3Config.upstream.hasSecret = Boolean(up?.hasSecret);
+	s3Config.upstream.publicBase = typeof up?.publicBase === "string" ? up.publicBase : "";
+	s3Config.upstream.active = Boolean(up?.active);
+}
+async function loadS3Config() {
+	s3Error.value = "";
+	try {
+		const response = await fetch(api("s3/config"));
+		if (!response.ok) throw new Error((await response.text()).slice(0, 200) || "could not load S3 settings");
+		applyS3Config(await response.json());
+	} catch (error) {
+		s3Error.value = error instanceof Error ? error.message : "could not load S3 settings";
+	}
+}
+async function saveS3Settings() {
+	if (s3Busy.value) return false;
+	s3Busy.value = true;
+	s3Error.value = "";
+	const body = {
+		enabled: s3Config.enabled,
+		accessKey: s3Config.accessKey.trim(),
+		ttlDays: Number(s3Config.ttlDays),
+		maxMb: Number(s3Config.maxMb),
+	};
+	// a blank secret keeps the stored one
+	if (s3Config.secretKey.trim()) body.secretKey = s3Config.secretKey.trim();
+	// the upstream block: endpoint/bucket/keys; a blank secret keeps the stored one
+	const upstream = {
+		endpoint: s3Config.upstream.endpoint.trim(),
+		bucket: s3Config.upstream.bucket.trim(),
+		region: s3Config.upstream.region.trim(),
+		accessKey: s3Config.upstream.accessKey.trim(),
+		publicBase: s3Config.upstream.publicBase.trim(),
+	};
+	if (s3Config.upstream.secretKey.trim()) upstream.secretKey = s3Config.upstream.secretKey.trim();
+	body.upstream = upstream;
+	try {
+		const response = await fetch(api("s3/config"), {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body),
+		});
+		if (!response.ok) throw new Error((await response.text()).slice(0, 240) || "could not save S3 settings");
+		applyS3Config(await response.json());
+		showNotice("文件存储设置已保存");
+		return true;
+	} catch (error) {
+		s3Error.value = error instanceof Error ? error.message : "could not save S3 settings";
+		return false;
+	} finally {
+		s3Busy.value = false;
+	}
+}
+async function toggleS3Enabled() {
+	const next = !s3Config.enabled;
+	s3Config.enabled = next;
+	// the switch takes effect immediately; a failed save puts it back
+	if (!(await saveS3Settings())) s3Config.enabled = !next;
+}
 // One sync per settings page: save whatever is in the credential form (a blank
 // password keeps the stored one) and pull only this page's document(s). Other pages
 // use the credentials already saved from the 模型 tab; re-typing them is only needed
@@ -6734,17 +6840,13 @@ onBeforeUnmount(() => {
 						</details>
 						<!-- A picture the row produced belongs to the answer, not to the fold: it shows
 						     here, below the row, while the row stays collapsed. -->
-						<div v-if="row.kind === 'process' && promotedImages(row).length > 0" class="promoted-images">
-							<button
-								v-for="(image, i) in promotedImages(row)"
-								:key="i"
-								type="button"
-								class="promoted-image"
-								:aria-label="`Show image ${i + 1}`"
-								@click="openViewer(image)"
-							>
-								<img :src="dataUrl(image)" alt="" />
-							</button>
+						<div v-if="row.kind === 'process' && promotedMedia(row).length > 0" class="promoted-images">
+							<template v-for="(media, i) in promotedMedia(row)" :key="i">
+								<audio v-if="media.type === 'audio'" :src="dataUrl(media)" controls preload="metadata"></audio>
+								<button v-else type="button" class="promoted-image" :aria-label="`Show image ${i + 1}`" @click="openViewer(media)">
+									<img :src="dataUrl(media)" alt="" />
+								</button>
+							</template>
 						</div>
 						<MessageEdit
 							v-if="isEditing(row)"
@@ -7711,6 +7813,14 @@ onBeforeUnmount(() => {
 								<rect x="1.8" y="4.2" width="12.4" height="7.6" rx="1.6" />
 								<path d="M4.3 6.7h.01M6.9 6.7h.01M9.5 6.7h.01M11.9 6.7h.01M4.3 8.9h.01M6.9 8.9h.01M9.5 8.9h.01M11.9 8.9h.01M5.8 10.6h4.4" />
 							</svg>
+							<svg v-else-if="tab.icon === 'database'" viewBox="0 0 16 16" aria-hidden="true">
+								<ellipse cx="8" cy="4" rx="5" ry="1.8" />
+								<path d="M3 4v8c0 1 2.2 1.8 5 1.8s5-.8 5-1.8V4M3 8c0 1 2.2 1.8 5 1.8s5-.8 5-1.8" />
+							</svg>
+							<svg v-else-if="tab.icon === 'speaker'" viewBox="0 0 16 16" aria-hidden="true">
+								<path d="M3 6.2h2.4L9 3.2v9.6L5.4 9.8H3z" />
+								<path d="M11.4 5.6a3.4 3.4 0 0 1 0 4.8M13.4 3.8a6 6 0 0 1 0 8.4" />
+							</svg>
 							<svg v-else viewBox="0 0 16 16" aria-hidden="true">
 								<circle cx="8" cy="8" r="5.5" />
 								<path d="M8 7.2v3.2M8 5.2v.2" />
@@ -8019,7 +8129,7 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>语音</h1>
-								<p>语音输入和朗读的行为设置。接口地址与模型配置在「同步」页统一管理。</p>
+								<p>语音输入和朗读的行为设置。文字转语音的合成配置与试听播放见「文字转语音」标签；接口地址与 API Key 在「同步」页统一管理。</p>
 							</div>
 						</header>
 
@@ -8082,6 +8192,128 @@ onBeforeUnmount(() => {
 					</section>
 
 					<ImageSettings v-else-if="settingsTab === 'images'" ref="imageSettings" />
+
+					<TtsSettings v-else-if="settingsTab === 'tts'" ref="ttsSettings" />
+
+					<section v-else-if="settingsTab === 'files'" class="settings-panel">
+						<header class="settings-panel-head">
+							<div>
+								<h1>文件存储</h1>
+								<p>启用后，所有上传文件（拖拽附件、语音参考、图像等）都进入 S3 对象存储，并得到一个模型可直接下载的 URL；配置了上游 S3 时同时推送到你的服务并返回公网地址。未启用时沿用原有临时目录方式。</p>
+							</div>
+						</header>
+
+						<div class="settings-section" data-settings-label="S3 文件存储">
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">启用 S3 文件存储</span>
+									<span class="settings-row-desc">上传后返回 URL（如 http://127.0.0.1:端口/bucket/key），发给模型即可，模型自己下载。写入需要 SigV4 签名或 bridge token；对象读取公开。</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: s3Config.enabled }"
+									role="switch"
+									:aria-checked="s3Config.enabled"
+									:disabled="s3Busy"
+									@click="toggleS3Enabled"
+								>
+									<span></span>
+								</button>
+							</div>
+						</div>
+
+						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="上游 S3">
+							<div class="settings-section-head"><h2>上游 S3（可选）</h2></div>
+							<p class="mm-sync-note mm-sync-note-sub">填写后，上传会同时用 SigV4 签名推送（path-style）到你的 S3 服务，并返回公网地址——直接发给模型，任何机器都能下载，无需 tunnel。留空则只用 bridge 本地存储。</p>
+							<div class="settings-form-grid">
+								<label class="settings-field">
+									<span>Endpoint</span>
+									<input v-model="s3Config.upstream.endpoint" type="url" placeholder="https://s3fs.example.com" spellcheck="false" autocomplete="off" />
+								</label>
+								<label class="settings-field">
+									<span>Bucket</span>
+									<input v-model="s3Config.upstream.bucket" type="text" placeholder="nife" spellcheck="false" autocomplete="off" />
+								</label>
+								<label class="settings-field">
+									<span>Region</span>
+									<input v-model="s3Config.upstream.region" type="text" placeholder="us-east-1" spellcheck="false" autocomplete="off" />
+								</label>
+								<label class="settings-field">
+									<span>公网 Base URL</span>
+									<input v-model="s3Config.upstream.publicBase" type="text" placeholder="默认 endpoint/bucket" spellcheck="false" autocomplete="off" />
+								</label>
+								<label class="settings-field">
+									<span>AccessKey</span>
+									<input v-model="s3Config.upstream.accessKey" type="text" spellcheck="false" autocomplete="off" placeholder="留空则不启用上游" />
+								</label>
+								<label class="settings-field">
+									<span>SecretKey<template v-if="s3Config.upstream.hasSecret">（已保存）</template></span>
+									<input v-model="s3Config.upstream.secretKey" type="password" autocomplete="new-password" :placeholder="s3Config.upstream.hasSecret ? '已保存——留空则保留' : '无需则留空'" />
+								</label>
+							</div>
+							<p v-if="s3Config.upstream.active" class="settings-form-status">下载前缀：<code>{{ s3UpstreamPreview }}</code></p>
+						</div>
+
+						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="S3 端点">
+							<div class="settings-section-head"><h2>端点</h2></div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">本地端点</span>
+									<span class="settings-row-desc"><code>{{ s3Config.endpointLocal }}</code></span>
+								</div>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">公网端点</span>
+									<span v-if="s3Config.endpointPublic" class="settings-row-desc"><code>{{ s3Config.endpointPublic }}</code> —— 跨机器的模型用这个地址下载。</span>
+									<span v-else class="settings-row-desc">未发布 tunnel：仅本机模型可下载。需要跨机器时在侧栏底部发布端口。</span>
+								</div>
+							</div>
+						</div>
+
+						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="S3 密钥与限额">
+							<div class="settings-section-head"><h2>密钥与限额</h2></div>
+							<div class="settings-form-grid">
+								<label class="settings-field">
+									<span>AccessKey</span>
+									<input v-model="s3Config.accessKey" type="text" spellcheck="false" autocomplete="off" placeholder="留空则自动生成" />
+								</label>
+								<label class="settings-field">
+									<span>SecretKey<template v-if="s3Config.hasSecret">（已保存）</template></span>
+									<input v-model="s3Config.secretKey" type="password" autocomplete="new-password" :placeholder="s3Config.hasSecret ? '已保存——留空则保留' : '留空则自动生成'" />
+								</label>
+								<label class="settings-field">
+									<span>保留天数</span>
+									<input v-model="s3Config.ttlDays" type="number" min="0" max="3650" step="1" />
+								</label>
+								<label class="settings-field">
+									<span>单对象上限（MB）</span>
+									<input v-model="s3Config.maxMb" type="number" min="1" max="10240" step="1" />
+								</label>
+							</div>
+							<p v-if="s3Config.secretFromEnv" class="settings-form-status">SecretKey 由环境变量 <code>NIFE_WEBUI_S3_SECRET_KEY</code> 指定，界面中的修改不会生效。</p>
+							<p class="mm-sync-note mm-sync-note-sub">本地存储的保留/限额与密钥。保留 0 天 = 不自动清理，启动时清除超期对象。标准 S3 工具（aws cli / boto3）用 AccessKey/SecretKey 直连本地端点；页面上传走 bridge 认证，无需签名。</p>
+						</div>
+
+						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="存储桶">
+							<div class="settings-section-head"><h2>存储桶</h2></div>
+							<div v-if="s3Config.buckets.length" class="settings-form-grid">
+								<div v-for="bucket in s3Config.buckets" :key="bucket" class="settings-field">
+									<span>{{ bucket }}</span>
+									<code>{{ s3Config.endpointLocal }}/{{ bucket }}/</code>
+								</div>
+							</div>
+							<p v-else class="settings-empty">还没有存储桶：页面上传会自动写入 uploads 桶；其他桶用 S3 客户端创建（PUT /桶名）。</p>
+						</div>
+
+						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="保存文件存储设置">
+							<div class="settings-form-actions">
+								<button type="button" class="settings-btn primary" :disabled="s3Busy" @click="saveS3Settings()">{{ s3Busy ? "保存中…" : "保存" }}</button>
+							</div>
+							<p v-if="s3Error" class="mm-error" role="alert">{{ s3Error }}</p>
+						</div>
+					</section>
 
 					<section v-else-if="settingsTab === 'devices'" class="settings-panel">
 						<header class="settings-panel-head">

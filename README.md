@@ -29,6 +29,7 @@ WEBUI_TARGET=http://127.0.0.1:PORT npm run dev
 extensions/webui.ts   server: HTTP + SSE, ctx.ui interception, event forwarding
 extensions/voice/asr.ts  voice input: streaming ASR clients (ws / realtime / whisper-http) + SSE events
 extensions/voice/tts.ts  text-to-speech proxy: POST /v1/audio/speech, reference upload + cloning
+extensions/files/s3.ts   S3-protocol object store: every upload gets a URL a model can fetch
 extensions/nife-image-gen.ts  the image_gen tool: generate / edit / reference pictures -> .gen/image
 extensions/cache-policy.ts   temp policy: TMPDIR/TEMP/TMP -> ~/.nife/cache/tmp, start sweep, prompt line
 extensions/cache/temporary.ts  shared cleanup for temporary uploads and SSH credentials
@@ -186,6 +187,135 @@ bytes), proxied by the bridge at `POST /api/tts` so the key never reaches the pa
 llama.cpp TTS models expose. Env overrides: `NIFE_WEBUI_TTS_URL`, `NIFE_WEBUI_TTS_KEY` (or
 `NIFE_WEBUI_TTS_API_KEY`), `NIFE_WEBUI_TTS_MODEL`, `NIFE_WEBUI_TTS_VOICE`, `NIFE_WEBUI_TTS_FORMAT`,
 `NIFE_WEBUI_TTS_SPEED`.
+
+**Voice cloning** (`referenceAudio` + `referenceText` in the `tts` section) is driven by
+`referenceMode`, which picks how the reference reaches the server:
+
+- `auto` (default) — an `http(s)` locator goes out as `url` (the TTS server downloads it itself);
+  a **local** locator with an active upstream S3 store is pushed there automatically first (the
+  upload is fingerprint-cached under `tts-ref/` and the URL carries a `?v=` tag against CDN
+  staleness), so the request rides as `url` too — the bridge composes the whole thing and nobody
+  wires URLs by hand; otherwise probe `GET /v1/audio/voices` once per origin: a vLLM-Omni answer
+  selects the `voice` flow, anything else keeps the legacy `input-id` flow.
+- `url` — the reference is already a URL the TTS server can fetch (e.g. one from the bridge's S3
+  file store, below): it rides as `ref_audio` unchanged, plus `ref_text`. Requires an `http(s)`
+  `referenceAudio`; nothing is downloaded or uploaded through the bridge.
+- `voice` — vLLM-Omni (Fish Audio Drama 3, Fish Speech S2 Pro, …): the reference is uploaded once
+  to `POST /v1/audio/voices` (multipart `audio_sample`/`name`/`consent`/`ref_text`, ≤10 MB) and its
+  name is cached; synthesis sends `voice: <name>` + `ref_text`. Voices persist server-side across
+  restarts (`SPEAKER_SAMPLES_DIR`, default `~/.cache/vllm-omni/speakers`). Editing the local
+  reference file in place invalidates the cached name (mtime + size fingerprint) and re-uploads.
+- `inline` — the reference bytes ride with every request as a `data:` URL in `ref_audio` (+
+  `ref_text`); nothing is uploaded ahead of time.
+- `input-id` — the legacy Unsloth / Qwen3-TTS style: upload once to `POST /api/inference/audio/inputs`,
+  cache the `input_id`, synthesis adds `reference: {input_id}`, `reference_text`,
+  `audio_options: {x_vector_only_mode}`.
+
+Env override: `NIFE_WEBUI_TTS_REFERENCE_MODE`. A vLLM-Omni server also accepts `ref_audio` as an
+`http(s)` URL, a base64 `data:` URL, or a `file://` path (the server needs
+`--allowed-local-media-path` for the last one); the bridge's `url` and `inline` modes cover the
+first two. For Drama 3 set `model` to the served name (`fishaudio/drama-3`, or leave it empty),
+`voice` to `default` when not cloning, and `format` to `wav` (44.1 kHz mono output; `aac` is not a
+server format). Speaker tags (`<|speaker:0|>` … `<|speaker:15|>`) and event tags (`[sighs]`,
+`[laughs]`, …) are plain `input` text and pass through the bridge unchanged.
+
+**Settings UI**: the 设置 → **文字转语音** tab is the voice counterpart of **图像生成** — it edits
+voice / model / format / speed and the voice-cloning reference (saved into the `tts` section of
+models.json; the endpoint and key still arrive via the **同步** page). Below the form, the
+**试听播放** section takes any text, synthesizes it through `POST /api/tts` and plays the clip
+directly in the browser, so the configured voice can be heard without leaving the settings. The
+preview uses the saved settings — save first after changing them.
+
+**Voice library (音色列表)**: TTS keeps a curated list of cloning voices in the `ttsVoices` section
+of models.json (`extensions/voice/voices.ts`) — each voice is a name, a reference locator
+(`refAudio`, an http(s) URL or a local path) and its transcript (`refText`), and one is the default.
+The settings tab's 音色 dropdown picks the active voice; synthesis resolves the reference as
+*explicit `referenceAudio` in the tts config → the active voice → the default voice → no reference*,
+so a voice is always available without filling reference fields by hand. Managing the library is an
+API (the bridge is authenticated like every `/api` route):
+
+```
+GET    /api/tts/voices            list (active / defaultId / resolvedId / voices)
+POST   /api/tts/voices            add — multipart/octet-stream uploads the audio (to the S3 upstream
+                                  when configured, else a persistent local path under
+                                  ~/.nife/webui/tts-voices); JSON {name,refAudio,refText,isDefault}
+                                  registers an existing locator. Headers x-file-name / x-voice-name /
+                                  x-ref-text / x-voice-default / x-voice-active for the upload form.
+POST   /api/tts/voices/select     {active?, default?} — pick the voice / change the default ("" = follow default)
+DELETE /api/tts/voices?id=<id>    remove a voice
+```
+
+Voice audio uploaded while an S3 upstream is configured becomes a public URL the TTS server
+downloads directly (url mode); the local fallback path is read by the bridge. Uploaded voice audio is
+kept outside the TTL-pruned S3 store, so library voices are not swept.
+
+## S3 file store
+
+An **opt-in** object store (Settings → 文件存储, `extensions/files/s3.ts`). While it is off the
+bridge behaves exactly as before: `/{bucket}/{key}` routes stay dark and page drops
+(`POST /api/upload`) use the legacy cache dir. Enabled, every upload — drops, voice references,
+images — lands in the S3 store and comes back as a URL a model can download itself, so handing a
+model a file is handing it that URL:
+
+```
+PUT    /{bucket}            CreateBucket          DELETE /{bucket}/{key}   DeleteObject
+HEAD   /{bucket}            HeadBucket            GET    /{bucket}         ListObjectsV2 (XML)
+PUT    /{bucket}/{key}      PutObject (streamed)  GET    /{bucket}/{key}   GetObject (public, Range)
+POST   /{bucket}?uploads    501 (no multipart)    HEAD   /{bucket}/{key}   HeadObject (public)
+```
+
+The settings live in the `s3` record of `webui.json` (enable switch, AccessKey/SecretKey, retention
+days, per-object MB cap) and are edited on the 文件存储 settings page; enabling without a key pair
+mints and persists one. Env overrides stay per-call: `NIFE_WEBUI_S3_ACCESS_KEY` /
+`NIFE_WEBUI_S3_SECRET_KEY` (the pair wins over the stored one), `NIFE_WEBUI_S3_TTL_DAYS`
+(default 7, `0` disables the start sweep), `NIFE_WEBUI_S3_MAX_MB` (default 256).
+
+**Upstream S3** (optional): point the store at your own S3 service (rustfs/MinIO/…) and uploads are
+pushed there with a signed PUT (path-style, SigV4) instead of staying local-only. The page and the
+models then get the upstream's public URL — `公网 Base URL` + `/` + key (defaults to
+`endpoint/bucket`) — which any machine can download, no tunnel involved. The local copy still lands
+in the `uploads` bucket (the agent reads drops by path), and a remote hiccup falls back to the
+bridge's own URL. Configure it on the 文件存储 page (上游 S3 section) or in `webui.json`:
+
+```json
+"s3": {
+  "enabled": true,
+  "upstream": {
+    "endpoint": "https://s3.example.com", "bucket": "files", "region": "us-east-1",
+    "accessKey": "…", "secretKey": "…"
+  }
+}
+```
+
+The upstream keys sign every PUT/DELETE the bridge sends; they live in `webui.json` (keep the file
+private — `chmod 600`). When a CDN/WAF sits in front of the upstream, overwriting the *same* key can
+briefly serve stale edge-cached bytes; the bridge generates a random key per upload, so this rarely
+matters — bypass with a `?v=<timestamp>` query or hit the origin endpoint when it does.
+
+Objects live under `~/.nife/webui/s3/<bucket>/<key>` with a `.meta` sidecar (ETag, size, content
+type). `pruneS3Store()` at bridge start deletes objects older than the TTL and buckets left empty.
+
+**Auth**: object reads (`GET`/`HEAD /{bucket}/{key}`) are deliberately public — that is what lets a
+model fetch the bare URL — so keys are generated or chosen to be unguessable, and the bridge itself
+stays on 127.0.0.1 unless a tunnel is published. Everything that writes (and listing) requires
+AWS SigV4 or a presigned URL, or falls back to the bridge's own token/login session. The page only
+ever learns whether a secret exists (`hasSecret`), never its value; `GET/POST /api/s3/config`
+(authenticated) read and save the settings.
+
+```bash
+# standard S3 tooling speaks to it directly (keys from the settings page)
+aws --endpoint-url http://127.0.0.1:8787 s3 mb s3://voices
+aws --endpoint-url http://127.0.0.1:8787 s3 cp ref.wav s3://voices/ref.wav
+# the URL a model (e.g. vLLM-Omni ref_audio) fetches:
+# http://127.0.0.1:8787/voices/ref.wav   (the published tunnel URL when one exists)
+
+# or with the bridge token, no signing needed
+curl -X PUT --data-binary @ref.wav "http://127.0.0.1:8787/voices/ref.wav?t=<token>"
+```
+
+When a tunnel publishes the bridge port, the settings page and object URLs use it, so a model on
+another machine can download too. Page drops always land in the `uploads` bucket (created on
+first use); other buckets are made with an S3 client (`PUT /<bucket>`).
 
 ## Interactive agent mode
 

@@ -1,3 +1,5 @@
 node_modules/
 .ssr-check/
 web/ssr-entry.mjs
+# Generated media artifacts: image_gen pictures (.gen/image) and tts clips (.gen/audio)
+.gen/

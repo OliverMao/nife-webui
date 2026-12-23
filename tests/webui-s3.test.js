@@ -1,0 +1,555 @@
+// The S3 file store at the real bridge: opt-in config API, route gating, and the two /api/upload
+// paths (legacy cache dir vs the store). Run with:
+//   node --experimental-transform-types --test tests/webui-s3.test.js
+
+import test, { after, before } from "node:test";
+import assert from "node:assert/strict";
+import { registerHooks, createRequire } from "node:module";
+import { mkdtemp, rm, writeFile, readFile, mkdir } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+// Same harness as webui-private.test.js: typebox resolves from inside nife's install, the child
+// process calls never reach the real world, and every path the bridge derives moves to scratch.
+let nifeEntryUrl;
+let typeboxUrl;
+try {
+	nifeEntryUrl = process.env.NIFE_WEBUI_TEST_ENTRY
+		? pathToFileURL(process.env.NIFE_WEBUI_TEST_ENTRY).href
+		: import.meta.resolve("nife-coding-agent");
+	typeboxUrl = pathToFileURL(createRequire(fileURLToPath(nifeEntryUrl)).resolve("typebox")).href;
+} catch {
+	nifeEntryUrl = undefined;
+}
+
+const scratch = await mkdtemp(join(tmpdir(), "nife-webui-s3-"));
+after(async () => {
+	const bridge = globalThis.__nifeWebui;
+	try {
+		clearInterval(bridge?.sweep);
+		bridge?.server.close();
+		bridge?.server.closeAllConnections();
+	} catch {
+		// already down
+	}
+	delete globalThis.__nifeWebui;
+	await rm(scratch, { recursive: true, force: true });
+});
+
+const shimPath = join(scratch, "child-process-shim.mjs");
+await writeFile(
+	shimPath,
+	`export * from "node:child_process";
+const finish = (args) => {
+	const callback = args.find((value) => typeof value === "function");
+	if (callback) queueMicrotask(() => callback(Object.assign(new Error("shimmed in test"), { code: "ENOENT" })));
+	return { unref() {} };
+};
+export const execFile = finish;
+export const spawn = () => ({ on() {}, once() {}, unref() {}, kill() {} });
+export const spawnSync = () => ({ status: 1, stdout: "", stderr: "shimmed in test", pid: 0, output: [], signal: null });
+`,
+);
+
+const nifeShimPath = join(scratch, "nife-shim.mjs");
+if (nifeEntryUrl) {
+	await writeFile(
+		nifeShimPath,
+		`export * from ${JSON.stringify(nifeEntryUrl)};
+export const buildSessionProjection = () => ({ messages: [] });
+export const createCodemodeExtension = () => ({ name: "codemode", factory: () => {}, replaceable: true, builtin: true });
+`,
+	);
+}
+const nifeShimUrl = process.env.NIFE_WEBUI_TEST_ENTRY ? nifeEntryUrl : nifeEntryUrl ? pathToFileURL(nifeShimPath).href : undefined;
+
+const shimUrl = pathToFileURL(shimPath).href;
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		// the shims re-export the real modules: let those through or they would import themselves
+		if (specifier === "node:child_process" && context.parentURL !== shimUrl) return { url: shimUrl, shortCircuit: true };
+		if (specifier === "nife-coding-agent" && nifeShimUrl && context.parentURL !== nifeShimUrl) {
+			return { url: nifeShimUrl, shortCircuit: true };
+		}
+		if (specifier === "typebox" && typeboxUrl) return { url: typeboxUrl, shortCircuit: true };
+		return nextResolve(specifier, context);
+	},
+});
+
+// Everything the bridge derives from the agent dir (webui data, project sessions, prefs, upload
+// root) moves under the scratch directory with this.
+process.env.NIFE_CODING_AGENT_DIR = join(scratch, "agent");
+delete process.env.NIFE_WEBUI;
+
+const { default: webui } = await import("../extensions/webui.ts");
+const projectDir = join(scratch, "project");
+let handlers;
+let ctx;
+before(async () => {
+	({ handlers, ctx } = mockBridge());
+	await handlers.get("session_start")({ reason: "startup" }, ctx);
+});
+
+function mockBridge() {
+	const handlers = new Map();
+	const api = {
+		on(name, handler) {
+			handlers.set(name, handler);
+		},
+		registerCommand(name, definition) { handlers.set(name, definition.handler); },
+		getActiveTools: () => [],
+		getAllTools: () => [],
+		setActiveTools() {},
+		getSessionName: () => undefined,
+		setSessionName() {},
+		sendUserMessage() {},
+	};
+	const sessionManager = {
+		getSessionFile: () => undefined,
+		getSessionDir: () => join(scratch, "agent", "sessions"),
+		getEntries: () => [],
+		getBranch: () => [],
+		getSessionId: () => "host-under-test",
+		getCwd: () => projectDir,
+		getSessionName: () => undefined,
+	};
+	const ctx = {
+		sessionManager,
+		cwd: projectDir,
+		mode: "tui",
+		isIdle: () => true,
+		ui: { notify() {}, confirm: async () => true, select: async () => "", input: async () => "", editor: async () => "" },
+		modelRegistry: { getAvailable: () => [], find: () => undefined },
+		scopedModels: [],
+		model: undefined,
+		thinkingLevel: "off",
+		getContextUsage: () => null,
+		compact() {},
+	};
+	webui(api);
+	return { handlers, ctx };
+}
+
+function bridgeBase() {
+	const bridge = globalThis.__nifeWebui;
+	assert.ok(bridge, "the bridge did not start");
+	return { bridge, base: `http://127.0.0.1:${bridge.port}` };
+}
+
+async function s3ConfigGet(base, token) {
+	const response = await fetch(`${base}/api/s3/config?t=${token}`);
+	assert.equal(response.status, 200);
+	return response.json();
+}
+
+async function s3ConfigPost(base, token, body) {
+	return fetch(`${base}/api/s3/config?t=${token}`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(body),
+	});
+}
+
+async function uploadFile(base, token, name, bytes) {
+	return fetch(`${base}/api/upload?t=${token}`, {
+		method: "POST",
+		headers: { "content-type": "application/octet-stream", "x-file-name": encodeURIComponent(name) },
+		body: bytes,
+	});
+}
+
+test("S3 store is opt-in: off by default, routes dark, uploads keep the cache-dir way", async () => {
+	const { bridge, base } = bridgeBase();
+	const config = await s3ConfigGet(base, bridge.token);
+	assert.equal(config.enabled, false);
+	assert.equal(config.hasSecret, false);
+	assert.equal(config.ttlDays, 7);
+	assert.equal(config.maxMb, 256);
+	// the store does not answer while disabled
+	const dark = await fetch(`${base}/novelists/ref.wav?t=${bridge.token}`, { method: "PUT", body: "x" });
+	assert.equal(dark.status, 404);
+	// drops land in the legacy cache dir and answer with a path, no url
+	const uploaded = await uploadFile(base, bridge.token, "note.txt", Buffer.from("legacy drop"));
+	assert.equal(uploaded.status, 200);
+	const answer = await uploaded.json();
+	assert.ok(answer.path.startsWith(join(scratch, "cache", "tmp")), answer.path);
+	assert.equal(answer.url, undefined);
+	assert.equal(answer.name, "note.txt");
+	assert.equal(await readFile(answer.path, "utf8"), "legacy drop");
+});
+
+test("enabling through the settings API turns the store on and persists generated keys", async () => {
+	const { bridge, base } = bridgeBase();
+	const saved = await s3ConfigPost(base, bridge.token, { enabled: true });
+	assert.equal(saved.status, 200);
+	const config = await saved.json();
+	assert.equal(config.enabled, true);
+	assert.ok(config.accessKey.startsWith("NIFE"));
+	assert.equal(config.hasSecret, true);
+	// the record rides in webui.json next to the other prefs
+	const prefs = JSON.parse(await readFile(join(scratch, "agent", "webui.json"), "utf8"));
+	assert.equal(prefs.s3.enabled, true);
+	assert.ok(prefs.s3.accessKey);
+	assert.ok(prefs.s3.secretKey);
+	// now the routes answer: create the bucket, token-authenticated write, public read
+	assert.equal((await fetch(`${base}/novelists?t=${bridge.token}`, { method: "PUT" })).status, 200);
+	const put = await fetch(`${base}/novelists/ref.wav?t=${bridge.token}`, { method: "PUT", body: "RIFF-data" });
+	assert.equal(put.status, 200);
+	const answer = await put.json();
+	assert.equal(answer.url, `${base}/novelists/ref.wav`);
+	const got = await fetch(`${base}/novelists/ref.wav`);
+	assert.equal(got.status, 200);
+	assert.equal(await got.text(), "RIFF-data");
+	// drops ride the store now and come back with a model-fetchable url
+	const uploaded = await uploadFile(base, bridge.token, "voice.wav", Buffer.from("RIFF-drop"));
+	assert.equal(uploaded.status, 200);
+	const uploadAnswer = await uploaded.json();
+	assert.ok(uploadAnswer.path.startsWith(join(scratch, "webui", "s3", "uploads")), uploadAnswer.path);
+	assert.ok(uploadAnswer.url.startsWith(`${base}/uploads/`), uploadAnswer.url);
+	const fetched = await fetch(uploadAnswer.url);
+	assert.equal(fetched.status, 200);
+	assert.equal(await fetched.text(), "RIFF-drop");
+	// bad payloads are refused with 400 and leave the stored config alone
+	assert.equal((await s3ConfigPost(base, bridge.token, { ttlDays: -1 })).status, 400);
+	assert.equal((await s3ConfigPost(base, bridge.token, { maxMb: 0 })).status, 400);
+	assert.equal((await s3ConfigPost(base, bridge.token, { enabled: "yes" })).status, 400);
+	const after = await s3ConfigGet(base, bridge.token);
+	assert.equal(after.enabled, true);
+	assert.equal(after.ttlDays, 7);
+});
+
+test("turning the store off darkens the routes and restores the legacy upload way", async () => {
+	const { bridge, base } = bridgeBase();
+	const saved = await s3ConfigPost(base, bridge.token, { enabled: false });
+	assert.equal((await saved.json()).enabled, false);
+	const dark = await fetch(`${base}/novelists/ref.wav?t=${bridge.token}`, { method: "PUT", body: "x" });
+	assert.equal(dark.status, 404);
+	const uploaded = await uploadFile(base, bridge.token, "again.txt", Buffer.from("legacy again"));
+	assert.equal(uploaded.status, 200);
+	const answer = await uploaded.json();
+	assert.ok(answer.path.startsWith(join(scratch, "cache", "tmp")), answer.path);
+	// the prefs record follows the switch
+	const prefs = JSON.parse(await readFile(join(scratch, "agent", "webui.json"), "utf8"));
+	assert.equal(prefs.s3.enabled, false);
+});
+
+test("a configured upstream S3 receives the signed PUT and its public URL wins", async () => {
+	const { bridge, base } = bridgeBase();
+	// a tiny mock S3 on loopback: accepts whatever arrives and remembers it
+	const received = [];
+	const mock = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			received.push({ method: req.method, url: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks) });
+			res.writeHead(req.method === "PUT" ? 200 : 204);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+	const mockBase = `http://127.0.0.1:${mock.address().port}`;
+	try {
+		// enable the store and point the upstream at the mock
+		const saved = await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			upstream: { endpoint: mockBase, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+		});
+		assert.equal(saved.status, 200);
+		const config = await saved.json();
+		assert.equal(config.upstream.active, true);
+		assert.equal(config.upstream.publicBase, `${mockBase}/nife`);
+		assert.equal(config.upstream.hasSecret, true);
+
+		// a drop now rides to the mock with a signature, and the response url is the public one
+		const uploaded = await uploadFile(base, bridge.token, "voice.wav", Buffer.from("RIFF-drop"));
+		assert.equal(uploaded.status, 200);
+		const answer = await uploaded.json();
+		assert.match(answer.url, /^http:\/\/127\.0\.0\.1:\d+\/nife\/[a-f0-9]{16}\.wav$/, answer.url);
+		assert.equal(received.length, 1);
+		assert.equal(received[0].method, "PUT");
+		assert.equal(received[0].url, new URL(answer.url).pathname);
+		assert.equal(received[0].body.toString(), "RIFF-drop");
+		assert.match(String(received[0].headers.authorization ?? ""), /^AWS4-HMAC-SHA256 Credential=UPKEY\//);
+		assert.equal(received[0].headers["content-type"], "audio/wav");
+		// the local copy still exists for the agent's path
+		assert.equal(await readFile(answer.path, "utf8"), "RIFF-drop");
+
+		// clearing the upstream keeps the store but stops the remote pushes
+		assert.equal((await s3ConfigPost(base, bridge.token, { upstream: null })).status, 200);
+		const plain = await uploadFile(base, bridge.token, "plain.wav", Buffer.from("x"));
+		const plainAnswer = await plain.json();
+		assert.ok(plainAnswer.url.startsWith(`${base}/uploads/`), plainAnswer.url);
+		assert.equal(received.length, 1, "no second upstream push");
+	} finally {
+		mock.closeAllConnections?.();
+		await new Promise((resolve) => mock.close(resolve));
+	}
+});
+
+test("TTS composes the model request itself: a local reference rides to the upstream and back as a URL", async () => {
+	const { bridge, base } = bridgeBase();
+	const refFile = join(scratch, "tts-ref-src", "voice.wav");
+	await mkdir(join(scratch, "tts-ref-src"), { recursive: true });
+	await writeFile(refFile, "RIFF-first-version");
+
+	// mock S3 (captures the signed PUTs) and mock TTS server (captures the composed payloads)
+	const s3Hits = [];
+	const mockS3 = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			s3Hits.push({ method: req.method, url: req.url ?? "", body: Buffer.concat(chunks) });
+			res.writeHead(req.method === "PUT" ? 200 : 204);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
+	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
+	const ttsHits = [];
+	const mockTts = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			ttsHits.push(Buffer.concat(chunks).toString("utf8"));
+			res.writeHead(200, { "content-type": "audio/wav" });
+			res.end(Buffer.from("FAKE-WAV"));
+		});
+	});
+	await new Promise((resolve) => mockTts.listen(0, "127.0.0.1", resolve));
+	const mockTtsBase = `http://127.0.0.1:${mockTts.address().port}`;
+
+	const synthesize = async () => {
+		const response = await fetch(`${base}/api/tts?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "hello" }),
+		});
+		assert.equal(response.status, 200, await response.clone().text());
+		return JSON.parse(ttsHits.at(-1));
+	};
+
+	try {
+		// upstream → mock S3; the TTS endpoint → mock TTS server; the reference is a plain local file
+		assert.equal((await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+		})).status, 200);
+		const configured = await fetch(`${base}/api/tts/config?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				url: mockTtsBase, model: "", voice: "default", format: "wav",
+				referenceAudio: refFile, referenceText: "the reference transcript", referenceMode: "auto",
+			}),
+		});
+		assert.equal(configured.status, 200);
+
+		// first synthesis: the reference rides to the mock S3 and the TTS request carries the public URL
+		let payload = await synthesize();
+		assert.equal(s3Hits.length, 1);
+		// the PUT itself carries no query (the signature covers none); the ?v= tag lives on the
+		// public URL handed back, which is what defeats a stale edge cache after an edit
+		assert.match(s3Hits[0].url, /^\/nife\/tts-ref\/nife-voice-[0-9a-f]{8}\.wav$/);
+		assert.equal(s3Hits[0].body.toString(), "RIFF-first-version");
+		const firstUrl = payload.ref_audio;
+		assert.match(firstUrl, new RegExp(`^${mockS3Base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/nife/tts-ref/nife-voice-[0-9a-f]{8}\\.wav\\?v=[0-9a-f]{8}$`));
+		assert.equal(payload.ref_text, "the reference transcript");
+		assert.equal(payload.voice, "default");
+
+		// unchanged file: the fingerprint cache skips the re-upload and reuses the URL
+		payload = await synthesize();
+		assert.equal(s3Hits.length, 1, "the fingerprint cache skips the re-upload");
+		assert.equal(payload.ref_audio, firstUrl);
+
+		// in-place edit: re-upload and a fresh ?v= tag (the CDN staleness guard)
+		await writeFile(refFile, "RIFF-second-version-longer");
+		payload = await synthesize();
+		assert.equal(s3Hits.length, 2);
+		assert.equal(s3Hits[1].body.toString(), "RIFF-second-version-longer");
+		assert.notEqual(payload.ref_audio, firstUrl);
+		assert.match(payload.ref_audio, /\?v=[0-9a-f]{8}$/);
+	} finally {
+		for (const mock of [mockS3, mockTts]) {
+			mock.closeAllConnections?.();
+			await new Promise((resolve) => mock.close(resolve));
+		}
+	}
+});
+
+test("the TTS settings form round-trips and the preview endpoint synthesizes audio", async () => {
+	const { bridge, base } = bridgeBase();
+	// a mock TTS server stands in for the configured endpoint; it captures what the bridge sends
+	const ttsHits = [];
+	const mockTts = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			ttsHits.push(Buffer.concat(chunks).toString("utf8"));
+			res.writeHead(200, { "content-type": "audio/wav" });
+			res.end(Buffer.from("FAKE-WAV-FOR-PREVIEW"));
+		});
+	});
+	await new Promise((resolve) => mockTts.listen(0, "127.0.0.1", resolve));
+	const mockTtsBase = `http://127.0.0.1:${mockTts.address().port}`;
+	try {
+		// the exact payload the 文字转语音 settings form saves
+		const saved = await fetch(`${base}/api/tts/config?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				url: mockTtsBase, model: "fishaudio/drama-3", voice: "default",
+				format: "wav", speed: 1.2, referenceMode: "auto",
+				referenceAudio: "", referenceText: "",
+			}),
+		});
+		assert.equal(saved.status, 200);
+		// the GET round-trips every field the form reads on load
+		const config = await (await fetch(`${base}/api/tts/config?t=${bridge.token}`)).json();
+		assert.equal(config.model, "fishaudio/drama-3");
+		assert.equal(config.voice, "default");
+		assert.equal(config.format, "wav");
+		assert.equal(config.speed, 1.2);
+		assert.equal(config.referenceMode, "auto");
+		assert.equal(config.effective.url, mockTtsBase);
+		assert.equal(config.hasKey, false);
+		// the preview synthesizes through /api/tts and returns playable audio
+		const preview = await fetch(`${base}/api/tts?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "试听播放" }),
+		});
+		assert.equal(preview.status, 200);
+		assert.equal(preview.headers.get("content-type"), "audio/wav");
+		assert.equal(await preview.text(), "FAKE-WAV-FOR-PREVIEW");
+		const payload = JSON.parse(ttsHits.at(-1));
+		assert.equal(payload.input, "试听播放");
+		assert.equal(payload.response_format, "wav");
+		assert.equal(payload.model, "fishaudio/drama-3");
+		assert.equal(payload.voice, "default");
+	} finally {
+		mockTts.closeAllConnections?.();
+		await new Promise((resolve) => mockTts.close(resolve));
+	}
+});
+
+test("the TTS voice library endpoints manage voices and synthesis uses the default voice", async () => {
+	const { bridge, base } = bridgeBase();
+	const ttsHits = [];
+	const mockTts = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			ttsHits.push(Buffer.concat(chunks).toString("utf8"));
+			res.writeHead(200, { "content-type": "audio/wav" });
+			res.end(Buffer.from("FAKE-VOICE-AUDIO"));
+		});
+	});
+	await new Promise((resolve) => mockTts.listen(0, "127.0.0.1", resolve));
+	const mockTtsBase = `http://127.0.0.1:${mockTts.address().port}`;
+	const call = (method, path, body) => fetch(`${base}${path}${path.includes("?") ? "&" : "?"}t=${bridge.token}`, {
+		method,
+		headers: body === undefined ? {} : { "content-type": "application/json" },
+		body: body === undefined ? undefined : JSON.stringify(body),
+	});
+	try {
+		// an empty library resolves to nothing
+		let list = await (await call("GET", "/api/tts/voices")).json();
+		assert.deepEqual(list.voices, []);
+		assert.equal(list.resolvedId, "");
+
+		// register a default voice by locator (JSON, no upload)
+		list = await (await call("POST", "/api/tts/voices", {
+			name: "默认音色", refAudio: "https://voice.example.test/ref.wav", refText: "the transcript", isDefault: true,
+		})).json();
+		assert.equal(list.voices.length, 1);
+		assert.equal(list.defaultId, list.voices[0].id);
+		assert.equal(list.resolvedId, list.voices[0].id, "the first voice is active");
+
+		// point the TTS endpoint at the mock, leaving referenceAudio empty
+		await call("POST", "/api/tts/config", {
+			url: mockTtsBase, model: "", voice: "default", format: "wav",
+			referenceAudio: "", referenceText: "", referenceMode: "auto",
+		});
+		// synthesis with no custom reference rides the default voice's locator (url mode)
+		const preview = await fetch(`${base}/api/tts?t=${bridge.token}`, {
+			method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "hi" }),
+		});
+		assert.equal(preview.status, 200);
+		const payload = JSON.parse(ttsHits.at(-1));
+		assert.equal(payload.ref_audio, "https://voice.example.test/ref.wav");
+		assert.equal(payload.ref_text, "the transcript");
+
+		// a second voice does not steal active; selecting and clearing follow the default
+		const second = await (await call("POST", "/api/tts/voices", { name: "第二", refAudio: "https://voice.example.test/2.wav", refText: "t2" })).json();
+		const secondId = second.voices.find((voice) => voice.name === "第二").id;
+		assert.equal(second.active, list.defaultId, "active stays on the first voice");
+		await call("POST", "/api/tts/voices/select", { active: secondId });
+		list = await (await call("GET", "/api/tts/voices")).json();
+		assert.equal(list.resolvedId, secondId);
+		await call("POST", "/api/tts/voices/select", { active: "" });
+		list = await (await call("GET", "/api/tts/voices")).json();
+		assert.equal(list.resolvedId, list.defaultId);
+
+		// removal
+		list = await (await call("DELETE", `/api/tts/voices?id=${secondId}`)).json();
+		assert.equal(list.voices.length, 1);
+		assert.equal(list.resolvedId, list.defaultId);
+	} finally {
+		mockTts.closeAllConnections?.();
+		await new Promise((resolve) => mockTts.close(resolve));
+	}
+});
+
+test("adding a voice by upload pushes the audio to the S3 upstream and registers its public URL", async () => {
+	const { bridge, base } = bridgeBase();
+	const s3Hits = [];
+	const mockS3 = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			s3Hits.push({ method: req.method, url: req.url ?? "", body: Buffer.concat(chunks) });
+			res.writeHead(req.method === "PUT" ? 200 : 204);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
+	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
+	try {
+		// enable the store with the upstream pointed at the mock
+		await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+		});
+		// upload a voice: raw audio bytes plus descriptive headers
+		const added = await fetch(`${base}/api/tts/voices?t=${bridge.token}`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/octet-stream",
+				"x-file-name": encodeURIComponent("我的音色.wav"),
+				"x-voice-name": encodeURIComponent("我的音色"),
+				"x-ref-text": encodeURIComponent("参考转录"),
+				"x-voice-default": "1",
+			},
+			body: Buffer.from("RIFF-voice-audio"),
+		});
+		assert.equal(added.status, 200);
+		const list = await added.json();
+		// earlier tests in this file share the library, so find the voice by name rather than
+		// assuming it is the only one
+		const mine = list.voices.find((voice) => voice.name === "我的音色");
+		assert.ok(mine, "the uploaded voice is registered");
+		assert.equal(mine.refText, "参考转录");
+		assert.equal(list.defaultId, mine.id, "marked as default");
+		// the audio was pushed to the upstream and the refAudio is its public URL
+		assert.equal(s3Hits.length, 1);
+		assert.equal(s3Hits[0].method, "PUT");
+		assert.match(s3Hits[0].url, /^\/nife\/tts-voices\/voice-[0-9a-f]{12}\.wav$/);
+		assert.equal(s3Hits[0].body.toString(), "RIFF-voice-audio");
+		assert.equal(mine.refAudio, `${mockS3Base}${s3Hits[0].url}`);
+	} finally {
+		mockS3.closeAllConnections?.();
+		await new Promise((resolve) => mockS3.close(resolve));
+	}
+});
