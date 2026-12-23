@@ -475,7 +475,7 @@ onBeforeUnmount(() => {
 			<p class="settings-form-status">当前使用：{{ currentVoiceLabel }}<template v-if="form.referenceAudio.trim()">（已填写自定义参考音频，将以它为准）</template></p>
 
 			<details class="settings-advanced">
-				<summary>高级声音克隆（可选）</summary>
+				<summary>音色编辑（可选）</summary>
 				<div class="settings-form-grid">
 					<label class="settings-field">
 						<span>说话人 voice（随机音色时省略）</span>
