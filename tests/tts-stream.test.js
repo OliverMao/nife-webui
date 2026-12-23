@@ -91,9 +91,10 @@ test("streaming still carries the cloning reference in the payload", async t => 
 	t.after(() => { globalThis.fetch = previousFetch; });
 	const pcm = Buffer.alloc(4, 0x02);
 	const requests = mockSse(sseBody([pcm]));
-	await synthesizeTts({ ...BASE, referenceMode: "url", referenceAudio: "http://127.0.0.1:9077/ref.wav", referenceText: "参考文本" }, "你好");
+	await synthesizeTts({ ...BASE, maxNewTokens: 1200, referenceMode: "url", referenceAudio: "http://127.0.0.1:9077/ref.wav", referenceText: "参考文本" }, "你好");
 	const payload = JSON.parse(requests.at(-1).body);
 	assert.equal(payload.stream, true);
+	assert.equal(payload.max_new_tokens, 1200);
 	assert.equal(payload.ref_audio, "http://127.0.0.1:9077/ref.wav");
 	assert.equal(payload.ref_text, "参考文本");
 });

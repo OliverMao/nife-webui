@@ -18,15 +18,13 @@
  *   DELETE /{bucket}/{key}      DeleteObject
  *   POST   …?uploads / ?delete  501 (multipart upload is not implemented)
  *
- * Auth: the store is opt-in — the bridge only routes `/{bucket}/{key}` when the `s3` config
- * (Settings → 文件存储, persisted in webui.json) has `enabled`, and drop uploads keep their
- * original cache-dir behavior otherwise. When it is on, object reads (GET/HEAD /{bucket}/{key})
- * are deliberately public — that is what lets a model download by bare URL — so keys are generated
- * or chosen to be unguessable, and the bridge itself stays on 127.0.0.1 unless a tunnel is
- * published. Everything that writes (and listing) must carry AWS SigV4 (header-signed or a
- * presigned URL, credentials from the config or NIFE_WEBUI_S3_ACCESS_KEY /
- * NIFE_WEBUI_S3_SECRET_KEY) or the bridge's own token/login session. `GET/POST /api/s3/config`
- * (authenticated) reads and saves the settings.
+ * Auth: the store is always on; there is no user-facing enable switch and legacy `enabled: false`
+ * records are ignored. Object reads (GET/HEAD /{bucket}/{key}) are deliberately public — that is
+ * what lets a model download by bare URL — so keys are generated or chosen to be unguessable, and
+ * the bridge itself stays on 127.0.0.1 unless a tunnel is published. Everything that writes (and
+ * listing) must carry AWS SigV4 (header-signed or a presigned URL, credentials from the config or
+ * NIFE_WEBUI_S3_ACCESS_KEY / NIFE_WEBUI_S3_SECRET_KEY) or the bridge's own token/login session.
+ * `GET/POST /api/s3/config` (authenticated) reads and saves the settings.
  *
  * Objects live under `~/.nife/webui/s3/<bucket>/<key>` with a `<key>.meta` sidecar (ETag, size,
  * content type, upload time). `pruneS3Store()` at bridge start deletes objects older than the
@@ -49,7 +47,7 @@ export interface S3Host {
 
 /** The persisted, user-editable store settings (Settings → 文件存储, webui.json `s3` record). */
 export interface S3Config {
-	/** Opt-in: off means the routes stay dark and uploads keep the legacy cache-dir flow. */
+	/** Kept for stored-record compatibility; the store is always enabled (always true). */
 	enabled: boolean;
 	accessKey: string;
 	secretKey: string;
@@ -73,7 +71,7 @@ export interface S3UpstreamConfig {
 }
 
 export const DEFAULT_S3_CONFIG: S3Config = {
-	enabled: false,
+	enabled: true,
 	accessKey: "",
 	secretKey: "",
 	ttlDays: 7,
@@ -154,7 +152,8 @@ export function parseS3ConfigRecord(value: unknown): S3Config {
 	const rawUpstream = record.upstream && typeof record.upstream === "object" && !Array.isArray(record.upstream)
 		? (record.upstream as Record<string, unknown>) : undefined;
 	const parsed: S3Config = {
-		enabled: record.enabled === true,
+		// The file store is always on; older records that stored `enabled: false` are ignored.
+		enabled: true,
 		accessKey: s3Text(record.accessKey, 128),
 		secretKey: s3Text(record.secretKey, 256),
 		ttlDays: s3Integer(record.ttlDays, 0, 3650, DEFAULT_S3_CONFIG.ttlDays),
@@ -177,11 +176,8 @@ export function parseS3ConfigRecord(value: unknown): S3Config {
 /** Merge a settings-page payload over the current config; bad fields throw with a clear message. */
 export function normalizeS3ConfigInput(input: Record<string, unknown>, current: S3Config): S3Config {
 	if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("S3 config must be a JSON object");
-	const next: S3Config = { ...current };
-	if ("enabled" in input) {
-		if (typeof input.enabled !== "boolean") throw new Error("enabled must be a boolean");
-		next.enabled = input.enabled;
-	}
+	const next: S3Config = { ...current, enabled: true };
+	// `enabled` from older pages is accepted and ignored: the store is not user-toggleable.
 	if ("accessKey" in input || "secretKey" in input) {
 		const pick = (value: unknown, max: number, label: string): string => {
 			if (value === undefined || value === null) return "";
@@ -311,7 +307,7 @@ function upstreamRequestHeaders(
 }
 
 /** The download URL handed to a model: the public base (or endpoint/bucket) plus the encoded key. */
-function upstreamObjectUrl(up: S3UpstreamConfig, key: string): string {
+export function upstreamObjectUrl(up: S3UpstreamConfig, key: string): string {
 	const base = (up.publicBase || `${up.endpoint}/${up.bucket}`).replace(/\/+$/, "");
 	return `${base}/${encodeKeySegments(key)}`;
 }
@@ -999,6 +995,15 @@ export async function putS3Bytes(
 		uploadedAt: new Date().toISOString(),
 	});
 	return { path: objectPath, etag, size: bytes.length, url: s3ObjectUrl(b, bucket, key) };
+}
+
+/** Read an object stored in the built-in store by bucket and key; undefined when it is absent. */
+export async function readS3Bytes(bucket: string, key: string): Promise<Buffer | undefined> {
+	try {
+		return await readFile(objectPathFor(bucket, key));
+	} catch {
+		return undefined;
+	}
 }
 
 /** Bucket names that exist on disk. */

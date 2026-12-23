@@ -27,7 +27,7 @@ WEBUI_TARGET=http://127.0.0.1:PORT npm run dev
 
 ```
 extensions/webui.ts   server: HTTP + SSE, ctx.ui interception, event forwarding
-extensions/voice/asr.ts  voice input: streaming ASR clients (ws / realtime / whisper-http) + SSE events
+extensions/voice/voice-input.ts  voice input: Omni LLM audio transcription + SSE sessions
 extensions/voice/tts.ts  text-to-speech proxy: POST /v1/audio/speech, reference upload + cloning
 extensions/files/s3.ts   S3-protocol object store: every upload gets a URL a model can fetch
 extensions/nife-image-gen.ts  the image_gen tool: generate / edit / reference pictures -> .gen/image
@@ -39,8 +39,8 @@ web/src/MessageItem.vue  one transcript row; BlockItem.vue one content block
 web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
 web/src/LiveMessage.vue  the streaming turn: `Working` row (LiveThinking.vue) + answer
 web/src/transcript.js  collapses thinking/tool runs into one row
-web/src/voice.js     microphone capture (AudioWorklet), PCM16 resample, ASR upload + SSE client
-web/src/images.js     pasted image -> canvas resize -> base64 ImageContent
+web/src/voice.js     microphone capture (AudioWorklet), PCM16 resample, voice upload + SSE client
+web/src/images.js     pasted image -> canvas resize -> S3 upload -> URL/key reference
 web/src/image-viewer.js  one full-size overlay for every picture in the transcript
 web/src/paste.js      text-paste markers + image mime/size rules
 web/src/files.js      dropped-file marker lines, names, sizes, type icons
@@ -136,48 +136,31 @@ Agent and device conversations are always recorded, and the bridge rejects a `pr
 request for them instead of quietly saving it. A bridge started before this feature existed
 answers `/api/new` without the private flag; the page then says so instead of pretending.
 
-## Voice input (ASR)
+## Voice input (Omni LLM)
 
 The microphone button in the composer footer records until clicked again, or
-until `Esc` / `取消`. Audio is captured as mono 16 kHz PCM16 (24 kHz for OpenAI Realtime), streamed
-to the bridge while speaking, and transcribed text is written at the caret in the composer: interim
-`partial` text replaces itself in place, `final` utterances are committed with CJK-aware spacing.
-Sending while listening keeps whatever text is visible and stops the microphone first.
+until `Esc` / `取消`. Audio is captured as mono 16 kHz PCM16, streamed to the bridge while
+speaking, and transcribed by an audio-capable **Omni LLM** from the `models.json` provider
+catalog. Interim `partial` text replaces itself in place and `final` utterances are committed with
+CJK-aware spacing. Sending while listening keeps whatever text is visible and stops the microphone
+first. There is no separate ASR service to configure: the selected model reuses its provider
+`baseUrl`, API key and headers.
 
-The endpoint comes from the `asr` section of `~/.nife/agent/models.json` (pulled by the **同步**
-page, or written directly to that section — key included, never in browser `localStorage`; the
-legacy `~/.nife/webui/asr.json` is adopted into models.json on first use and removed); env vars
-override it: `NIFE_WEBUI_ASR_URL`, `NIFE_WEBUI_ASR_PROTOCOL` (`auto`,
-`ws`, `realtime`, `whisper`), `NIFE_WEBUI_ASR_KEY` (or `NIFE_WEBUI_ASR_API_KEY`),
-`NIFE_WEBUI_ASR_MODEL`, `NIFE_WEBUI_ASR_LANGUAGE`. Three streaming shapes are supported:
+The settings → 语音 page has an Omni model dropdown (all catalog models are listed, omni/audio
+models first). The choice lives in the `voiceInput` section of `~/.nife/agent/models.json`
+(`{ provider, model, language }`), which the hub sync can also carry; left empty, the bridge
+auto-detects the first catalog model whose id/name contains `omni` or whose `input` includes
+`audio`. Env overrides: `NIFE_WEBUI_VOICE_PROVIDER`, `NIFE_WEBUI_VOICE_MODEL`,
+`NIFE_WEBUI_VOICE_LANGUAGE`.
 
-- **`realtime` — OpenAI Realtime transcription schema.** Works with OpenAI (`gpt-4o-transcribe`,
-  `wss://api.openai.com/v1/realtime?intent=transcription`) and with **llama.cpp**'s WebSocket
-  `/v1/realtime`, which transcribes GGUF models that have a streaming audio encoder (Voxtral
-  Realtime, LFM3-Audio live ASR). Launch llama.cpp with `llama-server -m model.gguf --mmproj
-  mmproj.gguf --port 8081`, then set the endpoint to
-  `ws://127.0.0.1:8081/v1/realtime?intent=transcription`. The bridge sends `session.update`, streams
-  `input_audio_buffer.append` chunks and commits on stop.
-- **`whisper` — whisper.cpp `/inference` or an OpenAI-compatible `/v1/audio/transcriptions`.**
-  For GGUF/GGML Whisper with `whisper-server -m ggml-large-v3-turbo.bin --port 8080` use
-  `http://127.0.0.1:8080/inference`. Because those endpoints are batch-only, the bridge runs energy
-  VAD (300 ms pre-roll, 660 ms silence, 15 s max segment), sends rolling partial requests while
-  speaking and one final request per utterance — the page still sees one continuous stream.
-- **`ws` — generic streaming WebSocket.** Binary PCM16 frames go up (after a JSON `start` message
-  with `format`, `sampleRate`, `channels`, `language`, `model`); JSON
-  `{"type":"partial","text":"…"}` / `{"type":"final","text":"…"}` come down; send
-  `{"type":"stop"}` to finish. This is the shape to wrap around any custom streaming ASR server.
-
-Note on Unsloth: its docs only cover Whisper **fine-tuning** (transformers/HF) and TTS/audio-omni
-GGUFs for chat; there is no Unsloth-published streaming-ASR GGUF launcher. For local GGUF ASR the
-practical paths are llama.cpp `/v1/realtime` (true streaming, above) or whisper.cpp `/inference`
-(batch, wrapped by the bridge's VAD streamer).
-
-The page side never talks to the ASR server directly: `POST /api/asr/start` creates a session and
-returns its PCM sample rate, `POST /api/asr/audio` accepts raw chunks, `GET /api/asr/events` is an
-SSE stream of `ready`/`partial`/`final`/`error`/`done`, `POST /api/asr/stop` drains the remote side
-and `POST /api/asr/cancel` drops it. `POST /api/asr/test` opens the configured endpoint (or posts a
-second of silence to a Whisper endpoint) to tell a wrong key from a dead port.
+Transcription calls the provider's OpenAI-compatible `POST {baseUrl}/v1/chat/completions` with
+the utterance as a WAV audio part. It tries `input_audio` (`{ data, format: "wav" }`) first and
+falls back to `audio_url` (`data:audio/wav;base64,...`) when the server rejects that field shape;
+the model is prompted to return only the transcript. The browser side keeps the streaming session
+shape: `POST /api/voice/start` opens a PCM session, `POST /api/voice/audio` feeds chunks,
+`GET /api/voice/events` streams `ready`/`partial`/`final`/`error`/`done`, `POST /api/voice/stop`
+flushes the final transcript and `POST /api/voice/cancel` drops it; `POST /api/voice/test` sends a
+second of silence to verify the model answers.
 
 **Text-to-speech** works the same way (the `tts` section of that same `models.json`, written directly
 or pulled by the **同步** page; the legacy `~/.nife/webui/tts.json` is adopted into it on first use):
@@ -186,7 +169,11 @@ bytes), proxied by the bridge at `POST /api/tts` so the key never reaches the pa
 `https://api.openai.com/v1`) or the full `/v1/audio/speech` URL both work; it is also what recent
 llama.cpp TTS models expose. Env overrides: `NIFE_WEBUI_TTS_URL`, `NIFE_WEBUI_TTS_KEY` (or
 `NIFE_WEBUI_TTS_API_KEY`), `NIFE_WEBUI_TTS_MODEL`, `NIFE_WEBUI_TTS_VOICE`, `NIFE_WEBUI_TTS_FORMAT`,
-`NIFE_WEBUI_TTS_SPEED`.
+`NIFE_WEBUI_TTS_SPEED`, `NIFE_WEBUI_TTS_MAX_NEW_TOKENS`.
+`maxNewTokens` maps to the speech request's `max_new_tokens` (0 omits it and leaves the server
+default). Drama 3 generates about 21.5 frames/s: the default 2048 is roughly 95 seconds of audio;
+raise it for longer clips. For very long text enable `stream` — Drama 3 chunks long text
+automatically and streams it chunk by chunk (the bridge reassembles the PCM into a WAV).
 
 **Voice cloning** (`referenceAudio` + `referenceText` in the `tts` section) is driven by
 `referenceMode`, which picks how the reference reaches the server:
@@ -215,9 +202,10 @@ Env override: `NIFE_WEBUI_TTS_REFERENCE_MODE`. A vLLM-Omni server also accepts `
 `http(s)` URL, a base64 `data:` URL, or a `file://` path (the server needs
 `--allowed-local-media-path` for the last one); the bridge's `url` and `inline` modes cover the
 first two. For Drama 3 set `model` to the served name (`fishaudio/drama-3`, or leave it empty),
-`voice` to `default` when not cloning, and `format` to `wav` (44.1 kHz mono output; `aac` is not a
-server format). Speaker tags (`<|speaker:0|>` … `<|speaker:15|>`) and event tags (`[sighs]`,
-`[laughs]`, …) are plain `input` text and pass through the bridge unchanged.
+and `format` to `wav` (44.1 kHz mono output; `aac` is not a server format). Multi-speaker scenes
+use the plain-text speaker tags `<|speaker:0|>` … `<|speaker:15|>` (one text may carry up to 16
+speakers); event tags (`[sighs]`, `[laughs]`, …) are also plain `input` text and pass through the
+bridge unchanged.
 
 **Settings UI**: the 设置 → **文字转语音** tab is the voice counterpart of **图像生成** — it edits
 voice / model / format / speed and the voice-cloning reference (saved into the `tts` section of
@@ -229,19 +217,23 @@ preview uses the saved settings — save first after changing them.
 **Voice library (音色列表)**: TTS keeps a curated list of cloning voices in the `ttsVoices` section
 of models.json (`extensions/voice/voices.ts`) — each voice is a name, a reference locator
 (`refAudio`, an http(s) URL or a local path) and its transcript (`refText`), and one is the default.
-The settings tab's 音色 dropdown picks the active voice; synthesis resolves the reference as
-*explicit `referenceAudio` in the tts config → the active voice → the default voice → no reference*,
-so a voice is always available without filling reference fields by hand. Managing the library is an
+The settings tab's 音色 dropdown picks the active voice, or **随机音色（不指定）** for a random
+speaker: synthesis then omits `voice` plus `ref_audio`/`ref_text`/`reference` so the TTS server
+(Drama 3 without a reference) picks a fresh voice itself. Otherwise synthesis resolves the reference
+as *explicit `referenceAudio` in the tts config → the active voice → the default voice → no
+reference*, so a voice is always available without filling reference fields by hand. The agent
+`tts` tool accepts `voice: "random"` (or `随机`) for the same per-call override, any library voice
+name, a reference locator, or omits it to follow the saved selection. Managing the library is an
 API (the bridge is authenticated like every `/api` route):
 
 ```
-GET    /api/tts/voices            list (active / defaultId / resolvedId / voices)
+GET    /api/tts/voices            list (active / random / defaultId / resolvedId / voices)
 POST   /api/tts/voices            add — multipart/octet-stream uploads the audio (to the S3 upstream
                                   when configured, else a persistent local path under
                                   ~/.nife/webui/tts-voices); JSON {name,refAudio,refText,isDefault}
                                   registers an existing locator. Headers x-file-name / x-voice-name /
                                   x-ref-text / x-voice-default / x-voice-active for the upload form.
-POST   /api/tts/voices/select     {active?, default?} — pick the voice / change the default ("" = follow default)
+POST   /api/tts/voices/select     {active?, random?, default?} — pick the voice / random mode / default ("" = follow default)
 DELETE /api/tts/voices?id=<id>    remove a voice
 ```
 
@@ -251,11 +243,16 @@ kept outside the TTL-pruned S3 store, so library voices are not swept.
 
 ## S3 file store
 
-An **opt-in** object store (Settings → 文件存储, `extensions/files/s3.ts`). While it is off the
-bridge behaves exactly as before: `/{bucket}/{key}` routes stay dark and page drops
-(`POST /api/upload`) use the legacy cache dir. Enabled, every upload — drops, voice references,
-images — lands in the S3 store and comes back as a URL a model can download itself, so handing a
-model a file is handing it that URL:
+The object store is **always on** (`extensions/files/s3.ts`); there is no user-facing enable switch
+and legacy `enabled: false` records are ignored. Every upload — drops, voice references, images —
+lands in the S3 store and comes back as a URL a model can download itself, so handing a model a file
+is handing it that URL. Pasted/dropped images are resized in the browser, uploaded as bytes to
+`POST /api/upload`, and the prompt carries only the returned key/url (never their base64) **when a
+valid upstream S3 is configured**; a `before_provider_request` hook rewrites
+OpenAI/Anthropic/Mistral image payloads to that upstream URL before the model request leaves the
+bridge (Google inlineData and Bedrock bytes stay inline). Without a valid upstream S3 (or when the
+upload to it fails), images fall back to inline base64 exactly as before; the built-in local URL is
+not handed to the model because remote providers cannot fetch `127.0.0.1`.
 
 ```
 PUT    /{bucket}            CreateBucket          DELETE /{bucket}/{key}   DeleteObject
@@ -264,9 +261,9 @@ PUT    /{bucket}/{key}      PutObject (streamed)  GET    /{bucket}/{key}   GetOb
 POST   /{bucket}?uploads    501 (no multipart)    HEAD   /{bucket}/{key}   HeadObject (public)
 ```
 
-The settings live in the `s3` record of `webui.json` (enable switch, AccessKey/SecretKey, retention
-days, per-object MB cap) and are edited on the 文件存储 settings page; enabling without a key pair
-mints and persists one. Env overrides stay per-call: `NIFE_WEBUI_S3_ACCESS_KEY` /
+The settings live in the `s3` record of `webui.json` (AccessKey/SecretKey, retention days,
+per-object MB cap) and are edited on the 文件存储 settings page; starting without a key pair mints
+and persists one. Env overrides stay per-call: `NIFE_WEBUI_S3_ACCESS_KEY` /
 `NIFE_WEBUI_S3_SECRET_KEY` (the pair wins over the stored one), `NIFE_WEBUI_S3_TTL_DAYS`
 (default 7, `0` disables the start sweep), `NIFE_WEBUI_S3_MAX_MB` (default 256).
 
@@ -279,7 +276,6 @@ bridge's own URL. Configure it on the 文件存储 page (上游 S3 section) or i
 
 ```json
 "s3": {
-  "enabled": true,
   "upstream": {
     "endpoint": "https://s3.example.com", "bucket": "files", "region": "us-east-1",
     "accessKey": "…", "secretKey": "…"
@@ -332,8 +328,9 @@ waveform in the header to return to the orb.
   first line of the current request and recognizes common Chinese and English phrases.
   For ambiguous requests, start with “只聊天，…” or “请使用工具，…” to make your intent clear.
   Work and Chat keep their own tool policies.
-- **Voice input.** Speech recognition and synthesis endpoints come from the hub's `models.json`
-  (`asr`/`tts` sections) via the **同步** page, or from the bridge files directly. Synthesis is optional.
+- **Voice input.** Transcription uses an Omni model selected from the `models.json` catalog
+  (the `voiceInput` section, synced via the **同步** page or picked in settings); TTS synthesis is
+  optional.
   A pause in speech and recognition updates sends the phrase after 1.5 seconds by default.
   Adjust the delay in Agent voice, or tap 立即发送 to send early. Tap 修改 to pause the
   microphone and edit the phrase, or 重说 to discard it and listen again. Corrections stay
@@ -916,12 +913,12 @@ more" without an ellipsis cutting a glyph in half.
 The **同步** settings tab pulls one `models.json` from a
 [nife-modelhub](https://github.com/OliverMao/nife-modelhub) hub with one account and
 password. The hub file carries every config in one place: `providers` plus the optional
-top-level sections `imageGen`, `asr` and `tts`. Fill in the hub address, account and
+top-level sections `imageGen`, `voiceInput` and `tts`. Fill in the hub address, account and
 password once and press **同步全部**: the form saves what was typed, then the file is
 downloaded and written back — `providers` becomes the local catalog, and the optional
-`imageGen` / `asr` / `tts` sections all ride along in that same local `models.json`
+`imageGen` / `voiceInput` / `tts` sections all ride along in that same local `models.json`
 (nife ignores unknown top-level sections; the legacy standalone files — `image-gen.json`
-in the agent directory, `asr.json` / `tts.json` under `~/.nife/webui` — are adopted into
+in the agent directory, `tts.json` under `~/.nife/webui` — are adopted into
 it on first use and removed). Absent sections
 are left untouched, one failing section does not block the others, and only a 401
 aborts the sync so the page can ask for credentials again). Once configured the fields
@@ -929,7 +926,7 @@ collapse to a one-line summary with a 修改 link and a one-line last-sync recor
 stay collapsed across reloads; they reopen by themselves only when the login is
 rejected (401) or the server cannot be reached. The hub address, account and password
 live on the bridge in `~/.nife/webui/modelhub.json` (0600) — the page never sees the
-password back, exactly like the ASR/TTS endpoints; env vars `NIFE_WEBUI_MODELHUB_URL`,
+password back, exactly like the voice-input/TTS settings; env vars `NIFE_WEBUI_MODELHUB_URL`,
 `NIFE_WEBUI_MODELHUB_USER` and `NIFE_WEBUI_MODELHUB_PASSWORD` override the saved file
 field by field. Each sync backs up the current local file to `<name>.bak-<timestamp>`
 (newest five kept); the catalog goes through the same `saveCatalog` validation/rollback

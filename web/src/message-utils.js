@@ -43,7 +43,11 @@ export const imagesOf = (content) => (Array.isArray(content) ? content.filter((b
 /** Speech clips a tool (tts) handed back; same base64+mimeType shape as image blocks. */
 export const audioOf = (content) => (Array.isArray(content) ? content.filter((b) => b?.type === "audio") : []);
 
-export const dataUrl = (image) => `data:${image.mimeType};base64,${image.data}`;
+export const dataUrl = (image) => {
+	if (typeof image?.url === "string" && image.url) return image.url;
+	if (typeof image?.data === "string" && /^https?:\/\//i.test(image.data)) return image.data;
+	return `data:${image.mimeType};base64,${image.data}`;
+};
 
 export const textOf = (content) => {
 	if (typeof content === "string") return content;

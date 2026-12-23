@@ -35,8 +35,8 @@
  * the old standalone `~/.nife/webui/tts.json` is adopted into it on first use and removed. The API
  * key stays on the bridge and never reaches the page. Env vars override the saved file:
  * NIFE_WEBUI_TTS_URL, NIFE_WEBUI_TTS_KEY (or NIFE_WEBUI_TTS_API_KEY), NIFE_WEBUI_TTS_MODEL,
- * NIFE_WEBUI_TTS_VOICE, NIFE_WEBUI_TTS_FORMAT, NIFE_WEBUI_TTS_SPEED, NIFE_WEBUI_TTS_REFERENCE_AUDIO,
- * NIFE_WEBUI_TTS_REFERENCE_TEXT, NIFE_WEBUI_TTS_REFERENCE_MODE.
+ * NIFE_WEBUI_TTS_VOICE, NIFE_WEBUI_TTS_FORMAT, NIFE_WEBUI_TTS_SPEED, NIFE_WEBUI_TTS_MAX_NEW_TOKENS,
+ * NIFE_WEBUI_TTS_REFERENCE_AUDIO, NIFE_WEBUI_TTS_REFERENCE_TEXT, NIFE_WEBUI_TTS_REFERENCE_MODE.
  */
 import { createHash } from "node:crypto";
 import { readFile, rm, stat } from "node:fs/promises";
@@ -52,6 +52,8 @@ export interface StoredTtsConfig {
 	voice: string;
 	format: string;
 	speed: number;
+	/** Upper bound on generated audio frames; 0 leaves the server default. Drama 3 uses ~21.5 frames/s. */
+	maxNewTokens: number;
 	/** Stream the reply as SSE PCM deltas (Drama-3 / vLLM-Omni). Keeps the connection alive so a
 	 * slow generation never trips a gateway's origin timeout (e.g. a 524); the clip is rewrapped WAV. */
 	stream: boolean;
@@ -88,6 +90,7 @@ const DEFAULT_CONFIG: StoredTtsConfig = {
 	voice: "alloy",
 	format: "mp3",
 	speed: 1,
+	maxNewTokens: 2048,
 	stream: false,
 	referenceAudio: "",
 	referenceText: "",
@@ -126,6 +129,15 @@ function normalizeSpeed(value: unknown): number | undefined {
 	const speed = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
 	if (!Number.isFinite(speed)) return undefined;
 	return Math.min(4, Math.max(0.25, Math.round(speed * 100) / 100));
+}
+
+const MAX_NEW_TOKENS_LIMIT = 32768;
+
+function normalizeMaxNewTokens(value: unknown): number | undefined {
+	if (typeof value === "string" && !value.trim()) return undefined;
+	const tokens = typeof value === "number" ? value : typeof value === "string" ? Number(value) : NaN;
+	if (!Number.isFinite(tokens) || !Number.isInteger(tokens) || tokens < 0 || tokens > MAX_NEW_TOKENS_LIMIT) return undefined;
+	return tokens;
 }
 
 export async function loadTtsConfig(): Promise<StoredTtsConfig> {
@@ -175,6 +187,7 @@ function storedTtsConfig(root: Record<string, unknown>): StoredTtsConfig {
 		voice: "voice" in value ? textValue(value.voice, 200) : DEFAULT_CONFIG.voice,
 		format: normalizeFormat(value.format) || DEFAULT_CONFIG.format,
 		speed: normalizeSpeed(value.speed) ?? DEFAULT_CONFIG.speed,
+		maxNewTokens: normalizeMaxNewTokens(value.maxNewTokens) ?? DEFAULT_CONFIG.maxNewTokens,
 		stream: value.stream === true,
 		referenceAudio: textValue(value.referenceAudio, 2000),
 		referenceText: textValue(value.referenceText, 4000),
@@ -239,6 +252,10 @@ export function normalizeTtsConfig(input: Record<string, unknown>): StoredTtsCon
 	if (input.format !== undefined && !format) throw new Error(`format must be one of ${FORMATS.join(", ")}`);
 	const speed = normalizeSpeed(input.speed);
 	if (input.speed !== undefined && speed === undefined) throw new Error("speed must be a number between 0.25 and 4");
+	const maxNewTokens = normalizeMaxNewTokens(input.maxNewTokens);
+	if (input.maxNewTokens !== undefined && maxNewTokens === undefined) {
+		throw new Error(`maxNewTokens must be an integer between 0 and ${MAX_NEW_TOKENS_LIMIT}`);
+	}
 	const referenceMode = normalizeReferenceMode(input.referenceMode);
 	if (input.referenceMode !== undefined && !referenceMode) {
 		throw new Error(`referenceMode must be one of ${REFERENCE_MODES.join(", ")}`);
@@ -250,6 +267,7 @@ export function normalizeTtsConfig(input: Record<string, unknown>): StoredTtsCon
 		voice: "voice" in input ? textValue(input.voice, 200) : DEFAULT_CONFIG.voice,
 		format: format || DEFAULT_CONFIG.format,
 		speed: speed ?? DEFAULT_CONFIG.speed,
+		maxNewTokens: maxNewTokens ?? DEFAULT_CONFIG.maxNewTokens,
 		stream: input.stream === true,
 		referenceAudio: textValue(input.referenceAudio, 2000),
 		referenceText: textValue(input.referenceText, 4000),
@@ -285,6 +303,11 @@ function mergeTtsConfig(current: StoredTtsConfig, input: Record<string, unknown>
 		const speed = normalizeSpeed(input.speed);
 		if (speed === undefined) throw new Error("speed must be a number between 0.25 and 4");
 		next.speed = speed;
+	}
+	if ("maxNewTokens" in input) {
+		const tokens = normalizeMaxNewTokens(input.maxNewTokens);
+		if (tokens === undefined) throw new Error(`maxNewTokens must be an integer between 0 and ${MAX_NEW_TOKENS_LIMIT}`);
+		next.maxNewTokens = tokens;
 	}
 	if ("stream" in input) next.stream = input.stream === true;
 	let referenceChanged = current.url !== next.url || current.apiKey !== next.apiKey;
@@ -338,6 +361,7 @@ export function resolveTtsConfig(stored: StoredTtsConfig): StoredTtsConfig {
 	const envReferenceAudio = envValue("NIFE_WEBUI_TTS_REFERENCE_AUDIO");
 	const envReferenceMode = envValue("NIFE_WEBUI_TTS_REFERENCE_MODE");
 	const envStream = envValue("NIFE_WEBUI_TTS_STREAM").trim().toLowerCase();
+	const envMaxNewTokens = normalizeMaxNewTokens(envValue("NIFE_WEBUI_TTS_MAX_NEW_TOKENS"));
 	const referenceAudio = envReferenceAudio || stored.referenceAudio;
 	const url = envValue("NIFE_WEBUI_TTS_URL") || stored.url;
 	const apiKey = envValue("NIFE_WEBUI_TTS_KEY", "NIFE_WEBUI_TTS_API_KEY") || stored.apiKey;
@@ -350,6 +374,7 @@ export function resolveTtsConfig(stored: StoredTtsConfig): StoredTtsConfig {
 		voice: envVoice || stored.voice,
 		format: normalizeFormat(envValue("NIFE_WEBUI_TTS_FORMAT")) || stored.format || DEFAULT_CONFIG.format,
 		speed: normalizeSpeed(envValue("NIFE_WEBUI_TTS_SPEED")) ?? stored.speed ?? DEFAULT_CONFIG.speed,
+		maxNewTokens: envMaxNewTokens ?? normalizeMaxNewTokens(stored.maxNewTokens) ?? DEFAULT_CONFIG.maxNewTokens,
 		stream: envStream ? !(envStream === "0" || envStream === "false") : stored.stream,
 		referenceAudio,
 		referenceText: envValue("NIFE_WEBUI_TTS_REFERENCE_TEXT") || stored.referenceText,
@@ -379,6 +404,7 @@ export function publicTtsConfig(stored: StoredTtsConfig) {
 		voice: stored.voice,
 		format: stored.format,
 		speed: stored.speed,
+		maxNewTokens: stored.maxNewTokens,
 		stream: stored.stream,
 		referenceAudio: stored.referenceAudio,
 		referenceText: stored.referenceText,
@@ -819,6 +845,11 @@ async function synthesizeStreaming(endpoint: string, payload: Record<string, unk
 	try {
 		if (!response.ok) {
 			const snippet = (await response.text().catch(() => "")).trim().slice(0, 200);
+			if (response.status === 400 && payload.max_new_tokens !== undefined) {
+				const retry = { ...payload };
+				delete retry.max_new_tokens;
+				return await synthesizeStreaming(endpoint, retry, headers);
+			}
 			throw new Error(`TTS server answered ${response.status}${snippet ? `: ${snippet}` : ""}`);
 		}
 		const contentType = (response.headers.get("content-type") || "").split(";")[0].trim();
@@ -869,6 +900,8 @@ export async function synthesizeTts(config: StoredTtsConfig, text: string): Prom
 	if (voice) payload.voice = voice;
 	const speed = normalizeSpeed(config.speed);
 	if (speed !== undefined && speed !== 1) payload.speed = speed;
+	const maxNewTokens = normalizeMaxNewTokens(config.maxNewTokens);
+	if (maxNewTokens !== undefined && maxNewTokens > 0) payload.max_new_tokens = maxNewTokens;
 	// Voice cloning payload, per the resolved dialect (see effectiveCloneMode).
 	const cloneMode = await effectiveCloneMode(config);
 	const refText = config.referenceText.trim().slice(0, 4000);
@@ -901,20 +934,28 @@ export async function synthesizeTts(config: StoredTtsConfig, text: string): Prom
 		headers.Accept = "text/event-stream";
 		return synthesizeStreaming(endpoint, payload, headers);
 	}
-	let response: Awaited<ReturnType<typeof fetch>>;
-	try {
-		response = await fetch(endpoint, {
-			method: "POST",
-			headers,
-			body: JSON.stringify(payload),
-			signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-		});
-	} catch (error) {
-		const cause = (error as { cause?: { code?: string; message?: string } })?.cause;
-		const detail = cause?.code || cause?.message || (error instanceof Error ? error.message : "network error");
-		throw new Error(`could not reach TTS server: ${detail}`);
+	const post = async (requestPayload: Record<string, unknown>) => {
+		try {
+			return await fetch(endpoint, {
+				method: "POST",
+				headers,
+				body: JSON.stringify(requestPayload),
+				signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			});
+		} catch (error) {
+			const cause = (error as { cause?: { code?: string; message?: string } })?.cause;
+			const detail = cause?.code || cause?.message || (error instanceof Error ? error.message : "network error");
+			throw new Error(`could not reach TTS server: ${detail}`);
+		}
+	};
+	let response = await post(payload);
+	let body = Buffer.from(await response.arrayBuffer());
+	if (!response.ok && response.status === 400 && payload.max_new_tokens !== undefined) {
+		const retryPayload = { ...payload };
+		delete retryPayload.max_new_tokens;
+		response = await post(retryPayload);
+		body = Buffer.from(await response.arrayBuffer());
 	}
-	const body = Buffer.from(await response.arrayBuffer());
 	if (!response.ok) {
 		const snippet = body.toString("utf8").trim().slice(0, 200);
 		throw new Error(`TTS server answered ${response.status}${snippet ? `: ${snippet}` : ""}`);

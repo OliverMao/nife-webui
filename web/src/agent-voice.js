@@ -1,7 +1,7 @@
 import { VoiceClient, startCapture } from "./voice.js";
 import { isInterruption, speechCandidate } from "./speech-guard.js";
 
-// Retain one second locally. After a barge-in keep recording while the ASR connection opens.
+// Retain one second locally. After a barge-in keep recording while the voice-input session opens.
 // Transfer the same device to VoiceClient so there's no second permission prompt or capture gap.
 export async function monitorSpeech(sampleRate, onSpeech, capture = startCapture, playback) {
 	let sink;
@@ -87,7 +87,7 @@ export function createAgentVoice(state, {
 	}
 
 	// An acoustic candidate borrows the same buffered microphone, but remains invisible:
-	// never mute TTS, change the caption, or queue a message before ASR confirms speech.
+	// never mute TTS, change the caption, or queue a message before transcription confirms speech.
 	function confirm(interrupt) {
 		probing = false;
 		clearTimeout(probeTimer);
@@ -217,7 +217,7 @@ export function createAgentVoice(state, {
 					if (probing) {
 						// Some recognition servers only flush a final transcript on stop.
 						probeTimer = setTimeout(() => {
-							if (current() && probing) void session.stop().catch(() => failed("语音识别超时"));
+							if (current() && probing) void session.stop().catch(() => failed("语音输入超时"));
 						}, 4000);
 					} else schedule();
 				}
@@ -228,7 +228,7 @@ export function createAgentVoice(state, {
 				if (!current() || probing || state.phase !== "listening") return;
 				state.level = level;
 				if (level < 0.03) noise = noise * 0.97 + level * 0.03;
-				// The same deadline governs ASR and acoustic activity. A slow partial
+				// The same deadline governs transcription and acoustic activity. A slow partial
 				// must never close the mic while the speaker is still talking.
 				if (level >= Math.min(0.05, Math.max(0.012, noise * 2.5))) {
 					lastActivity = Date.now();
@@ -238,7 +238,7 @@ export function createAgentVoice(state, {
 			onError: failed,
 			async onClosed({ confirmed = true } = {}) {
 				if (!current()) return;
-				if (!confirmed && !probing) return failed("等待语音识别结果超时");
+				if (!confirmed && !probing) return failed("等待语音输入结果超时");
 				cancelTimers();
 				state.level = 0;
 				const phrase = probing ? "" : state.caption.trim();
@@ -314,7 +314,7 @@ export function createAgentVoice(state, {
 	}
 
 	function yieldMic() {
-		// Keyboard sends temporarily release ASR. The busy watcher will rearm it after playback.
+		// Keyboard sends temporarily release voice input. The busy watcher will rearm it after playback.
 		if (client && !state.caption) release();
 	}
 

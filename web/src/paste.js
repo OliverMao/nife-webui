@@ -10,6 +10,8 @@ export const PASTE_MAX_CHARS = 1000;
 export const IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 export const IMAGE_INPUT_MIME_TYPES = [...IMAGE_MIME_TYPES, "image/bmp"];
 export const IMAGE_MAX_BYTES = 4.5 * 1024 * 1024;
+/** Raw bytes behind the 4.5MB base64 cap the bridge enforces. */
+export const IMAGE_MAX_FILE_BYTES = Math.floor((IMAGE_MAX_BYTES * 3) / 4);
 export const IMAGE_MAX_DIMENSION = 2000;
 export const IMAGE_MAX_COUNT = 4;
 
@@ -71,8 +73,12 @@ export function imageProblem(images) {
 	if (images.length > IMAGE_MAX_COUNT) return `at most ${IMAGE_MAX_COUNT} images per message`;
 	for (const image of images) {
 		if (!IMAGE_MIME_TYPES.includes(image.mimeType)) return `unsupported image type ${image.mimeType || "(none)"}`;
-		if (!BASE64.test(image.data)) return "malformed image data";
-		if (image.data.length > IMAGE_MAX_BYTES) return "image is too large (limit 4.5MB)";
+		if (typeof image.data === "string" && image.data) {
+			if (!BASE64.test(image.data)) return "malformed image data";
+			if (image.data.length > IMAGE_MAX_BYTES) return "image is too large (limit 4.5MB)";
+		} else if (!image.key && !image.url) {
+			return "image is still uploading";
+		}
 	}
 	return null;
 }

@@ -8,9 +8,10 @@ import MessageItem from "./MessageItem.vue";
 import MaterialDrawer from "./MaterialDrawer.vue";
 import ImageSettings from "./ImageSettings.vue";
 import TtsSettings from "./TtsSettings.vue";
+import VoiceInputSettings from "./VoiceInputSettings.vue";
 import { api, base, passwordGate, sessionFile, sessionSid, setSessionSid, uploadFile } from "./bridge.js";
 import { createConversations, observeAbort, sendHead } from "./conversations.js";
-import { previewImage } from "./images.js";
+import { blobToBase64, imageFileName, previewImage } from "./images.js";
 import FileIcon from "./FileIcon.vue";
 import { formatBytes } from "./files.js";
 import { INLINE_MAX_CHARS, INLINE_TOTAL_CHARS, inlineTextOf } from "./inline.js";
@@ -45,7 +46,7 @@ const loadedFrom = ref(0);
 const live = ref(null); // { text, thinking } for the message currently streaming
 const streaming = ref(false);
 const online = ref(false);
-const state = ref({ name: "", sessionId: "", cwd: "", model: null, thinkingLevel: "" });
+const state = ref({ name: "", sessionId: "", cwd: "", model: null, thinkingLevel: "", s3Upload: false });
 
 /**
  * Reading a conversation never needs a runtime, so opening one while all the background slots are
@@ -65,7 +66,7 @@ const connectionError = ref("");
 let transcriptVersion = 0;
 let stateRequest = 0;
 let metaRequest = 0;
-// Voice input: microphone capture + streaming ASR, inserted at the composer caret. The visible
+// Voice input: microphone capture + Omni model transcription, inserted at the composer caret. The visible
 // interim text lives inside the textarea as a replaceable span (`voiceSpan`), so the input box is
 // the one place the transcript appears.
 const voice = reactive({ state: "idle", partial: "", committed: "", elapsed: 0 });
@@ -412,8 +413,8 @@ const thinkingDraft = ref(null);
 // pulls the catalog; credentials are only asked again when a sync is rejected (401).
 const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastSync: {}, effectiveUrl: "", fromEnv: false });
 // Sync result labels: one sync updates the hub's single models.json, and every section inside
-// it (providers/imageGen/asr/tts) lands in that same local models.json.
-const MODELHUB_LABELS = { models: "模型配置", "image-gen": "图像生成", asr: "语音识别", tts: "文字转语音" };
+// it (providers/imageGen/voiceInput/tts) lands in that same local models.json.
+const MODELHUB_LABELS = { models: "模型配置", "image-gen": "图像生成", "voice-input": "语音输入", tts: "文字转语音" };
 const modelhubLoaded = ref(false);
 const modelhubBusy = ref(false);
 const modelhubError = ref("");
@@ -435,12 +436,11 @@ const modelhubLastSync = computed(() => {
 	const records = Object.values(modelhubConfig.lastSync ?? {});
 	return records.length ? records.reduce((best, item) => (String(item.at) > String(best.at) ? item : best)) : null;
 });
-// S3 file store (Settings → 文件存储): opt-in object storage. When enabled, every upload (page
-// drops, voice references, images) lands in the store and comes back as a URL models can download
-// themselves; when off, uploads keep the legacy cache-dir flow. Keys live on the bridge
-// (webui.json); the secret is never echoed back to the page.
+// S3 file store (Settings → 文件存储): always-on object storage. Every upload (page drops, voice
+// references, images) lands in the store and comes back as a URL models can download themselves.
+// Keys live on the bridge (webui.json); the secret is never echoed back to the page.
 const s3Config = reactive({
-	enabled: false,
+	enabled: true,
 	accessKey: "", secretKey: "", hasSecret: false, secretFromEnv: false,
 	ttlDays: 7, maxMb: 256,
 	endpointLocal: "", endpointPublic: "", buckets: [],
@@ -543,7 +543,7 @@ const settingsTabs = [
 	{ id: "tts", label: "文字转语音", group: "", icon: "speaker", keywords: "tts text to speech voice model format speed reference preview play synthesize 文字转语音 合成 试听 播放 语音 模型 格式 语速 参考 克隆" },
 	{ id: "files", label: "文件存储", group: "", icon: "database", keywords: "s3 file storage upload bucket object url 文件 存储 上传 桶 对象 直链 模型下载" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
-	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen asr tts 图像生成 语音" },
+	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen voice-input tts 图像生成 语音" },
 	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
 	{ id: "about", label: "关于", group: "", icon: "info", keywords: "version paths machine build 版本 路径 机器 构建" },
 ];
@@ -575,14 +575,13 @@ const SETTINGS_INDEX = [
 	{ tab: "images", label: "图像生成", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen 图片生成" },
 	{ tab: "tts", label: "试听播放", keywords: "tts preview play synthesize audio 试听 播放 合成 语音" },
 	{ tab: "tts", label: "合成设置", keywords: "tts voice model format speed reference clone 语音 模型 格式 语速 参考 克隆" },
-	{ tab: "files", label: "启用 S3 文件存储", keywords: "s3 enable file storage upload 启用 文件 存储 上传 直链" },
 	{ tab: "files", label: "S3 密钥", keywords: "s3 access key secret credentials 密钥 访问 签名" },
 	{ tab: "files", label: "保留与限额", keywords: "s3 ttl retention max size days mb 保留 天数 上限 清理" },
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
-	{ tab: "sync", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码 models.json image-gen asr tts" },
-	{ tab: "sync", label: "同步全部配置", keywords: "sync all models image voice asr tts 图像生成 语音 模型" },
+	{ tab: "sync", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码 models.json image-gen voice-input tts" },
+	{ tab: "sync", label: "同步全部配置", keywords: "sync all models image voice voice-input tts 图像生成 语音 模型" },
 	{ tab: "devices", label: "添加 SSH 设备", action: "add-device", keywords: "new device host ssh 新建 主机" },
 	{ tab: "devices", label: "SSH 设备", keywords: "ssh devices remote hosts keys password 远程 主机 密钥 密码" },
 	{ tab: "about", label: "版本", keywords: "version build release 构建 发布" },
@@ -1055,7 +1054,7 @@ async function startVoice() {
 		if (voiceClient.value !== client) return;
 		resetVoiceRuntime();
 		if (error?.code === 409) {
-			showNotice("先配置语音识别接口");
+			showNotice("先选择语音输入用的 Omni 模型");
 			void openSettings("voice");
 		} else {
 			showNotice(`语音输入：${error?.message || "无法启动"}`);
@@ -1417,17 +1416,18 @@ let configVersion = 0;
 async function checkVoiceConfig() {
 	const version = ++configVersion;
 	agentConfig.value = null;
-	async function configured(kind) {
-		const response = await fetch(api(kind + "/config"), { signal: AbortSignal.timeout(8000) });
-		if (!response.ok) throw new Error();
-		const data = await response.json();
-		return !!String(data.effective?.url || data.url || "").trim();
-	}
 	try {
-		const [asr, tts] = await Promise.all([configured("asr"), configured("tts").catch(() => false)]);
-		if (version === configVersion) agentConfig.value = { asr, tts };
+		const [voiceResponse, ttsResponse] = await Promise.all([
+			fetch(api("voice/config"), { signal: AbortSignal.timeout(8000) }),
+			fetch(api("tts/config"), { signal: AbortSignal.timeout(8000) }).catch(() => null),
+		]);
+		if (!voiceResponse.ok) throw new Error();
+		const voice = await voiceResponse.json();
+		const ttsData = ttsResponse?.ok ? await ttsResponse.json() : null;
+		const tts = Boolean(String(ttsData?.effective?.url || ttsData?.url || "").trim());
+		if (version === configVersion) agentConfig.value = { voice: voice?.configured === true, tts };
 	} catch {
-		if (version === configVersion) agentConfig.value = { error: true, tts: false };
+		if (version === configVersion) agentConfig.value = { error: true, voice: false, tts: false };
 	}
 }
 
@@ -1440,7 +1440,7 @@ watch([isAgent, settingsOpen], ([agent, settings], [previous]) => {
 
 function startAgentCall() {
 	if (agentConfig.value?.error) return checkVoiceConfig();
-	if (!agentConfig.value?.asr) return openSettings("voice");
+	if (!agentConfig.value?.voice) return openSettings("voice");
 	preparePlayback();
 	agentVoice.start();
 }
@@ -1901,14 +1901,16 @@ function promotedMedia(row) {
 }
 
 /**
- * Every intermediate picture in the loaded conversation - tool results that are not image_gen (a
- * `read` of a render, a texture, a screenshot...). These stay out of the transcript and gather in
- * the material drawer on the right, where they are still one click from the full-size overlay.
+ * The material drawer gathers every intermediate picture a tool produced (anything but image_gen,
+ * which is already the answer) plus generated audio clips. They stay out of the transcript and sit
+ * on the right, where pictures open the full-size overlay and audio clips play inline.
  */
-const materialImages = computed(() => {
+const materialItems = computed(() => {
 	const out = [];
 	for (const message of messages.value) {
-		if (message.role === "toolResult" && message.toolName !== "image_gen") out.push(...imagesOf(message.content));
+		if (message.role !== "toolResult") continue;
+		if (message.toolName !== "image_gen") out.push(...imagesOf(message.content));
+		out.push(...audioOf(message.content));
 	}
 	return out;
 });
@@ -4211,7 +4213,7 @@ async function togglePrivateMode() {
 let pasteSeq = 0;
 
 
-// Pasted images waiting to be sent: { id, name, mimeType, data, url }.
+// Pasted images waiting to be sent: { id, name, mimeType, key, url, previewUrl }.
 const attachments = field("attachments");
 // Dropped files waiting to be sent: Work has { path, progress }, Chat has { text, reading }.
 // A Work file with no path yet is still uploading; a Chat chip reading is still extracting text.
@@ -4240,7 +4242,11 @@ async function dispatch(item) {
 	const result = await postDetailed("prompt", {
 		sessionId: state.value.sessionId,
 		text: promptTextOf(item),
-		images: item.images,
+		images: item.images.map(({ name, mimeType, data, key, url }) => ({
+			name,
+			mimeType,
+			...(typeof data === "string" && data ? { data } : { key, url }),
+		})),
 		explainCommands: !isAgent.value && appSettings.explainCommands === true,
 		approvalMode: appSettings.approvalMode,
 	});
@@ -4276,7 +4282,12 @@ const preparing = computed(
 /** The composer as one queue item, or null when it is not sendable yet (the notice says why). */
 function composedItem() {
 	const value = expandPastes(text.value, active.value.pastes).trim();
-	const images = attachments.value.map(({ name, mimeType, data }) => ({ name, mimeType, data }));
+	const images = attachments.value.map(({ name, mimeType, data, key, url, previewUrl }) => ({
+		name,
+		mimeType,
+		...(typeof data === "string" && data ? { data } : { key, url }),
+		...(previewUrl ? { previewUrl } : {}),
+	}));
 	const queuedFiles = files.value.map(({ name, path, size, text }) => ({ name, path, size, text }));
 	if (files.value.some((file) => !file.path && typeof file.text !== "string")) {
 		showNotice("still uploading, try again in a moment");
@@ -4333,7 +4344,7 @@ async function send() {
 		}
 		agentVoice.yieldMic();
 	}
-	// Sending while listening keeps whatever text is visible (interim included) and stops ASR first.
+	// Sending while listening keeps whatever text is visible (interim included) and stops voice input first.
 	if (voice.state !== "idle" || voiceClient.value) cancelVoice(true);
 	// The directory choice ends with the first prompt: from here on the session owns its project.
 	freshSession.value = false;
@@ -4417,12 +4428,16 @@ function editQueued(index) {
 	text.value = item.text;
 	attachments.value = item.images.map((image, position) => {
 		imageSeq += 1;
+		const previewUrl = image.previewUrl ||
+			(typeof image.data === "string" && image.data ? `data:${image.mimeType};base64,${image.data}` : image.url);
 		return {
 			id: imageSeq,
 			name: image.name || `image ${position + 1}`,
 			mimeType: image.mimeType,
 			data: image.data,
-			url: `data:${image.mimeType};base64,${image.data}`,
+			key: image.key,
+			url: image.url,
+			previewUrl,
 		};
 	});
 	files.value = item.files.map((file) => {
@@ -4579,17 +4594,35 @@ async function attachFiles(incoming, owner = active.value) {
 		imageSeq += 1;
 		const id = imageSeq;
 		// The chip and its picture appear before the resize starts; `loading` is what the spinner and
-		// the send guard read until the resized data replaces the blob URL.
+		// the send guard read until the resized bytes are uploaded and the prompt can carry the S3 URL.
 		const preview = previewImage(file);
 		owner.attachments = [
 			...owner.attachments,
-			{ id, name: file.name || `pasted image ${id}`, loading: true, url: preview.url },
+			{ id, name: file.name || `pasted image ${id}`, loading: true, previewUrl: preview.url },
 		];
 		const patch = (next) => {
 			owner.attachments = owner.attachments.map((image) => (image.id === id ? { ...image, ...next } : image));
 		};
 		try {
-			patch({ ...(await preview.ready()), loading: false });
+			const prepared = await preview.ready();
+			patch({ mimeType: prepared.mimeType, previewUrl: prepared.previewUrl });
+			if (state.value.s3Upload) {
+				try {
+					const upload = new File(
+						[prepared.blob],
+						imageFileName(file.name || "image", prepared.mimeType),
+						{ type: prepared.mimeType },
+					);
+					const uploaded = await uploadFile(upload, undefined, sessionSid());
+					if (uploaded?.upstream === true && uploaded.key && uploaded.url) {
+						patch({ key: uploaded.key, url: uploaded.url, loading: false });
+						continue;
+					}
+				} catch {
+					// the S3 upload failed: fall through to the inline base64 path
+				}
+			}
+			patch({ data: await blobToBase64(prepared.blob), loading: false });
 		} catch (error) {
 			owner.attachments = owner.attachments.filter((image) => image.id !== id);
 			if (owner === active.value) showNotice(error instanceof Error ? error.message : "could not read the pasted image");
@@ -5595,6 +5628,7 @@ function applyS3Config(data) {
 	s3Config.upstream.hasSecret = Boolean(up?.hasSecret);
 	s3Config.upstream.publicBase = typeof up?.publicBase === "string" ? up.publicBase : "";
 	s3Config.upstream.active = Boolean(up?.active);
+	state.value.s3Upload = Boolean(up?.active);
 }
 async function loadS3Config() {
 	s3Error.value = "";
@@ -5611,7 +5645,6 @@ async function saveS3Settings() {
 	s3Busy.value = true;
 	s3Error.value = "";
 	const body = {
-		enabled: s3Config.enabled,
 		accessKey: s3Config.accessKey.trim(),
 		ttlDays: Number(s3Config.ttlDays),
 		maxMb: Number(s3Config.maxMb),
@@ -5644,12 +5677,6 @@ async function saveS3Settings() {
 	} finally {
 		s3Busy.value = false;
 	}
-}
-async function toggleS3Enabled() {
-	const next = !s3Config.enabled;
-	s3Config.enabled = next;
-	// the switch takes effect immediately; a failed save puts it back
-	if (!(await saveS3Settings())) s3Config.enabled = !next;
 }
 // One sync per settings page: save whatever is in the credential form (a blank
 // password keeps the stored one) and pull only this page's document(s). Other pages
@@ -6690,12 +6717,12 @@ onBeforeUnmount(() => {
 						{{ child.agent || "agent" }}<template v-if="child.count > 1"> ×{{ child.count }}</template>
 					</span>
 					<button
-						v-if="materialImages.length > 0"
+						v-if="materialItems.length > 0"
 						type="button"
 						class="iconbtn top-material"
 						:class="{ active: materialOpen }"
-						:title="`素材 · ${materialImages.length} 张`"
-						:aria-label="`素材，${materialImages.length} 张`"
+						:title="`素材 · ${materialItems.length} 项`"
+						:aria-label="`素材，${materialItems.length} 项`"
 						:aria-expanded="materialOpen"
 						@click.stop="materialOpen = !materialOpen"
 					>
@@ -6704,7 +6731,7 @@ onBeforeUnmount(() => {
 							<circle cx="5.4" cy="6.2" r="1.1" />
 							<path d="M2.6 11.6l3.1-3.2 2.2 2.1 2.5-3 3 4.1" />
 						</svg>
-						<span class="material-badge">{{ materialImages.length > 99 ? "99+" : materialImages.length }}</span>
+						<span class="material-badge">{{ materialItems.length > 99 ? "99+" : materialItems.length }}</span>
 					</button>
 					<button
 						v-if="!isAgent"
@@ -6712,6 +6739,7 @@ onBeforeUnmount(() => {
 						class="iconbtn private-toggle"
 						:class="{ active: privateMode }"
 						:aria-pressed="privateMode"
+						:aria-label="privateMode ? '关闭隐私对话' : '开启隐私对话'"
 						:disabled="privateBusy"
 						:title="privateMode ? '隐私对话 · 点击关闭并丢弃本地会话' : '开启隐私对话 · 本地不保存会话文件，工具操作和上传仍可能留存'"
 						@click="togglePrivateMode"
@@ -6858,6 +6886,7 @@ onBeforeUnmount(() => {
 							:send-key="appSettings.sendKey"
 							:draft="editing.draft"
 							:chat="isChat"
+							:s3-upload="state.s3Upload"
 							@cancel="dismissEdit"
 							@submit="submitEdit"
 							@draft="keepDraft"
@@ -7410,7 +7439,7 @@ onBeforeUnmount(() => {
 					</div>
 					<div v-if="attachments.length > 0 || files.length > 0" class="attachments">
 						<figure v-for="image in attachments" :key="image.id" class="attachment" :class="{ loading: image.loading }">
-							<img :src="image.url" :alt="image.name" :title="image.loading ? 'preparing…' : image.name" />
+							<img :src="image.previewUrl || image.url" :alt="image.name" :title="image.loading ? 'preparing…' : image.name" />
 							<button type="button" class="attachment-remove" title="Remove image" @click="removeImage(image.id)">
 								×
 							</button>
@@ -8129,9 +8158,11 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>语音</h1>
-								<p>语音输入和朗读的行为设置。文字转语音的合成配置与试听播放见「文字转语音」标签；接口地址与 API Key 在「同步」页统一管理。</p>
+								<p>语音输入使用 models.json 里的 Omni 模型直接识别音频；朗读与合成的行为设置见下方和「文字转语音」标签。</p>
 							</div>
 						</header>
+
+						<VoiceInputSettings />
 
 						<div class="settings-section" data-settings-label="在 Agent 模式下朗读回复">
 							<div class="settings-row">
@@ -8157,7 +8188,7 @@ onBeforeUnmount(() => {
 							<div class="settings-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">语音打断（barge-in）</span>
-									<span class="settings-row-desc">检测到疑似人声后，会用已配置的语音识别服务确认。与朗读内容不同的话才会打断播放，后台任务继续执行。关闭后仍可手动接话。</span>
+									<span class="settings-row-desc">检测到疑似人声后，会用所选的 Omni 语音输入模型确认。与朗读内容不同的话才会打断播放，后台任务继续执行。关闭后仍可手动接话。</span>
 								</div>
 								<button
 									type="button"
@@ -8199,31 +8230,11 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>文件存储</h1>
-								<p>启用后，所有上传文件（拖拽附件、语音参考、图像等）都进入 S3 对象存储，并得到一个模型可直接下载的 URL；配置了上游 S3 时同时推送到你的服务并返回公网地址。未启用时沿用原有临时目录方式。</p>
+								<p>所有上传文件（拖拽附件、语音参考等）自动进入 S3 对象存储。配置上游 S3 后，图片会上传并发送 URL 给模型；未配置有效上游 S3 时图片自动回退为 base64。</p>
 							</div>
 						</header>
 
-						<div class="settings-section" data-settings-label="S3 文件存储">
-							<div class="settings-row">
-								<div class="settings-row-copy">
-									<span class="settings-row-label">启用 S3 文件存储</span>
-									<span class="settings-row-desc">上传后返回 URL（如 http://127.0.0.1:端口/bucket/key），发给模型即可，模型自己下载。写入需要 SigV4 签名或 bridge token；对象读取公开。</span>
-								</div>
-								<button
-									type="button"
-									class="settings-switch"
-									:class="{ on: s3Config.enabled }"
-									role="switch"
-									:aria-checked="s3Config.enabled"
-									:disabled="s3Busy"
-									@click="toggleS3Enabled"
-								>
-									<span></span>
-								</button>
-							</div>
-						</div>
-
-						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="上游 S3">
+						<div class="settings-section" data-settings-label="上游 S3">
 							<div class="settings-section-head"><h2>上游 S3（可选）</h2></div>
 							<p class="mm-sync-note mm-sync-note-sub">填写后，上传会同时用 SigV4 签名推送（path-style）到你的 S3 服务，并返回公网地址——直接发给模型，任何机器都能下载，无需 tunnel。留空则只用 bridge 本地存储。</p>
 							<div class="settings-form-grid">
@@ -8255,7 +8266,7 @@ onBeforeUnmount(() => {
 							<p v-if="s3Config.upstream.active" class="settings-form-status">下载前缀：<code>{{ s3UpstreamPreview }}</code></p>
 						</div>
 
-						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="S3 端点">
+						<div class="settings-section" data-settings-label="S3 端点">
 							<div class="settings-section-head"><h2>端点</h2></div>
 							<div class="settings-row">
 								<div class="settings-row-copy">
@@ -8272,7 +8283,7 @@ onBeforeUnmount(() => {
 							</div>
 						</div>
 
-						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="S3 密钥与限额">
+						<div class="settings-section" data-settings-label="S3 密钥与限额">
 							<div class="settings-section-head"><h2>密钥与限额</h2></div>
 							<div class="settings-form-grid">
 								<label class="settings-field">
@@ -8296,7 +8307,7 @@ onBeforeUnmount(() => {
 							<p class="mm-sync-note mm-sync-note-sub">本地存储的保留/限额与密钥。保留 0 天 = 不自动清理，启动时清除超期对象。标准 S3 工具（aws cli / boto3）用 AccessKey/SecretKey 直连本地端点；页面上传走 bridge 认证，无需签名。</p>
 						</div>
 
-						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="存储桶">
+						<div class="settings-section" data-settings-label="存储桶">
 							<div class="settings-section-head"><h2>存储桶</h2></div>
 							<div v-if="s3Config.buckets.length" class="settings-form-grid">
 								<div v-for="bucket in s3Config.buckets" :key="bucket" class="settings-field">
@@ -8307,7 +8318,7 @@ onBeforeUnmount(() => {
 							<p v-else class="settings-empty">还没有存储桶：页面上传会自动写入 uploads 桶；其他桶用 S3 客户端创建（PUT /桶名）。</p>
 						</div>
 
-						<div v-if="s3Config.enabled" class="settings-section" data-settings-label="保存文件存储设置">
+						<div class="settings-section" data-settings-label="保存文件存储设置">
 							<div class="settings-form-actions">
 								<button type="button" class="settings-btn primary" :disabled="s3Busy" @click="saveS3Settings()">{{ s3Busy ? "保存中…" : "保存" }}</button>
 							</div>
@@ -8445,7 +8456,7 @@ onBeforeUnmount(() => {
 						<section class="mm-sync">
 							<h3>远程同步 · nife-modelhub</h3>
 							<p class="mm-sync-note">
-								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json：模型、图像生成、语音识别与文字转语音全部写进本地同一个 models.json。
+								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json：模型、图像生成、语音输入与文字转语音全部写进本地同一个 models.json。
 							</p>
 							<p class="mm-sync-note mm-sync-note-sub">
 								每次同步前自动备份当前文件；某份配置异常或无法加载时只跳过它，本地文件保持不变。
@@ -8915,7 +8926,7 @@ onBeforeUnmount(() => {
 	</Teleport>
 	<!-- The material folder folds out from the right edge and gathers the intermediate pictures.
 	     It teleports to body itself, so it sits here beside the viewer overlay. -->
-	<MaterialDrawer :images="materialImages" :open="materialOpen" @close="materialOpen = false" />
+	<MaterialDrawer :items="materialItems" :open="materialOpen" @close="materialOpen = false" />
 	<!-- One overlay for every picture in the transcript: prompt attachments, answer blocks and tool
 	     results (an MCP image generator) all hand their block to image-viewer.js. -->
 	<Teleport to="body">

@@ -61,15 +61,14 @@ import { RemoteHost, type HostProfile } from "./ssh/transport.ts";
 import { remotePrompt, remoteToolDefinitions, remoteToolNames, shellQuote } from "./ssh/tools.ts";
 import { installAgentTurns } from "./voice/agent-turn.ts";
 import {
-	createAsrSession,
-	loadAsrConfig,
-	normalizeAsrConfig,
-	publicAsrConfig,
-	resolveAsrConfig,
-	saveAsrConfig,
-	testAsrConfig,
-	type AsrSession,
-} from "./voice/asr.ts";
+	createVoiceInputSession,
+	loadVoiceInputConfig,
+	normalizeVoiceInputConfig,
+	publicVoiceInputConfig,
+	saveVoiceInputConfig,
+	testVoiceInputConfig,
+	type VoiceSession,
+} from "./voice/voice-input.ts";
 import {
 	effectiveCloneMode,
 	loadReferenceAudio,
@@ -94,6 +93,7 @@ import {
 	resolveVoiceReference,
 	setDefaultVoice,
 	setActiveVoice,
+	setRandomVoice,
 	type TtsVoicesConfig,
 } from "./voice/voices.ts";
 import { synthesizeSpeech } from "./voice/synthesize.ts";
@@ -105,9 +105,11 @@ import {
 	pruneS3Store,
 	putObjectToUpstream,
 	putS3Bytes,
+	readS3Bytes,
 	resolveUpstream,
 	s3PublicConfig,
 	s3RequestShape,
+	upstreamObjectUrl,
 	type S3Config,
 	UPLOADS_BUCKET,
 } from "./files/s3.ts";
@@ -168,11 +170,12 @@ type OriginalUI = Pick<ExtensionUIContext, "confirm" | "select" | "input" | "edi
 const IMAGE_MIME_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 const MAX_IMAGES = 4;
 const MAX_IMAGE_BASE64 = Math.floor(4.5 * 1024 * 1024);
+const MAX_IMAGE_BYTES = Math.floor((MAX_IMAGE_BASE64 * 3) / 4);
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 /** Four just-under-limit images plus typed text and Chat's inlined files. */
 const PROMPT_MAX_BODY = MAX_IMAGES * MAX_IMAGE_BASE64 + 2 * 1024 * 1024;
 
-type ImageBlock = { type: "image"; mimeType: string; data: string };
+type ImageBlock = { type: "image"; mimeType: string; data: string; url?: string; key?: string };
 type TextBlock = { type: "text"; text: string };
 
 /**
@@ -353,20 +356,212 @@ function storedFileName(displayName: string): string {
 	return `${randomBytes(8).toString("hex")}${/^\.[a-z0-9]{1,8}$/.test(extension) ? extension : ""}`;
 }
 
+/** Quick magic-byte sniffing for uploaded images: the page's declared type is not trusted on its own. */
+function sniffImageMime(bytes: Buffer): string | null {
+	const starts = (signature: number[], offset = 0) => signature.every((byte, index) => bytes[offset + index] === byte);
+	if (starts([0x89, 0x50, 0x4e, 0x47])) return "image/png";
+	if (starts([0xff, 0xd8, 0xff])) return "image/jpeg";
+	if (starts([0x47, 0x49, 0x46, 0x38])) return "image/gif";
+	if (starts([0x52, 0x49, 0x46, 0x46]) && starts([0x57, 0x45, 0x42, 0x50], 8)) return "image/webp";
+	return null;
+}
+
+/** Upload keys are generated names; keep path separators and traversal out of them. */
+function safeUploadKey(value: string): boolean {
+	return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) && !value.includes("..");
+}
+
+function uploadKeyOf(image: { key?: unknown; url?: unknown }): string {
+	const key = typeof image.key === "string" ? image.key.trim() : "";
+	if (key && safeUploadKey(key)) return key;
+	if (typeof image.url === "string" && image.url) {
+		try {
+			const last = decodeURIComponent(new URL(image.url).pathname.split("/").filter(Boolean).pop() ?? "");
+			if (safeUploadKey(last)) return last;
+		} catch {
+			// not a URL: fall through
+		}
+	}
+	return "";
+}
+
+async function readUploadedBytes(b: Bridge, key: string): Promise<Buffer | undefined> {
+	if (b.s3Config.enabled) {
+		const stored = await readS3Bytes(UPLOADS_BUCKET, key);
+		if (stored) return stored;
+	}
+	try {
+		const dir = await ensureUploadDir(b);
+		return await readFile(join(dir, key));
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Image URL cache for the provider payload rewrite. Keys are hashes of the base64 payload so the
+ * cache never keeps a second copy of every picture in memory; uploads keep the original URL.
+ */
+const IMAGE_URL_CACHE_MAX = 512;
+const imageUrlCache = new Map<string, string>();
+const imageUrlPending = new Map<string, Promise<string | undefined>>();
+
+function base64ImageKey(base64: string): string {
+	return createHash("sha256").update(base64).digest("hex");
+}
+
+function rememberImageUrl(base64: string, url: string): void {
+	if (!base64 || !/^https?:\/\//i.test(url)) return;
+	const key = base64ImageKey(base64);
+	if (imageUrlCache.has(key)) imageUrlCache.delete(key);
+	imageUrlCache.set(key, url);
+	if (imageUrlCache.size > IMAGE_URL_CACHE_MAX) {
+		const oldest = imageUrlCache.keys().next().value;
+		if (oldest) imageUrlCache.delete(oldest);
+	}
+}
+
+function imageExtension(mimeType: string): string {
+	if (mimeType === "image/jpeg") return "jpg";
+	if (mimeType === "image/webp") return "webp";
+	if (mimeType === "image/gif") return "gif";
+	return "png";
+}
+
+/** The S3 URL for an image's base64 bytes, uploading on demand for old/resumed sessions. */
+async function imageUrlFor(b: Bridge | undefined, base64: string, mimeType: string): Promise<string | undefined> {
+	if (!base64) return undefined;
+	if (/^https?:\/\//i.test(base64)) return base64;
+	const cacheKey = base64ImageKey(base64);
+	const cached = imageUrlCache.get(cacheKey);
+	if (cached) return cached;
+	const upstream = b ? resolveUpstream(b.s3Config) : null;
+	if (!b || !upstream) return undefined;
+	const pending = imageUrlPending.get(cacheKey);
+	if (pending) return pending;
+	const task = (async () => {
+		try {
+			const bytes = Buffer.from(base64, "base64");
+			if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return undefined;
+			const hash = createHash("sha256").update(bytes).digest("hex");
+			const key = `images/${hash}.${imageExtension(mimeType)}`;
+			await putS3Bytes(b, UPLOADS_BUCKET, key, bytes, mimeType);
+			let url: string;
+			try {
+				url = await putObjectToUpstream(upstream, key, bytes);
+			} catch (error) {
+				console.error(`webui: image upstream upload failed: ${error instanceof Error ? error.message : error}`);
+				return undefined;
+			}
+			rememberImageUrl(base64, url);
+			return url;
+		} catch (error) {
+			console.error(`webui: image S3 upload failed: ${error instanceof Error ? error.message : error}`);
+			return undefined;
+		} finally {
+			imageUrlPending.delete(cacheKey);
+		}
+	})();
+	imageUrlPending.set(cacheKey, task);
+	return task;
+}
+
+/** Rewrite every provider image payload shape that accepts a URL instead of inline base64. */
+async function rewriteImagePayload(b: Bridge | undefined, value: unknown, depth = 0): Promise<unknown> {
+	if (depth > 40) return value;
+	if (typeof value === "string") {
+		if (!value.startsWith("data:image/")) return value;
+		const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(value);
+		if (!match) return value;
+		const url = await imageUrlFor(b, match[2], match[1].toLowerCase());
+		return url ?? value;
+	}
+	if (Array.isArray(value)) {
+		let changed = false;
+		const next: unknown[] = [];
+		for (const entry of value) {
+			const rewritten = await rewriteImagePayload(b, entry, depth + 1);
+			if (rewritten !== entry) changed = true;
+			next.push(rewritten);
+		}
+		return changed ? next : value;
+	}
+	if (!value || typeof value !== "object" || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
+	const record = value as Record<string, unknown>;
+	// Anthropic image blocks use source { type: "base64", media_type, data }; its URL form is source.type "url".
+	if (record.type === "image" && record.source && typeof record.source === "object") {
+		const source = record.source as Record<string, unknown>;
+		if (source.type === "base64" && typeof source.data === "string") {
+			const mimeType = typeof source.media_type === "string" ? source.media_type : "image/png";
+			const url = await imageUrlFor(b, source.data, mimeType);
+			if (url) return { ...record, source: { type: "url", url } };
+		}
+	}
+	let changed = false;
+	const next: Record<string, unknown> = {};
+	for (const [key, entry] of Object.entries(record)) {
+		const rewritten = await rewriteImagePayload(b, entry, depth + 1);
+		if (rewritten !== entry) changed = true;
+		next[key] = rewritten;
+	}
+	return changed ? next : value;
+}
+
+/** Send image URLs rather than base64 to providers that can fetch them (OpenAI/Anthropic/Mistral). */
+function installProviderImageUrls(api: ExtensionAPI): void {
+	api.on("before_provider_request", async (event) => {
+		const b = store.__nifeWebui;
+		if (!b || !resolveUpstream(b.s3Config)) return undefined;
+		const payload = (event as { payload?: unknown }).payload;
+		if (!payload || typeof payload !== "object") return undefined;
+		const next = await rewriteImagePayload(b, payload);
+		return next === payload ? undefined : next;
+	});
+}
+
 /** Image blocks from the request, or a message saying why they were rejected. */
-function parseImages(value: unknown): ImageBlock[] | string {
+async function parseImages(b: Bridge, value: unknown): Promise<ImageBlock[] | string> {
 	if (value === undefined) return [];
 	if (!Array.isArray(value)) return "images must be an array";
 	if (value.length > MAX_IMAGES) return `at most ${MAX_IMAGES} images per message`;
 	const blocks: ImageBlock[] = [];
+	const upstream = resolveUpstream(b.s3Config);
 	for (const entry of value) {
-		const image = (entry ?? {}) as { mimeType?: unknown; data?: unknown };
+		const image = (entry ?? {}) as { mimeType?: unknown; data?: unknown; url?: unknown; key?: unknown };
 		const mimeType = typeof image.mimeType === "string" ? image.mimeType : "";
 		const data = typeof image.data === "string" ? image.data : "";
-		if (!IMAGE_MIME_TYPES.includes(mimeType)) return `unsupported image type ${mimeType || "(none)"}`;
-		if (!BASE64.test(data)) return "malformed image data";
-		if (data.length > MAX_IMAGE_BASE64) return "image is too large (limit 4.5MB)";
-		blocks.push({ type: "image", mimeType, data });
+		const url = typeof image.url === "string" && /^https?:\/\//i.test(image.url) ? image.url : "";
+		const key = uploadKeyOf(image);
+		if (data) {
+			if (!IMAGE_MIME_TYPES.includes(mimeType)) return `unsupported image type ${mimeType || "(none)"}`;
+			if (!BASE64.test(data)) return "malformed image data";
+			if (data.length > MAX_IMAGE_BASE64) return "image is too large (limit 4.5MB)";
+			if (upstream && url) rememberImageUrl(data, url);
+			blocks.push({
+				type: "image",
+				mimeType,
+				data,
+				...(upstream && url ? { url } : {}),
+				...(upstream && url && key ? { key } : {}),
+			});
+			continue;
+		}
+		if (!key) return "missing image upload";
+		const bytes = await readUploadedBytes(b, key);
+		if (!bytes) return "uploaded image not found";
+		if (bytes.length === 0) return "uploaded image is empty";
+		if (bytes.length > MAX_IMAGE_BYTES) return "image is too large (limit 4.5MB)";
+		const sniffed = sniffImageMime(bytes);
+		if (!sniffed || !IMAGE_MIME_TYPES.includes(sniffed)) return `unsupported image type ${mimeType || "(none)"}`;
+		const base64 = bytes.toString("base64");
+		const objectUrl = upstream ? upstreamObjectUrl(upstream, key) : "";
+		if (objectUrl) rememberImageUrl(base64, objectUrl);
+		blocks.push({
+			type: "image",
+			mimeType: sniffed,
+			data: base64,
+			...(objectUrl ? { url: objectUrl, key } : {}),
+		});
 	}
 	return blocks;
 }
@@ -417,7 +612,7 @@ interface Bridge {
 	 * visible after the page moves the runtime into the global web-ui directories.
 	 */
 	legacyWorkDir: string | undefined;
-	/** S3 file store settings; off by default, edited in Settings → 文件存储. */
+	/** S3 file store settings; always on, edited in Settings → 文件存储. */
 	s3Config: S3Config;
 	/** Uploaded drop target for this bridge; only used while the S3 store is off. */
 	uploadDir: string | undefined;
@@ -478,8 +673,8 @@ interface Bridge {
 	remoteStatus?: Map<string, { at: number; ms?: number; error?: string }>;
 	/** Commit hash this extension was installed at, and the latest from the remote. */
 	updateInfo?: { current: string; latest: string; outOfDate: boolean };
-	/** Live voice-input sessions: browser audio in, normalized transcript events out. */
-	asrSessions?: Map<string, AsrSession>;
+	/** Live voice-input sessions: browser audio in, Omni-model transcript events out. */
+	voiceSessions?: Map<string, VoiceSession>;
 }
 
 interface SwitchOutcome {
@@ -783,7 +978,7 @@ function publishPrompt(b: Bridge, target: Target, message: object): void {
 	const sid = target.sid;
 	const path = target.kind === "worker" ? target.worker.path : hostFile(b);
 	const tag = { sid, path, ...(target.kind === "worker" && target.worker.private ? { private: true } : {}) };
-	broadcast(b, { ...tag, type: "message_end", message: { ...message, promptKey: key } });
+	broadcast(b, { ...tag, type: "message_end", message: { ...publicMessage(message as { content?: unknown }), promptKey: key } });
 	if (target.kind === "host") announceSessionFile(b, manager);
 	const attempt = (left: number) => {
 		if (store.__nifeWebui !== b) return;
@@ -1006,6 +1201,24 @@ function slimValue(value: unknown, depth: number): unknown {
 	return out;
 }
 
+/** Image blocks go to the page as their S3 URL when one exists; the base64 copy stays in the session. */
+function publicImageBlock(block: Record<string, unknown>): Record<string, unknown> {
+	if (block?.type !== "image" || typeof block.url !== "string" || !block.url) return block;
+	const { data: _data, ...rest } = block;
+	return rest;
+}
+
+function publicMessage<T extends { content?: unknown }>(message: T): T {
+	if (!Array.isArray(message.content)) return message;
+	let changed = false;
+	const content = (message.content as Record<string, unknown>[]).map((block) => {
+		const next = block && typeof block === "object" ? publicImageBlock(block) : block;
+		if (next !== block) changed = true;
+		return next;
+	});
+	return changed ? { ...message, content } : message;
+}
+
 function slimMessage(message: TranscriptMessage): TranscriptMessage {
 	if (message.role === "toolResult") {
 		const empty = !message.content || (Array.isArray(message.content) && message.content.length === 0);
@@ -1017,7 +1230,7 @@ function slimMessage(message: TranscriptMessage): TranscriptMessage {
 		// fetches the rest. `toolName` rides along too: the page sorts inline media from drawer media.
 		const media = Array.isArray(message.content) ? message.content.filter((block) => block?.type === "image" || block?.type === "audio") : [];
 		if (media.length === 0) return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, trimmed: true };
-		return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, content: media, trimmed: true };
+		return { role: message.role, toolCallId: message.toolCallId, toolName: message.toolName, isError: message.isError, content: media.map((block) => publicImageBlock(block as Record<string, unknown>)) as never, trimmed: true };
 	}
 	if (!Array.isArray(message.content)) return message;
 	let changed = false;
@@ -1025,6 +1238,11 @@ function slimMessage(message: TranscriptMessage): TranscriptMessage {
 		if (block?.type === "thinking") {
 			changed = true;
 			return { type: "thinking" };
+		}
+		if (block?.type === "image") {
+			const next = publicImageBlock(block);
+			if (next !== block) changed = true;
+			return next;
 		}
 		if (block?.type !== "toolCall") return block;
 		changed = true;
@@ -1993,6 +2211,7 @@ function workerExtensionFor(b: Bridge, worker: Worker) {
 	return {
 		name: "webui-worker",
 		factory: (api: ExtensionAPI) => {
+			installProviderImageUrls(api);
 			const agentBlock = installAgentTurns(api, () => worker.workspace === "agent");
 			api.on("before_agent_start", (event) => {
 				if (worker.workspace !== "work" || !worker.explainCommands) return;
@@ -2007,6 +2226,7 @@ function workerExtensionFor(b: Bridge, worker: Worker) {
 const CHAT_EXTENSION = {
 	name: "webui-chat",
 	factory: (api: ExtensionAPI) => {
+		installProviderImageUrls(api);
 		api.on("before_agent_start", () => ({ systemPrompt: CHAT_SYSTEM_PROMPT }));
 	},
 };
@@ -2139,7 +2359,7 @@ function workerEvent(b: Bridge, worker: Worker, event: { type: string } & Record
 			const message = event.message as { role?: string; display?: boolean } | undefined;
 			if (!message || isHiddenMessage(message as never)) return;
 			if (message.role === "assistant") worker.live = { text: "", thinking: "" };
-			push({ type: "message_start", message });
+			push({ type: "message_start", message: publicMessage(message) });
 			break;
 		}
 		case "message_update": {
@@ -2161,7 +2381,7 @@ function workerEvent(b: Bridge, worker: Worker, event: { type: string } & Record
 			if (!message) return;
 			if (message.role === "assistant") worker.live = null;
 			if (message.role === "user") publishPrompt(b, { kind: "worker", worker, sid: worker.sid }, message);
-			else if (!isHiddenMessage(message as never)) push({ type: "message_end", message });
+			else if (!isHiddenMessage(message as never)) push({ type: "message_end", message: publicMessage(message) });
 			break;
 		}
 		case "agent_start":
@@ -3020,6 +3240,8 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		proxy: proxyState(b),
 		// the footer button only exists when a tunnel can actually be made
 		tunnelAvailable: hasTunnel(b.api),
+		// an upstream S3 is the only case where image URLs are useful instead of inline base64
+		s3Upload: Boolean(resolveUpstream(b.s3Config)),
 		// the page shows the published port in the sidebar footer, or that approval is pending
 		tunnel: tunnelState(b),
 		// ports this session's own processes are listening on, offered in the footer
@@ -4478,8 +4700,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	// NIFE_WEBUI_DEBUG=1 shows what a tunnel actually forwarded, prefix included.
 	if (DEBUG && (mount || req.url !== path)) console.error(`webui ${req.method} ${url.pathname} -> ${path}`);
 
-	// The S3-protocol object store owns /{bucket}/{key} once it is enabled in Settings → 文件存储:
-	// every upload lands here and the returned URL is what models fetch. Object reads are public
+	// The S3-protocol object store is always on and owns /{bucket}/{key}: every upload lands here
+	// and the returned URL is what models fetch. Object reads are public
 	// (a model downloads by bare URL); writes and listings authenticate with SigV4, a presigned URL,
 	// or the bridge token inside handleS3Request. Disabled, the routes stay dark.
 	const s3Shape = b.s3Config.enabled ? s3RequestShape(req.method ?? "", path) : null;
@@ -4622,7 +4844,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// a tool result is its own message right after the call that produced it, and the row only
 		// knows the call: keep walking while the results still belong to what was asked for
 		while (stop < messages.length && messages[stop].role === "toolResult") stop += 1;
-		return send(res, 200, JSON.stringify({ messages: messages.slice(start, stop), from: start }), "application/json");
+		return send(res, 200, JSON.stringify({ messages: messages.slice(start, stop).map(publicMessage), from: start }), "application/json");
 	}
 
 	if (req.method === "GET" && path === "/api/projects") {
@@ -4964,7 +5186,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		const explainCommands = body.explainCommands === true;
 		const approvalMode = parseApprovalMode(body.approvalMode);
 		if (approvalMode) b.approvalMode = approvalMode;
-		const images = parseImages(body.images);
+		const images = await parseImages(b, body.images);
 		if (typeof images === "string") return send(res, 400, images);
 		if (!text && images.length === 0) return send(res, 400, "empty prompt");
 		const target = requestTarget(b, body.sid ?? url.searchParams.get("sid"));
@@ -5024,15 +5246,14 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 	}
 
-	// Voice input (ASR). The bridge owns the endpoint config; the page only handles the microphone
-	// and the transcript events. Audio chunks are raw PCM16 mono at the sample rate /api/asr/start
-	// returned, and events arrive over SSE on /api/asr/events.
-	if (req.method === "GET" && path === "/api/asr/config") {
-		const stored = await loadAsrConfig();
-		return send(res, 200, JSON.stringify(publicAsrConfig(stored)), "application/json");
+	// Voice input through a selected Omni LLM. Audio chunks are raw PCM16 mono at the sample rate
+	// /api/voice/start returned; the model answers transcript events over SSE on /api/voice/events.
+	if (req.method === "GET" && path === "/api/voice/config") {
+		const stored = await loadVoiceInputConfig();
+		return send(res, 200, JSON.stringify(await publicVoiceInputConfig(stored)), "application/json");
 	}
 
-	if (req.method === "POST" && path === "/api/asr/config") {
+	if (req.method === "POST" && path === "/api/voice/config") {
 		let body: Record<string, unknown>;
 		try {
 			body = await readJson(req, 16 * 1024);
@@ -5041,61 +5262,53 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, message === "body too large" ? 413 : 400, message);
 		}
 		try {
-			const saved = await saveAsrConfig(body);
-			return send(res, 200, JSON.stringify(publicAsrConfig(saved)), "application/json");
+			const saved = await saveVoiceInputConfig(body);
+			return send(res, 200, JSON.stringify(await publicVoiceInputConfig(saved)), "application/json");
 		} catch (error) {
-			return send(res, 400, error instanceof Error ? error.message : "could not save ASR settings");
+			return send(res, 400, error instanceof Error ? error.message : "could not save voice input settings");
 		}
 	}
 
-	if (req.method === "POST" && path === "/api/asr/test") {
-		const stored = await loadAsrConfig();
-		const result = await testAsrConfig(resolveAsrConfig(stored));
+	if (req.method === "POST" && path === "/api/voice/test") {
+		const stored = await loadVoiceInputConfig();
+		const result = await testVoiceInputConfig(stored, b);
 		return send(res, result.ok ? 200 : 502, JSON.stringify(result), "application/json");
 	}
 
-	if (req.method === "POST" && path === "/api/asr/start") {
+	if (req.method === "POST" && path === "/api/voice/start") {
 		let body: Record<string, unknown> = {};
 		try {
 			body = await readJson(req, 4096);
 		} catch {
 			// no options is fine
 		}
-		const stored = await loadAsrConfig();
-		const config = resolveAsrConfig(stored);
-		if (!config.url) return send(res, 409, "ASR endpoint is not configured (Settings → Voice)");
-		const language = typeof body.language === "string" ? body.language.trim() : "";
+		const stored = await loadVoiceInputConfig();
 		try {
-			const session = await createAsrSession(config, {
-				language: language || undefined,
-				sampleRate: typeof body.sampleRate === "number" ? body.sampleRate : undefined,
-			});
-			const sessions = (b.asrSessions ??= new Map());
+			const language = typeof body.language === "string" ? body.language.trim() : "";
+			const session = await createVoiceInputSession(stored, language || undefined, b);
+			const sessions = (b.voiceSessions ??= new Map());
 			// A reloaded module may have left sessions from an older map; keep only what is still open.
 			for (const [id, existing] of sessions) if (existing.closed) sessions.delete(id);
 			sessions.set(session.id, session);
 			session.onDispose = () => sessions.delete(session.id);
-			return send(
-				res,
-				200,
-				JSON.stringify({ id: session.id, sampleRate: session.sampleRate, protocol: config.protocol }),
-				"application/json",
-			);
+			return send(res, 200, JSON.stringify({ id: session.id, sampleRate: session.sampleRate }), "application/json");
 		} catch (error) {
-			return send(res, 502, error instanceof Error ? error.message : "could not start ASR");
+			const message = error instanceof Error ? error.message : "could not start voice input";
+			const unconfigured = /未配置|不在 models\.json|没有配置 baseUrl/.test(message);
+			return send(res, unconfigured ? 409 : 502, message);
 		}
 	}
 
-	if (req.method === "GET" && path === "/api/asr/events") {
-		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
-		if (!session) return send(res, 404, "unknown ASR session");
+	if (req.method === "GET" && path === "/api/voice/events") {
+		const session = b.voiceSessions?.get(url.searchParams.get("id") ?? "");
+		if (!session) return send(res, 404, "unknown voice session");
 		session.attach(res, Number(req.headers["last-event-id"]) || 0);
 		return;
 	}
 
-	if (req.method === "POST" && path === "/api/asr/audio") {
-		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
-		if (!session) return send(res, 404, "unknown ASR session");
+	if (req.method === "POST" && path === "/api/voice/audio") {
+		const session = b.voiceSessions?.get(url.searchParams.get("id") ?? "");
+		if (!session) return send(res, 404, "unknown voice session");
 		let bytes: Buffer;
 		try {
 			bytes = await readBody(req, 1024 * 1024);
@@ -5107,15 +5320,15 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		return send(res, 200, "ok");
 	}
 
-	if (req.method === "POST" && path === "/api/asr/stop") {
-		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
-		if (!session) return send(res, 404, "unknown ASR session");
+	if (req.method === "POST" && path === "/api/voice/stop") {
+		const session = b.voiceSessions?.get(url.searchParams.get("id") ?? "");
+		if (!session) return send(res, 404, "unknown voice session");
 		await session.stop();
 		return send(res, 200, JSON.stringify({ ok: true }), "application/json");
 	}
 
-	if (req.method === "POST" && path === "/api/asr/cancel") {
-		const session = b.asrSessions?.get(url.searchParams.get("id") ?? "");
+	if (req.method === "POST" && path === "/api/voice/cancel") {
+		const session = b.voiceSessions?.get(url.searchParams.get("id") ?? "");
 		if (session) session.cancel();
 		return send(res, 200, JSON.stringify({ ok: true }), "application/json");
 	}
@@ -5143,9 +5356,9 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		try {
 			let next = normalizeS3ConfigInput(body, b.s3Config);
-			// Enabled without a key pair: mint one now and persist it, so restarts and any S3
-			// tooling keep answering with the same credentials.
-			if (next.enabled && (!next.accessKey || !next.secretKey)) {
+			// Without a key pair: mint one now and persist it, so restarts and any S3 tooling keep
+			// answering with the same credentials.
+			if (!next.accessKey || !next.secretKey) {
 				const keys = generateS3Keys();
 				next = { ...next, accessKey: next.accessKey || keys.accessKey, secretKey: next.secretKey || keys.secretKey };
 			}
@@ -5153,6 +5366,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			prefs.s3 = next;
 			await savePrefs(prefs);
 			b.s3Config = next;
+			imageUrlCache.clear();
 			void pruneS3Store(next).catch(() => {});
 			return send(res, 200, JSON.stringify(await s3PublicConfig(b)), "application/json");
 		} catch (error) {
@@ -5279,6 +5493,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		try {
 			let updated = await loadTtsVoices();
+			if (typeof body.random === "boolean") updated = await setRandomVoice(body.random);
 			if (typeof body.active === "string") updated = await setActiveVoice(body.active.trim());
 			if (typeof body.default === "string") updated = await setDefaultVoice(body.default.trim());
 			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
@@ -5324,21 +5539,23 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				// URL wins; a remote hiccup falls back to the bridge's own URL.
 				const stored = await putS3Bytes(b, UPLOADS_BUCKET, key, bytes);
 				let url = stored.url;
+				let upstreamPushed = false;
 				const upstream = resolveUpstream(b.s3Config);
 				if (upstream) {
 					try {
 						url = await putObjectToUpstream(upstream, key, bytes);
+						upstreamPushed = true;
 					} catch (error) {
 						console.error(`webui: upstream upload failed: ${error instanceof Error ? error.message : error}`);
 					}
 				}
-				return send(res, 200, JSON.stringify({ path: stored.path, name, url }), "application/json");
+				return send(res, 200, JSON.stringify({ path: stored.path, name, key, url, upstream: Boolean(upstream && upstreamPushed) }), "application/json");
 			}
 			// Not configured: the original way — a cache dir that dies with the process.
 			const dir = await ensureUploadDir(b);
 			const file = join(dir, key);
 			await writeFile(file, bytes);
-			return send(res, 200, JSON.stringify({ path: file, name }), "application/json");
+			return send(res, 200, JSON.stringify({ path: file, name, key }), "application/json");
 		} catch (error) {
 			return send(res, 500, error instanceof Error ? error.message : "upload failed");
 		}
@@ -5484,7 +5701,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	}
 
 	// One sync fetches the hub's single models.json: `providers` becomes the local catalog and
-	// the optional `imageGen` / `asr` / `tts` sections all ride along inside that same local
+	// the optional `imageGen` / `voiceInput` / `tts` sections all ride along inside that same local
 	// models.json (nife ignores unknown top-level sections). The legacy standalone voice files
 	// are adopted into it by the voice modules on first use. Sections absent from the hub file
 	// are left untouched; one failing section does not block the others.
@@ -5532,7 +5749,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		// validation is reported on its own and does not block the rest of the file.
 		const carried: Record<string, unknown> = {};
 		const sectionErrors: Record<string, string> = {};
-		for (const [key, normalize] of [["asr", normalizeAsrConfig], ["tts", normalizeTtsConfig]] as const) {
+		for (const [key, normalize] of [["voiceInput", normalizeVoiceInputConfig], ["tts", normalizeTtsConfig]] as const) {
 			const value = remoteRecord[key];
 			if (value === undefined) continue;
 			try {
@@ -5547,8 +5764,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		} else {
 			try {
 				// Keep any local top-level sections (imageGen stays when the hub has none),
-				// replace providers, and let the hub's imageGen/asr/tts sections ride along in
-				// the same write.
+				// replace providers, and let the hub's imageGen/voiceInput/tts sections ride along
+				// in the same write.
 				const nextRoot: ModelsRoot = { ...(localRoot ?? {}), providers: remoteRecord.providers as ModelsRoot["providers"] };
 				if (remoteRecord.imageGen !== undefined) nextRoot.imageGen = remoteRecord.imageGen;
 				Object.assign(nextRoot, carried);
@@ -5582,7 +5799,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			}
 		};
 		sectionOutcome("image-gen", "imageGen", remoteRecord.imageGen !== undefined);
-		sectionOutcome("asr", "asr", remoteRecord.asr !== undefined);
+		sectionOutcome("voice-input", "voiceInput", remoteRecord.voiceInput !== undefined);
 		sectionOutcome("tts", "tts", remoteRecord.tts !== undefined);
 		if (applied.length > 0) {
 			await recordModelhubSync(MODELHUB_CONFIG_FILE, applied);
@@ -6975,10 +7192,10 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 	// The auth mode is fixed for the life of the bridge: /webui pass rebuilds it around a new record.
 	const prefs = await loadPrefs();
 	const password = prefs.password && parsePasswordRecord(prefs.password) ? prefs.password : undefined;
-	// The S3 store is opt-in; enabled without a key pair, mint one and persist it so the
-	// credentials survive restarts.
-	let s3Config = prefs.s3 ?? parseS3ConfigRecord(undefined);
-	if (s3Config.enabled && (!s3Config.accessKey || !s3Config.secretKey)) {
+	// The S3 store is always on; without a key pair, mint one and persist it so the credentials
+	// survive restarts.
+	let s3Config = { ...(prefs.s3 ?? parseS3ConfigRecord(undefined)), enabled: true };
+	if (!s3Config.accessKey || !s3Config.secretKey) {
 		const keys = generateS3Keys();
 		s3Config = { ...s3Config, accessKey: s3Config.accessKey || keys.accessKey, secretKey: s3Config.secretKey || keys.secretKey };
 		prefs.s3 = s3Config;
@@ -7027,7 +7244,7 @@ async function start(api: ExtensionAPI, ctx: ExtensionContext): Promise<Bridge> 
 		remotes: new Map(),
 		remoteProfiles: new Map(),
 		remoteStatus: new Map(),
-		asrSessions: new Map(),
+		voiceSessions: new Map(),
 		// `b` is only read when a request arrives, after the literal is assigned
 		handle: (req, res) => handle(b, req, res),
 	};
@@ -7069,9 +7286,9 @@ function stop(): void {
 	// Let existing turns finish. Their settle handler releases the remaining workers.
 	for (const worker of b.workers.values()) if (!worker.running) disposeWorker(b, worker);
 	for (const alias of remoteState(b).hosts.keys()) releaseRemote(b, alias);
-	if (b.asrSessions) {
-		for (const session of [...b.asrSessions.values()]) session.cancel();
-		b.asrSessions.clear();
+	if (b.voiceSessions) {
+		for (const session of [...b.voiceSessions.values()]) session.cancel();
+		b.voiceSessions.clear();
 	}
 	b.server.close();
 	b.server.closeAllConnections();
@@ -7112,6 +7329,7 @@ async function offerPassword(ctx: ExtensionContext): Promise<void> {
 }
 
 export default function webui(api: ExtensionAPI) {
+	installProviderImageUrls(api);
 	// One synchronous hook for the whole process: /reload rebuilds the module, not the exit path.
 	const INSTALLED = Symbol.for("nife-webui.services-exit");
 	const flags = globalThis as unknown as Record<symbol, boolean>;
@@ -7346,7 +7564,7 @@ export default function webui(api: ExtensionAPI) {
 		if (isHiddenMessage(event.message)) return;
 		const b = store.__nifeWebui;
 		if (b && event.message.role === "assistant") b.hostLive = { text: "", thinking: "" };
-		forward({ type: "message_start", message: event.message });
+		forward({ type: "message_start", message: publicMessage(event.message) });
 	});
 	api.on("message_update", (event) => {
 		// Send only the delta: event.message is cumulative and would grow O(n^2) on the wire.
@@ -7364,7 +7582,7 @@ export default function webui(api: ExtensionAPI) {
 		const b = store.__nifeWebui;
 		if (b) b.hostLive = null;
 		if (b && event.message.role === "user") publishPrompt(b, { kind: "host", sid: "host" }, event.message);
-		else if (!isHiddenMessage(event.message)) forward({ type: "message_end", message: event.message });
+		else if (!isHiddenMessage(event.message)) forward({ type: "message_end", message: publicMessage(event.message) });
 	});
 	api.on("agent_start", () => {
 		const b = store.__nifeWebui;

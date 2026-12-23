@@ -17,6 +17,7 @@ const REFERENCE_MODES = [
 	{ v: "input-id", l: "input-id（传统）" },
 ];
 const SAMPLE_TEXT = "文章本天成，妙手偶得之。[pause] 粹然无疵瑕，[pause] 岂复须人为？";
+const RANDOM_VOICE = "__random__";
 
 const saved = ref(null); // the public tts config the server reports
 const form = reactive({
@@ -24,6 +25,7 @@ const form = reactive({
 	model: "",
 	format: "wav",
 	speed: 1,
+	maxNewTokens: 2048,
 	stream: false,
 	referenceMode: "auto",
 	referenceAudio: "",
@@ -42,7 +44,8 @@ const controller = new AbortController();
 let previewObjectUrl = "";
 
 // The voice library: which voice is active ("" = follow default) and the resolved one in use.
-const voices = reactive({ active: "", defaultId: "", resolvedId: "", voices: [] });
+// The dropdown also carries a random sentinel: no voice/reference is sent, so the server picks one.
+const voices = reactive({ active: "", random: false, defaultId: "", resolvedId: "", voices: [] });
 const voicesBusy = ref(false);
 const activeVoice = ref("");
 
@@ -51,6 +54,7 @@ const dirty = computed(() => saved.value !== null && (
 	|| form.model.trim() !== (saved.value.model ?? "")
 	|| form.format !== (saved.value.format ?? "wav")
 	|| Number(form.speed) !== Number(saved.value.speed ?? 1)
+	|| Number(form.maxNewTokens) !== Number(saved.value.maxNewTokens ?? 2048)
 	|| form.stream !== (saved.value.stream ?? false)
 	|| form.referenceMode !== (saved.value.referenceMode ?? "auto")
 	|| form.referenceAudio.trim() !== (saved.value.referenceAudio ?? "")
@@ -64,6 +68,7 @@ const modelOptions = computed(() => {
 });
 const defaultVoiceName = computed(() => voices.voices.find((voice) => voice.id === voices.defaultId)?.name ?? "");
 const resolvedVoiceName = computed(() => voices.voices.find((voice) => voice.id === voices.resolvedId)?.name ?? "");
+const currentVoiceLabel = computed(() => (voices.random ? "随机音色（不指定）" : resolvedVoiceName.value || "无"));
 
 function allowLeave() {
 	if (busy.value || playing.value) return false;
@@ -81,6 +86,7 @@ function reset() {
 	form.model = saved.value.model ?? "";
 	form.format = saved.value.format ?? "wav";
 	form.speed = saved.value.speed ?? 1;
+	form.maxNewTokens = saved.value.maxNewTokens ?? 2048;
 	form.stream = saved.value.stream ?? false;
 	form.referenceMode = saved.value.referenceMode ?? "auto";
 	form.referenceAudio = saved.value.referenceAudio ?? "";
@@ -90,10 +96,11 @@ function reset() {
 
 function applyVoices(data) {
 	voices.active = typeof data?.active === "string" ? data.active : "";
+	voices.random = data?.random === true;
 	voices.defaultId = typeof data?.defaultId === "string" ? data.defaultId : "";
 	voices.resolvedId = typeof data?.resolvedId === "string" ? data.resolvedId : "";
 	voices.voices = Array.isArray(data?.voices) ? data.voices : [];
-	activeVoice.value = voices.active;
+	activeVoice.value = voices.random ? RANDOM_VOICE : voices.active;
 }
 
 async function load() {
@@ -147,7 +154,7 @@ async function selectVoice() {
 		const response = await fetch(api("tts/voices/select"), {
 			method: "POST",
 			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ active: activeVoice.value }),
+			body: JSON.stringify(activeVoice.value === RANDOM_VOICE ? { random: true } : { active: activeVoice.value }),
 			signal: controller.signal,
 		});
 		if (response.ok) applyVoices(await response.json());
@@ -160,6 +167,11 @@ async function selectVoice() {
 
 async function save() {
 	if (!saved.value || !dirty.value || busy.value) return;
+	const maxNewTokens = Number(form.maxNewTokens);
+	if (!Number.isInteger(maxNewTokens) || maxNewTokens < 0 || maxNewTokens > 32768) {
+		error.value = "最长生成 max_new_tokens 必须是 0–32768 的整数";
+		return;
+	}
 	busy.value = true;
 	clearFeedback();
 	try {
@@ -171,6 +183,7 @@ async function save() {
 				model: form.model.trim(),
 				format: form.format,
 				speed: Number(form.speed),
+				maxNewTokens,
 				stream: form.stream,
 				referenceMode: form.referenceMode,
 				referenceAudio: form.referenceAudio.trim(),
@@ -272,30 +285,36 @@ onBeforeUnmount(() => {
 					<span>语速 speed（0.25–4）</span>
 					<input v-model="form.speed" type="number" min="0.25" max="4" step="0.05" :disabled="busy || !saved" />
 				</label>
+				<label class="settings-field">
+					<span>最长生成 max_new_tokens（0=服务端默认）</span>
+					<input v-model="form.maxNewTokens" type="number" min="0" max="32768" step="1" :disabled="busy || !saved" />
+				</label>
 				<label class="settings-check">
 					<input v-model="form.stream" type="checkbox" :disabled="busy || !saved" />
 					<span>流式响应 stream — 边生成边推送 PCM，避免慢合成触发网关超时（524）；输出自动封装为 WAV</span>
 				</label>
 			</div>
+			<p class="mm-sync-note mm-sync-note-sub">Drama 3 约 21.5 帧/秒：500 约 23 秒，2048 约 95 秒；超长文本请同时开启 stream，让服务端分段流式生成。</p>
 
 			<div class="settings-section-head"><h2>音色</h2></div>
 			<div class="settings-form-grid">
 				<label class="settings-field settings-span-2">
 					<span>音色</span>
-					<select v-model="activeVoice" :disabled="voicesBusy || !voices.voices.length" @change="selectVoice">
+					<select v-model="activeVoice" :disabled="voicesBusy" @change="selectVoice">
+						<option :value="RANDOM_VOICE">随机音色（不指定，由服务端随机选择）</option>
 						<option value="">跟随默认音色{{ defaultVoiceName ? `（${defaultVoiceName}）` : "" }}</option>
 						<option v-for="item in voices.voices" :key="item.id" :value="item.id">{{ item.name }}{{ item.isDefault ? "（默认）" : "" }}</option>
 					</select>
 				</label>
 			</div>
-			<p v-if="!voices.voices.length" class="settings-form-status">音色库为空：添加音色后即可在这里选择（未指定时自动使用默认音色）。</p>
-			<p v-else class="settings-form-status">当前使用：{{ resolvedVoiceName || "无" }}<template v-if="form.referenceAudio.trim()">（已填写自定义参考音频，将以它为准）</template></p>
+			<p v-if="!voices.voices.length" class="settings-form-status">音色库为空：可以保持随机音色（不指定），或先添加音色再选择。</p>
+			<p class="settings-form-status">当前使用：{{ currentVoiceLabel }}<template v-if="form.referenceAudio.trim()">（已填写自定义参考音频，将以它为准）</template></p>
 
 			<details class="settings-advanced">
 				<summary>高级声音克隆（可选）</summary>
 				<div class="settings-form-grid">
 					<label class="settings-field">
-						<span>说话人 voice</span>
+						<span>说话人 voice（随机音色时省略）</span>
 						<input v-model="form.voice" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="default / alloy / 已上传音色名" />
 					</label>
 					<label class="settings-field">
@@ -305,7 +324,7 @@ onBeforeUnmount(() => {
 						</select>
 					</label>
 					<label class="settings-field settings-span-2">
-						<span>自定义参考音频（路径/URL，填写则覆盖上方音色）</span>
+						<span>自定义参考音频（路径/URL，填写则覆盖上方音色/随机选择）</span>
 						<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="留空则使用上方选择的音色" />
 					</label>
 					<label class="settings-field settings-span-2">
@@ -337,6 +356,7 @@ onBeforeUnmount(() => {
 				<span>要合成的文本</span>
 				<textarea v-model="previewText" rows="3" :disabled="playing" placeholder="输入文本，点「生成并播放」"></textarea>
 			</label>
+			<p class="mm-sync-note mm-sync-note-sub">多说话人：在文本里用 <code>&lt;|speaker:0|&gt;</code> … <code>&lt;|speaker:15|&gt;</code> 标记角色，例如 <code>&lt;|speaker:0|&gt;你好。&lt;|speaker:1|&gt;早安。</code></p>
 			<div class="settings-form-actions">
 				<button type="button" class="settings-btn primary" :disabled="playing || !previewText.trim()" @click="preview">
 					{{ playing ? "合成中…" : "生成并播放" }}
@@ -345,7 +365,7 @@ onBeforeUnmount(() => {
 			</div>
 			<p v-if="previewError" class="settings-form-status bad" role="alert">{{ previewError }}</p>
 			<audio v-if="previewUrl" ref="previewAudioEl" :src="previewUrl" controls style="width: 100%; margin-top: 8px;"></audio>
-			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色；改了设置或音色请先保存。配置了上游 S3 时，参考音频会自动上传并以公网 URL 合成。</p>
+			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色（或随机音色）；改了设置或音色请先保存。配置了上游 S3 时，参考音频会自动上传并以公网 URL 合成。</p>
 		</div>
 	</section>
 </template>

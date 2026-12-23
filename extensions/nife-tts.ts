@@ -89,13 +89,15 @@ export default function nifeTts(api: ExtensionAPI): void {
 		name: TOOL_NAME,
 		label: TOOL_NAME,
 		description:
-			"Synthesize speech from text with the configured voice and return a playable audio clip, saved under .gen/audio in the project. The voice comes from the voice library (default 旁白·慕遥) — you pass only the text, never audio. Optionally pick a library voice by name in `voice` or an audio `format`. The spoken text may carry inline Drama-3 event/emotion tags for expressive delivery (see the guidelines). If configuration is missing, direct the user to WebUI Settings → 文字转语音. Never ask for keys in chat.",
-		promptSnippet: "Synthesize speech from text with the configured voice (saved under .gen/audio in the project)",
+			"Synthesize speech from text with the configured voice and return a playable audio clip, saved under .gen/audio in the project. The voice comes from the voice library or a random speaker: pass a library voice name in `voice` to pick one, pass `random` (or 随机) for a random voice, or omit it to follow the configured voice/random selection. You pass only the text, never audio. Optionally set an audio `format`. The spoken text may carry inline Drama-3 event/emotion tags for expressive delivery (see the guidelines). If configuration is missing, direct the user to WebUI Settings → 文字转语音. Never ask for keys in chat.",
+		promptSnippet: "Synthesize speech from text with the configured voice or random speaker (saved under .gen/audio in the project)",
 		promptGuidelines: [
 			"When the user asks you to speak, read something aloud, synthesize or voice speech, or when a reply of yours is meant to be heard, call tts with the text.",
 			"Drama-3 expressive delivery is controlled only through the input text: you may weave in short natural-language event/emotion descriptors in square brackets where they belong — [sighs], [laughs], [laughing], [whisper], [angry], [excited], [pause]. There is no fixed tag list; any short descriptor is accepted, and wording close to Fish Audio's documented tags works best.",
 			"Never place a tag or filler word at the very start of a line — it tends to render just the first word or event and then emit silence until max_new_tokens. Keep tags and fillers mid-sentence, where they render reliably.",
-			"For multiple speakers, prefix each speaker's lines with the special tokens <|speaker:0|> … <|speaker:15|>; text without a leading speaker tag is spoken by speaker 0.",
+			"When the user asks for a random voice, or no voice is specified and a fresh speaker is wanted, pass voice: \"random\" (or 随机); omitting voice follows the saved configuration.",
+			"For multiple speakers (up to 16), prefix each speaker's lines with the special tokens <|speaker:0|> … <|speaker:15|>, e.g. '<|speaker:0|>你好。<|speaker:1|>早安。'; text without a leading speaker tag is spoken by speaker 0.",
+			"For long narration the bridge requests up to max_new_tokens (default 2048 frames, about 95 s of Drama-3 speech); split very long text into paragraphs or let streaming chunk it automatically.",
 			"The reference voice (from the voice library) implicitly shapes delivery — an expressive or pause-heavy reference carries over — but it is not targeted control. Add tags only when they fit the context and keep the spoken text natural.",
 			"The clip comes back as a playable audio block in the UI and is saved under .gen/audio; the model only sees the text confirmation. Missing configuration goes to Settings → 文字转语音, never a key request in chat.",
 		],
@@ -106,7 +108,7 @@ export default function nifeTts(api: ExtensionAPI): void {
 			}),
 			voice: Type.Optional(Type.String({
 				description:
-					"Voice to speak with: the name of a voice in the library (e.g. 旁白·慕遥), or a reference-audio locator (URL or local path). Omitted: the configured default/active voice.",
+					"Voice to speak with: a voice-library name (e.g. 旁白·慕遥), a reference-audio locator (URL or local path), or \"random\"/随机 for a random voice. Omitted: follow the saved voice or random selection.",
 			})),
 			format: Type.Optional(Type.String({
 				description: "Audio format for the result, e.g. wav, mp3, opus, flac. Omitted: the configured format.",
@@ -121,7 +123,8 @@ export default function nifeTts(api: ExtensionAPI): void {
 				let referenceText: string | undefined;
 				let voiceLabel = "";
 				const wanted = typeof params.voice === "string" ? params.voice.trim() : "";
-				if (wanted) {
+				const wantsRandom = /^(?:random|随机|随机音色)$/i.test(wanted);
+				if (wanted && !wantsRandom) {
 					const voices = await loadTtsVoices();
 					const match = voices.voices.find((voice) => voice.name === wanted || voice.id === wanted);
 					if (match) {
@@ -138,6 +141,7 @@ export default function nifeTts(api: ExtensionAPI): void {
 					s3Config,
 					referenceAudio,
 					referenceText,
+					...(wantsRandom ? { randomVoice: true } : {}),
 					format: format || undefined,
 				});
 				const extension = audioExtension(result.contentType, format);

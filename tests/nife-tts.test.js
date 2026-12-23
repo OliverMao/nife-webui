@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import nifeTts from "../extensions/nife-tts.ts";
 import { saveTtsConfig } from "../extensions/voice/tts.ts";
-import { addTtsVoice } from "../extensions/voice/voices.ts";
+import { addTtsVoice, setRandomVoice } from "../extensions/voice/voices.ts";
 
 function useAgentDir(t, dir) {
 	const previous = process.env.NIFE_CODING_AGENT_DIR;
@@ -90,6 +90,7 @@ test("execute speaks with the default voice and returns a playable audio block s
 	assert.equal(hits.at(-1).ref_text, "让精致，融入日常");
 	assert.equal(hits.at(-1).response_format, "wav");
 	assert.equal(hits.at(-1).model, "fishaudio/drama-3");
+	assert.equal(hits.at(-1).max_new_tokens, 2048, "the default length cap is sent explicitly");
 	// the clip is persisted under the project's .gen/audio
 	const files = await readdir(join(project, ".gen", "audio"));
 	assert.equal(files.length, 1);
@@ -114,6 +115,40 @@ test("a voice name selects that library voice over the default", async (t) => {
 	assert.equal(hits.at(-1).ref_audio, "https://x/b.wav", "the named voice's reference is used");
 	assert.equal(hits.at(-1).ref_text, "bb");
 	assert.match(result.content[0].text, /乙/);
+});
+
+test("random voice omits voice and reference fields, and an explicit voice overrides the random setting", async (t) => {
+	const dir = await mkdtemp(join(tmpdir(), "nife-tts-random-"));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	useAgentDir(t, dir);
+	const { hits, base } = await mockTtsServer(t);
+
+	await saveTtsConfig({ url: base, model: "fishaudio/drama-3", voice: "default", format: "wav", referenceMode: "auto" });
+	await addTtsVoice({ id: "v1", name: "旁白·慕遥", refAudio: "https://s3fs.example/nife/tts-voices/v1.wav", refText: "让精致，融入日常", isDefault: true });
+
+	const tool = captureTool();
+	let result = await tool.execute("call1", { text: "随机来一段", voice: "random" }, undefined, undefined, { cwd: dir });
+	assert.equal(result.isError, undefined);
+	assert.equal(hits.at(-1).voice, undefined, "random voice omits the voice field");
+	assert.equal(hits.at(-1).ref_audio, undefined, "random voice omits the reference");
+	assert.equal(hits.at(-1).ref_text, undefined);
+	assert.match(result.content[0].text, /随机音色/);
+
+	// global random mode: omitting voice on the tool also omits voice/ref fields
+	await setRandomVoice(true);
+	result = await tool.execute("call2", { text: "再随机一段" }, undefined, undefined, { cwd: dir });
+	assert.equal(result.isError, undefined);
+	assert.equal(hits.at(-1).voice, undefined);
+	assert.equal(hits.at(-1).ref_audio, undefined);
+	assert.equal(hits.at(-1).ref_text, undefined);
+	assert.match(result.content[0].text, /随机音色/);
+
+	// an explicit library voice still overrides the random setting for this call
+	result = await tool.execute("call3", { text: "用指定音色", voice: "旁白·慕遥" }, undefined, undefined, { cwd: dir });
+	assert.equal(result.isError, undefined);
+	assert.equal(hits.at(-1).ref_audio, "https://s3fs.example/nife/tts-voices/v1.wav");
+	assert.equal(hits.at(-1).ref_text, "让精致，融入日常");
+	assert.match(result.content[0].text, /旁白·慕遥/);
 });
 
 test("an unknown voice falls back to treating the value as a reference locator", async (t) => {

@@ -1,5 +1,5 @@
-// The S3 file store at the real bridge: opt-in config API, route gating, and the two /api/upload
-// paths (legacy cache dir vs the store). Run with:
+// The S3 file store at the real bridge: always-on config API, route gating, and the two /api/upload
+// paths (legacy cache dir fallback vs the store). Run with:
 //   node --experimental-transform-types --test tests/webui-s3.test.js
 
 import test, { after, before } from "node:test";
@@ -87,6 +87,7 @@ const { default: webui } = await import("../extensions/webui.ts");
 const projectDir = join(scratch, "project");
 let handlers;
 let ctx;
+const sentMessages = [];
 before(async () => {
 	({ handlers, ctx } = mockBridge());
 	await handlers.get("session_start")({ reason: "startup" }, ctx);
@@ -104,7 +105,7 @@ function mockBridge() {
 		setActiveTools() {},
 		getSessionName: () => undefined,
 		setSessionName() {},
-		sendUserMessage() {},
+		sendUserMessage(message) { sentMessages.push(message); },
 	};
 	const sessionManager = {
 		getSessionFile: () => undefined,
@@ -160,27 +161,26 @@ async function uploadFile(base, token, name, bytes) {
 	});
 }
 
-test("S3 store is opt-in: off by default, routes dark, uploads keep the cache-dir way", async () => {
+test("S3 store is always on at startup: routes answer, keys are minted, uploads use the store", async () => {
 	const { bridge, base } = bridgeBase();
 	const config = await s3ConfigGet(base, bridge.token);
-	assert.equal(config.enabled, false);
-	assert.equal(config.hasSecret, false);
+	assert.equal(config.enabled, true);
+	assert.ok(config.accessKey.startsWith("NIFE"));
+	assert.equal(config.hasSecret, true);
 	assert.equal(config.ttlDays, 7);
 	assert.equal(config.maxMb, 256);
-	// the store does not answer while disabled
-	const dark = await fetch(`${base}/novelists/ref.wav?t=${bridge.token}`, { method: "PUT", body: "x" });
-	assert.equal(dark.status, 404);
-	// drops land in the legacy cache dir and answer with a path, no url
+	assert.equal((await fetch(`${base}/novelists?t=${bridge.token}`, { method: "PUT" })).status, 200);
+	// drops land in the store and answer with a model-fetchable url
 	const uploaded = await uploadFile(base, bridge.token, "note.txt", Buffer.from("legacy drop"));
 	assert.equal(uploaded.status, 200);
 	const answer = await uploaded.json();
-	assert.ok(answer.path.startsWith(join(scratch, "cache", "tmp")), answer.path);
-	assert.equal(answer.url, undefined);
+	assert.ok(answer.path.startsWith(join(scratch, "webui", "s3", "uploads")), answer.path);
+	assert.ok(answer.url.startsWith(`${base}/uploads/`), answer.url);
 	assert.equal(answer.name, "note.txt");
-	assert.equal(await readFile(answer.path, "utf8"), "legacy drop");
+	assert.equal(await (await fetch(answer.url)).text(), "legacy drop");
 });
 
-test("enabling through the settings API turns the store on and persists generated keys", async () => {
+test("the settings API persists keys and ignores the legacy enable flag", async () => {
 	const { bridge, base } = bridgeBase();
 	const saved = await s3ConfigPost(base, bridge.token, { enabled: true });
 	assert.equal(saved.status, 200);
@@ -193,16 +193,15 @@ test("enabling through the settings API turns the store on and persists generate
 	assert.equal(prefs.s3.enabled, true);
 	assert.ok(prefs.s3.accessKey);
 	assert.ok(prefs.s3.secretKey);
-	// now the routes answer: create the bucket, token-authenticated write, public read
-	assert.equal((await fetch(`${base}/novelists?t=${bridge.token}`, { method: "PUT" })).status, 200);
-	const put = await fetch(`${base}/novelists/ref.wav?t=${bridge.token}`, { method: "PUT", body: "RIFF-data" });
+	// token-authenticated write, public read (uploads already holds the earlier note, so prune keeps it)
+	const put = await fetch(`${base}/uploads/ref.wav?t=${bridge.token}`, { method: "PUT", body: "RIFF-data" });
 	assert.equal(put.status, 200);
 	const answer = await put.json();
-	assert.equal(answer.url, `${base}/novelists/ref.wav`);
-	const got = await fetch(`${base}/novelists/ref.wav`);
+	assert.equal(answer.url, `${base}/uploads/ref.wav`);
+	const got = await fetch(`${base}/uploads/ref.wav`);
 	assert.equal(got.status, 200);
 	assert.equal(await got.text(), "RIFF-data");
-	// drops ride the store now and come back with a model-fetchable url
+	// drops ride the store and come back with a model-fetchable url
 	const uploaded = await uploadFile(base, bridge.token, "voice.wav", Buffer.from("RIFF-drop"));
 	assert.equal(uploaded.status, 200);
 	const uploadAnswer = await uploaded.json();
@@ -214,25 +213,27 @@ test("enabling through the settings API turns the store on and persists generate
 	// bad payloads are refused with 400 and leave the stored config alone
 	assert.equal((await s3ConfigPost(base, bridge.token, { ttlDays: -1 })).status, 400);
 	assert.equal((await s3ConfigPost(base, bridge.token, { maxMb: 0 })).status, 400);
-	assert.equal((await s3ConfigPost(base, bridge.token, { enabled: "yes" })).status, 400);
+	// an old page posting enabled:"yes" or enabled:false cannot turn it off or fail the save
+	const legacy = await s3ConfigPost(base, bridge.token, { enabled: false });
+	assert.equal(legacy.status, 200);
+	assert.equal((await legacy.json()).enabled, true);
 	const after = await s3ConfigGet(base, bridge.token);
 	assert.equal(after.enabled, true);
 	assert.equal(after.ttlDays, 7);
 });
 
-test("turning the store off darkens the routes and restores the legacy upload way", async () => {
+test("the legacy enabled:false switch cannot turn the store off", async () => {
 	const { bridge, base } = bridgeBase();
 	const saved = await s3ConfigPost(base, bridge.token, { enabled: false });
-	assert.equal((await saved.json()).enabled, false);
-	const dark = await fetch(`${base}/novelists/ref.wav?t=${bridge.token}`, { method: "PUT", body: "x" });
-	assert.equal(dark.status, 404);
+	assert.equal(saved.status, 200);
+	assert.equal((await saved.json()).enabled, true);
 	const uploaded = await uploadFile(base, bridge.token, "again.txt", Buffer.from("legacy again"));
 	assert.equal(uploaded.status, 200);
 	const answer = await uploaded.json();
-	assert.ok(answer.path.startsWith(join(scratch, "cache", "tmp")), answer.path);
-	// the prefs record follows the switch
+	assert.ok(answer.path.startsWith(join(scratch, "webui", "s3", "uploads")), answer.path);
+	assert.ok(answer.url.startsWith(`${base}/uploads/`), answer.url);
 	const prefs = JSON.parse(await readFile(join(scratch, "agent", "webui.json"), "utf8"));
-	assert.equal(prefs.s3.enabled, false);
+	assert.equal(prefs.s3.enabled, true);
 });
 
 test("a configured upstream S3 receives the signed PUT and its public URL wins", async () => {
@@ -400,7 +401,7 @@ test("the TTS settings form round-trips and the preview endpoint synthesizes aud
 			headers: { "content-type": "application/json" },
 			body: JSON.stringify({
 				url: mockTtsBase, model: "fishaudio/drama-3", voice: "default",
-				format: "wav", speed: 1.2, referenceMode: "auto",
+				format: "wav", speed: 1.2, maxNewTokens: 1024, referenceMode: "auto",
 				referenceAudio: "", referenceText: "",
 			}),
 		});
@@ -411,6 +412,7 @@ test("the TTS settings form round-trips and the preview endpoint synthesizes aud
 		assert.equal(config.voice, "default");
 		assert.equal(config.format, "wav");
 		assert.equal(config.speed, 1.2);
+		assert.equal(config.maxNewTokens, 1024);
 		assert.equal(config.referenceMode, "auto");
 		assert.equal(config.effective.url, mockTtsBase);
 		assert.equal(config.hasKey, false);
@@ -427,6 +429,7 @@ test("the TTS settings form round-trips and the preview endpoint synthesizes aud
 		assert.equal(payload.input, "试听播放");
 		assert.equal(payload.response_format, "wav");
 		assert.equal(payload.model, "fishaudio/drama-3");
+		assert.equal(payload.max_new_tokens, 1024, "maxNewTokens maps to the request max_new_tokens");
 		assert.equal(payload.voice, "default");
 	} finally {
 		mockTts.closeAllConnections?.();
@@ -492,6 +495,26 @@ test("the TTS voice library endpoints manage voices and synthesis uses the defau
 		list = await (await call("GET", "/api/tts/voices")).json();
 		assert.equal(list.resolvedId, list.defaultId);
 
+		// random voice: no library reference is resolved and the request omits voice + reference fields
+		await call("POST", "/api/tts/voices/select", { random: true });
+		list = await (await call("GET", "/api/tts/voices")).json();
+		assert.equal(list.random, true);
+		assert.equal(list.active, "");
+		assert.equal(list.resolvedId, "");
+		const randomPreview = await fetch(`${base}/api/tts?t=${bridge.token}`, {
+			method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: "random voice" }),
+		});
+		assert.equal(randomPreview.status, 200);
+		const randomPayload = JSON.parse(ttsHits.at(-1));
+		assert.equal(randomPayload.voice, undefined, "random voice omits voice");
+		assert.equal(randomPayload.ref_audio, undefined, "random voice omits the reference audio");
+		assert.equal(randomPayload.ref_text, undefined);
+		// picking a voice again leaves random mode
+		await call("POST", "/api/tts/voices/select", { active: list.defaultId });
+		list = await (await call("GET", "/api/tts/voices")).json();
+		assert.equal(list.random, false);
+		assert.equal(list.resolvedId, list.defaultId);
+
 		// removal
 		list = await (await call("DELETE", `/api/tts/voices?id=${secondId}`)).json();
 		assert.equal(list.voices.length, 1);
@@ -551,5 +574,140 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 	} finally {
 		mockS3.closeAllConnections?.();
 		await new Promise((resolve) => mockS3.close(resolve));
+	}
+});
+
+test("images fall back to base64 when no usable upstream S3 is configured", async () => {
+	const { bridge, base } = bridgeBase();
+	assert.equal((await s3ConfigPost(base, bridge.token, { enabled: true, upstream: null })).status, 200);
+	const handler = handlers.get("before_provider_request");
+	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==", "base64");
+	const data = png.toString("base64");
+	const payload = { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } }] }] };
+	// with no upstream S3 the provider payload stays inline base64
+	assert.equal(await handler({ type: "before_provider_request", payload }, ctx), undefined);
+
+	const previousModel = ctx.model;
+	ctx.model = { id: "vision-test", input: ["text", "image"] };
+	try {
+		// a base64 prompt keeps inline data and gains no S3 url
+		assert.equal((await fetch(`${base}/api/prompt?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "look", images: [{ name: "shot.png", mimeType: "image/png", data }] }),
+		})).status, 200);
+		let image = sentMessages.at(-1).find((block) => block.type === "image");
+		assert.equal(image.data, data);
+		assert.equal(image.url, undefined);
+
+		// even a key/url reference falls back to inline data without a valid upstream
+		const uploaded = await uploadFile(base, bridge.token, "shot.png", png);
+		const answer = await uploaded.json();
+		assert.equal(answer.upstream, false);
+		assert.equal((await fetch(`${base}/api/prompt?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "look", images: [{ name: "shot.png", mimeType: "image/png", key: answer.key, url: answer.url }] }),
+		})).status, 200);
+		image = sentMessages.at(-1).find((block) => block.type === "image");
+		assert.equal(image.data, data);
+		assert.equal(image.url, undefined);
+		assert.equal(image.key, undefined);
+	} finally {
+		ctx.model = previousModel;
+	}
+});
+
+test("a configured upstream S3 carries images by URL in prompts and provider payloads", async () => {
+	const { bridge, base } = bridgeBase();
+	const received = [];
+	const mockS3 = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			const body = Buffer.concat(chunks);
+			received.push({ method: req.method, url: req.url ?? "", body });
+			res.writeHead(req.method === "PUT" ? 200 : 204);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
+	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
+	try {
+		assert.equal((await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+		})).status, 200);
+		const png = Buffer.concat([
+			Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==", "base64"),
+			Buffer.from("upstream"),
+		]);
+		const uploaded = await uploadFile(base, bridge.token, "shot.png", png);
+		assert.equal(uploaded.status, 200);
+		const answer = await uploaded.json();
+		assert.equal(answer.upstream, true);
+		assert.ok(answer.key, "upload answers with the store key");
+		assert.equal(answer.url, `${mockS3Base}/nife/${answer.key}`);
+		assert.equal(received.length, 1);
+		assert.equal(received[0].method, "PUT");
+		assert.equal(received[0].url, `/nife/${answer.key}`);
+		assert.deepEqual(received[0].body, png);
+
+		const previousModel = ctx.model;
+		ctx.model = { id: "vision-test", input: ["text", "image"] };
+		try {
+			const response = await fetch(`${base}/api/prompt?t=${bridge.token}`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					text: "look at this",
+					images: [{ name: "shot.png", mimeType: "image/png", key: answer.key, url: answer.url }],
+				}),
+			});
+			assert.equal(response.status, 200);
+			const image = sentMessages.at(-1).find((block) => block.type === "image");
+			assert.ok(image, "the uploaded image became an ImageContent block");
+			assert.equal(image.data, png.toString("base64"));
+			assert.equal(image.url, answer.url);
+			assert.equal(image.key, answer.key);
+		} finally {
+			ctx.model = previousModel;
+		}
+
+		// provider payload rewrite uses the upstream URL for OpenAI and Anthropic shapes
+		const handler = handlers.get("before_provider_request");
+		assert.equal(typeof handler, "function", "the bridge registers the payload hook");
+		const data = png.toString("base64");
+		const payload = {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } },
+						{ type: "text", text: "look" },
+					],
+				},
+			],
+		};
+		const rewritten = await handler({ type: "before_provider_request", payload }, ctx);
+		assert.ok(rewritten && rewritten !== payload);
+		const url = rewritten.messages[0].content[0].image_url.url;
+		assert.equal(url, answer.url);
+		assert.equal(rewritten.messages[0].content[1].text, "look");
+		const anthropic = await handler(
+			{
+				type: "before_provider_request",
+				payload: {
+					messages: [{ role: "user", content: [{ type: "image", source: { type: "base64", media_type: "image/png", data } }] }],
+				},
+			},
+			ctx,
+		);
+		assert.deepEqual(anthropic.messages[0].content[0].source, { type: "url", url });
+		assert.equal(received.length, 1, "the cached image URL avoids a second upload");
+	} finally {
+		mockS3.closeAllConnections?.();
+		await new Promise((resolve) => mockS3.close(resolve));
+		await s3ConfigPost(base, bridge.token, { upstream: null });
 	}
 });

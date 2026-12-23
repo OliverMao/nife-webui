@@ -12,6 +12,7 @@ import {
 	resolveVoiceReference,
 	setActiveVoice,
 	setDefaultVoice,
+	setRandomVoice,
 } from "../extensions/voice/voices.ts";
 
 async function scratch(t) {
@@ -49,9 +50,12 @@ test("parseTtsVoices is lenient: drops unusable entries, dedupes ids, keeps one 
 	// only the first default mark survives
 	assert.equal(parsed.voices.filter((voice) => voice.isDefault).length, 1);
 	assert.equal(parsed.voices[0].isDefault, true);
-	// active must reference a real voice
+	// active must reference a real voice; random clears any active pick
 	assert.equal(parseTtsVoices({ active: "ghost", voices: [{ id: "a", refAudio: "x" }] }).active, "");
+	assert.equal(parseTtsVoices({ random: true, active: "a", voices: [{ id: "a", refAudio: "x" }] }).active, "");
+	assert.equal(parseTtsVoices({ random: true, voices: [{ id: "a", refAudio: "x" }] }).random, true);
 	assert.equal(parseTtsVoices(undefined).voices.length, 0);
+	assert.equal(parseTtsVoices(undefined).random, false);
 });
 
 test("voice library CRUD, default promotion and persistence", async (t) => {
@@ -119,5 +123,26 @@ test("resolveVoiceReference: a custom reference wins, otherwise the active/defau
 	// a custom referenceAudio short-circuits so the caller keeps its own configured reference
 	assert.equal(resolveVoiceReference(voices, "/custom/ref.wav"), null);
 	// an empty library yields nothing
-	assert.equal(resolveVoiceReference({ active: "", voices: [] }, ""), null);
+	assert.equal(resolveVoiceReference({ active: "", random: false, voices: [] }, ""), null);
+});
+
+test("random voice mode resolves no library voice until a voice is picked again", async (t) => {
+	const dir = await scratch(t);
+	useAgentDir(t, dir);
+	const added = await addTtsVoice({ name: "音色", refAudio: "https://x/voice.wav", refText: "vt", isDefault: true });
+	const id = added.voices[0].id;
+	let voices = await setRandomVoice(true);
+	assert.equal(voices.random, true);
+	assert.equal(voices.active, "");
+	assert.equal(resolveActiveVoice(voices), null);
+	assert.equal(resolveVoiceReference(voices, ""), null);
+	// adding another voice while random stays selected does not silently switch back to a voice
+	voices = await addTtsVoice({ name: "第二", refAudio: "https://x/2.wav" });
+	assert.equal(voices.random, true);
+	assert.equal(resolveActiveVoice(voices), null);
+	// explicitly picking a voice clears random mode
+	voices = await setActiveVoice(id);
+	assert.equal(voices.random, false);
+	assert.equal(voices.active, id);
+	assert.equal(resolveActiveVoice(voices)?.name, "音色");
 });

@@ -168,19 +168,19 @@ test("S3 shape detection keeps app paths and reserves bucket names", async (t) =
 });
 
 test("S3 config records parse leniently and merge strictly", () => {
-	// unreadable records fall back to the defaults: store off, sane limits
-	assert.deepEqual(parseS3ConfigRecord(undefined), { enabled: false, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256 });
-	assert.deepEqual(parseS3ConfigRecord("nonsense"), { enabled: false, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256 });
-	const parsed = parseS3ConfigRecord({ enabled: true, accessKey: " AK ", secretKey: " s ", ttlDays: "30", maxMb: 1.9 });
+	// unreadable records fall back to the defaults: store always on, sane limits
+	assert.deepEqual(parseS3ConfigRecord(undefined), { enabled: true, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256 });
+	assert.deepEqual(parseS3ConfigRecord("nonsense"), { enabled: true, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256 });
+	const parsed = parseS3ConfigRecord({ enabled: false, accessKey: " AK ", secretKey: " s ", ttlDays: "30", maxMb: 1.9 });
 	assert.deepEqual(parsed, { enabled: true, accessKey: "AK", secretKey: "s", ttlDays: 30, maxMb: 1 });
-	assert.equal(parseS3ConfigRecord({ enabled: "yes" }).enabled, false);
+	assert.equal(parseS3ConfigRecord({ enabled: "yes" }).enabled, true);
 
 	// the settings payload merges over the current config and rejects bad fields
 	const current = testS3Config();
-	assert.deepEqual(normalizeS3ConfigInput({ enabled: false }, current), { ...current, enabled: false });
+	assert.deepEqual(normalizeS3ConfigInput({ enabled: false }, current), { ...current, enabled: true });
+	assert.deepEqual(normalizeS3ConfigInput({ enabled: "yes" }, current), { ...current, enabled: true });
 	assert.deepEqual(normalizeS3ConfigInput({ ttlDays: 0, maxMb: 512, accessKey: "", secretKey: "new" }, current),
 		{ ...current, ttlDays: 0, maxMb: 512, accessKey: "", secretKey: "new" });
-	assert.throws(() => normalizeS3ConfigInput({ enabled: "yes" }, current), /enabled must be a boolean/);
 	assert.throws(() => normalizeS3ConfigInput({ ttlDays: -1 }, current), /ttlDays must be an integer/);
 	assert.throws(() => normalizeS3ConfigInput({ maxMb: 0 }, current), /maxMb must be an integer/);
 	assert.throws(() => normalizeS3ConfigInput({ secretKey: 42 }, current), /secretKey must be a string/);

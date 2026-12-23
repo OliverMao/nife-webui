@@ -80,6 +80,8 @@ export interface SynthesizeOptions {
 	 * instead of the active/default voice. Setting it also skips the library fallback. */
 	referenceAudio?: string;
 	referenceText?: string;
+	/** Omit `voice` and every reference field so the TTS server picks a random speaker. */
+	randomVoice?: boolean;
 }
 
 /**
@@ -95,9 +97,24 @@ export async function synthesizeSpeech(text: string, options: SynthesizeOptions 
 	if (options.speed != null && Number.isFinite(options.speed)) config = { ...config, speed: options.speed };
 	if (options.referenceAudio) config = { ...config, referenceAudio: options.referenceAudio, referenceText: options.referenceText ?? "" };
 	const voices = await loadTtsVoices();
-	const activeVoice = resolveActiveVoice(voices);
+	// Random generation omits voice + every reference field so the server picks a fresh speaker.
+	// An explicit per-call reference always wins over the library random mode.
+	const randomVoice = options.randomVoice === true || (voices.random === true && !config.referenceAudio);
+	if (randomVoice) {
+		config = {
+			...config,
+			voice: "",
+			referenceAudio: "",
+			referenceText: "",
+			referenceInputId: "",
+			referenceExpiresAt: "",
+			referenceIdKind: "",
+			referenceFingerprint: "",
+		};
+	}
+	const activeVoice = randomVoice ? null : resolveActiveVoice(voices);
 	// Voice library: when the config carries no reference of its own, the active/default voice supplies one.
-	const voiceRef = resolveVoiceReference(voices, config.referenceAudio);
+	const voiceRef = randomVoice ? null : resolveVoiceReference(voices, config.referenceAudio);
 	if (voiceRef) config = { ...config, referenceAudio: voiceRef.refAudio, referenceText: voiceRef.refText };
 	// Auto-composed cloning: a local reference with an active upstream S3 is pushed there once.
 	const upstream = options.s3Config?.enabled ? resolveUpstream(options.s3Config) : null;
@@ -138,5 +155,5 @@ export async function synthesizeSpeech(text: string, options: SynthesizeOptions 
 		await rememberUpload(await uploadTtsReference(config, cloneMode));
 		result = await synthesizeTts(config, text);
 	}
-	return { ...result, voiceName: activeVoice?.name };
+	return { ...result, voiceName: randomVoice ? "随机音色" : voiceRef ? activeVoice?.name : undefined };
 }

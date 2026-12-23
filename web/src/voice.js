@@ -1,9 +1,9 @@
-// Browser microphone capture + streaming ASR client.
+// Browser microphone capture + voice input client.
 //
 // The microphone is captured through an AudioWorklet (ScriptProcessor fallback), converted to
-// mono PCM16 at the rate the bridge asked for (16 kHz, or 24 kHz for OpenAI Realtime), and pushed in
-// ~200 ms chunks to POST /api/asr/audio. Transcript events arrive over SSE on /api/asr/events as
-// `partial` (current interim text) and `final` (committed utterance) messages.
+// mono PCM16 at the rate the bridge asked for (16 kHz), and pushed in ~200 ms chunks to
+// POST /api/voice/audio. Transcript events arrive over SSE on /api/voice/events as `partial`
+// (current interim text) and `final` (committed utterance) messages.
 import { api, base, token } from "./bridge.js";
 
 export class VoiceError extends Error {
@@ -274,7 +274,7 @@ export class VoiceClient {
 	}
 
 	reportError(message) {
-		const value = String(message || "ASR failed");
+		const value = String(message || "语音输入失败");
 		if (value === this.lastError) return;
 		this.lastError = value;
 		this.handlers.onError?.(value);
@@ -294,7 +294,7 @@ export class VoiceClient {
 	async begin(bufferedCapture) {
 		let response;
 		try {
-			response = await fetch(api("asr/start"), {
+			response = await fetch(api("voice/start"), {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: "{}",
@@ -304,7 +304,7 @@ export class VoiceClient {
 			throw new VoiceError("could not reach the WebUI bridge");
 		}
 		if (!response.ok) {
-			const message = (await response.text()).slice(0, 240) || `ASR start failed (${response.status})`;
+			const message = (await response.text()).slice(0, 240) || `语音输入启动失败 (${response.status})`;
 			this.setState("idle");
 			throw new VoiceError(message, response.status);
 		}
@@ -313,16 +313,16 @@ export class VoiceClient {
 			info = await response.json();
 		} catch {
 			this.setState("idle");
-			throw new VoiceError("bad ASR start response");
+			throw new VoiceError("语音输入启动响应无效");
 		}
 		this.id = String(info.id || "");
 		this.sampleRate = Number(info.sampleRate) || 16000;
 		if (!this.id) {
 			this.setState("idle");
-			throw new VoiceError("ASR session was not created");
+			throw new VoiceError("语音输入会话未创建");
 		}
 		if (this.aborted || this.closed) {
-			// Cancelled while /asr/start was still in flight: release the server session too.
+			// Cancelled while /voice/start was still in flight: release the server session too.
 			void this.remote("cancel");
 			return;
 		}
@@ -334,7 +334,7 @@ export class VoiceClient {
 				onLevel: (level) => this.handlers.onLevel?.(level),
 			};
 			if (bufferedCapture) {
-				// Joining a running reply can precede the first ASR negotiation. Keep the
+				// Joining a running reply can precede the first voice input negotiation. Keep the
 				// buffered utterance even when the bridge asks for 24 kHz instead of 16.
 				if (bufferedCapture.sampleRate !== this.sampleRate) {
 					const converter = new Resampler(bufferedCapture.sampleRate, this.sampleRate);
@@ -365,7 +365,7 @@ export class VoiceClient {
 	}
 
 	openEvents() {
-		const url = `${base}/api/asr/events?t=${encodeURIComponent(token)}&id=${encodeURIComponent(this.id)}`;
+		const url = `${base}/api/voice/events?t=${encodeURIComponent(token)}&id=${encodeURIComponent(this.id)}`;
 		const events = new EventSource(url);
 		this.events = events;
 		events.onmessage = (event) => {
@@ -384,7 +384,7 @@ export class VoiceClient {
 			this.eventErrors += 1;
 			if (events.readyState === 2 || this.eventErrors >= 5) {
 				// EventSource retries forever against a 404; stop it once the stream is clearly gone.
-				this.reportError("lost the ASR event stream");
+				this.reportError("语音输入事件流中断");
 				this.closeEvents();
 				void this.stop().catch(() => {});
 			}
@@ -402,7 +402,7 @@ export class VoiceClient {
 				this.handlers.onFinal?.(String(payload.text || ""));
 				break;
 			case "error":
-				this.reportError(String(payload.message || "ASR error"));
+				this.reportError(String(payload.message || "语音输入错误"));
 				// The bridge ends the session right after an error; release the microphone too.
 				if (this.state === "listening") void this.stop().catch(() => {});
 				break;
@@ -421,14 +421,14 @@ export class VoiceClient {
 		this.queue = this.queue.then(async () => {
 			if (this.aborted || this.closed || this.upload.signal.aborted) return;
 			try {
-				const response = await fetch(api(`asr/audio?id=${encodeURIComponent(this.id)}`), {
+				const response = await fetch(api(`voice/audio?id=${encodeURIComponent(this.id)}`), {
 					method: "POST",
 					headers: { "content-type": "application/octet-stream" },
 					body: bytes,
 					signal: AbortSignal.any([this.upload.signal, AbortSignal.timeout(15000)]),
 				});
-				if (response.status === 404) throw new Error("ASR session expired");
-				if (!response.ok) throw new Error(`ASR audio rejected (${response.status})`);
+				if (response.status === 404) throw new Error("语音输入会话已过期");
+				if (!response.ok) throw new Error(`语音输入音频被拒绝 (${response.status})`);
 			} catch (error) {
 				if (this.aborted || this.upload.signal.aborted) return;
 				this.upload.abort();
@@ -442,7 +442,7 @@ export class VoiceClient {
 	async remote(action, keepalive = false) {
 		if (!this.id) return;
 		try {
-			await fetch(api(`asr/${action}?id=${encodeURIComponent(this.id)}`), { method: "POST", keepalive });
+			await fetch(api(`voice/${action}?id=${encodeURIComponent(this.id)}`), { method: "POST", keepalive });
 		} catch {
 			// the bridge's 15 s detach timer cleans up if this never arrives
 		}
@@ -525,7 +525,7 @@ export class VoiceClient {
 export function cancelVoiceBeacon(id) {
 	if (!id) return;
 	try {
-		fetch(api(`asr/cancel?id=${encodeURIComponent(id)}`), { method: "POST", keepalive: true }).catch(() => {});
+		fetch(api(`voice/cancel?id=${encodeURIComponent(id)}`), { method: "POST", keepalive: true }).catch(() => {});
 	} catch {
 		// ignore
 	}

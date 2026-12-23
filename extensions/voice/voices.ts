@@ -3,12 +3,13 @@
  *
  * A voice is a named reference: an audio locator (`refAudio`, an http(s) URL or a local path the
  * bridge can read) plus the transcript (`refText`) the model needs alongside it. One voice is the
- * default; the user may also pick one explicitly (`active`). Synthesis resolves the reference in
- * this order: an explicit `referenceAudio` in the tts config wins, then the active voice, then the
- * default voice, and only then does the request go out without a reference.
+ * default; the user may also pick one explicitly (`active`), or choose `random` to omit `voice`
+ * and every reference field so the TTS server picks a random speaker. Synthesis resolves the
+ * reference in this order: an explicit `referenceAudio` in the tts config wins, then the active
+ * voice, then the default voice, and only then does the request go out without a reference.
  *
  * The list lives in the `ttsVoices` section of models.json — a local top-level section the hub sync
- * preserves (it rebuilds the file as `{...localRoot, providers}` and only carries imageGen/asr/tts),
+ * preserves (it rebuilds the file as `{...localRoot, providers}` and only carries imageGen/voiceInput/tts),
  * and nife ignores as an unknown section. Audio files themselves are uploaded separately (to the S3
  * upstream when configured, else the local store); this module only holds the metadata.
  */
@@ -32,10 +33,12 @@ export interface TtsVoice {
 export interface TtsVoicesConfig {
 	/** The explicitly chosen voice id; "" means "follow the default". */
 	active: string;
+	/** When true, synthesis sends no voice/reference and lets the server pick a random speaker. */
+	random: boolean;
 	voices: TtsVoice[];
 }
 
-export const DEFAULT_TTS_VOICES: TtsVoicesConfig = { active: "", voices: [] };
+export const DEFAULT_TTS_VOICES: TtsVoicesConfig = { active: "", random: false, voices: [] };
 
 function modelsFile(): string {
 	return join(getAgentDir(), "models.json");
@@ -91,7 +94,8 @@ export function parseTtsVoices(value: unknown): TtsVoicesConfig {
 		else markedDefault = true;
 	}
 	const active = text(record.active, 64);
-	return { active: voices.some((voice) => voice.id === active) ? active : "", voices };
+	const random = record.random === true;
+	return { active: random ? "" : voices.some((voice) => voice.id === active) ? active : "", random, voices };
 }
 
 export async function loadTtsVoices(): Promise<TtsVoicesConfig> {
@@ -100,12 +104,12 @@ export async function loadTtsVoices(): Promise<TtsVoicesConfig> {
 }
 
 export async function saveTtsVoices(next: TtsVoicesConfig): Promise<TtsVoicesConfig> {
-	const cleaned = parseTtsVoices({ active: next.active, voices: next.voices });
+	const cleaned = parseTtsVoices({ active: next.active, random: next.random, voices: next.voices });
 	const root = await updateConfig(modelsFile(), readModelsRoot, (current) => ({
 		// nife requires a providers key in models.json; keep the file valid when it was absent.
 		providers: {},
 		...current,
-		ttsVoices: { active: cleaned.active, voices: cleaned.voices },
+		ttsVoices: { active: cleaned.active, random: cleaned.random, voices: cleaned.voices },
 	}));
 	return parseTtsVoices((root as Record<string, unknown>).ttsVoices);
 }
@@ -132,10 +136,13 @@ export async function addTtsVoice(input: {
 	const voices = current.voices.filter((entry) => entry.id !== id).map((entry) => ({ ...entry }));
 	voices.push(voice);
 	if (voice.isDefault) for (const entry of voices) if (entry.id !== id) delete entry.isDefault;
-	// A first voice, or one replacing the active/absent selection, becomes active so it is used.
-	const active = current.active === id || !current.active || !voices.some((v) => v.id === current.active)
-		? id : current.active;
-	return saveTtsVoices({ active, voices });
+	// A first voice, or one replacing the active/absent selection, becomes active so it is used
+	// (unless the user explicitly chose random generation, which should stay selected).
+	const active = current.random
+		? ""
+		: current.active === id || !current.active || !voices.some((v) => v.id === current.active)
+			? id : current.active;
+	return saveTtsVoices({ active, random: current.random, voices });
 }
 
 export async function removeTtsVoice(id: string): Promise<TtsVoicesConfig> {
@@ -145,13 +152,19 @@ export async function removeTtsVoice(id: string): Promise<TtsVoicesConfig> {
 	const active = current.active === id ? "" : current.active;
 	// If the default was removed, promote the first remaining voice so a fallback still exists.
 	if (!voices.some((voice) => voice.isDefault) && voices.length) voices[0].isDefault = true;
-	return saveTtsVoices({ active, voices });
+	return saveTtsVoices({ active, random: current.random, voices });
 }
 
 export async function setActiveVoice(id: string): Promise<TtsVoicesConfig> {
 	const current = await loadTtsVoices();
 	if (id !== "" && !current.voices.some((voice) => voice.id === id)) throw new Error(`unknown voice ${id}`);
-	return saveTtsVoices({ ...current, active: id });
+	return saveTtsVoices({ ...current, active: id, random: false });
+}
+
+/** Toggle random speaker selection; turning it on clears the explicit active pick. */
+export async function setRandomVoice(random: boolean): Promise<TtsVoicesConfig> {
+	const current = await loadTtsVoices();
+	return saveTtsVoices({ ...current, active: random ? "" : current.active, random: random === true });
 }
 
 export async function setDefaultVoice(id: string): Promise<TtsVoicesConfig> {
@@ -164,6 +177,7 @@ export async function setDefaultVoice(id: string): Promise<TtsVoicesConfig> {
 
 /** The voice synthesis should use: the active pick, else the default, else the first, else none. */
 export function resolveActiveVoice(config: TtsVoicesConfig): TtsVoice | null {
+	if (config.random) return null;
 	const active = config.voices.find((voice) => voice.id === config.active);
 	if (active) return active;
 	return config.voices.find((voice) => voice.isDefault) ?? config.voices[0] ?? null;
@@ -178,7 +192,7 @@ export function resolveVoiceReference(
 	config: TtsVoicesConfig,
 	customRefAudio: string,
 ): { refAudio: string; refText: string } | null {
-	if (customRefAudio) return null;
+	if (config.random || customRefAudio) return null;
 	const voice = resolveActiveVoice(config);
 	if (!voice) return null;
 	return { refAudio: voice.refAudio, refText: voice.refText };
@@ -189,6 +203,7 @@ export function publicTtsVoices(config: TtsVoicesConfig) {
 	const active = resolveActiveVoice(config);
 	return {
 		active: config.active,
+		random: config.random === true,
 		defaultId: config.voices.find((voice) => voice.isDefault)?.id ?? "",
 		resolvedId: active?.id ?? "",
 		voices: config.voices.map((voice) => ({ ...voice })),

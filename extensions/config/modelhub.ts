@@ -2,7 +2,7 @@
  * Remote models.json sync (nife-modelhub).
  *
  * The hub address, account and password live in `~/.nife/webui/modelhub.json`
- * on the bridge, exactly like the ASR/TTS endpoints: the page only edits them
+ * on the bridge, exactly like the voice-input/TTS settings: the page only edits them
  * through /api/modelhub and never sees the password back. The bridge fetches
  * the catalog server-side and writes it over the local models.json.
  *
@@ -22,7 +22,7 @@ export interface StoredModelhubConfig {
 	url: string;
 	username: string;
 	password: string;
-	/** Last successful sync per hub document: models, image-gen, asr, tts. */
+	/** Last successful sync per hub document: models, image-gen, voice-input, tts. */
 	lastSync: Record<string, SyncRecord>;
 }
 

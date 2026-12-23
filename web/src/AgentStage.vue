@@ -22,7 +22,7 @@ watch(revising, async editing => {
 const listening = computed(() => props.call.phase === "listening");
 const canSpeak = computed(() => props.call.active && !props.call.muted &&
 	["monitor", "idle"].includes(props.call.phase) && !props.compacting && !props.approval);
-const missing = computed(() => props.config && !props.config.error && !props.config.asr);
+const missing = computed(() => props.config && !props.config.error && !props.config.voice);
 const startLabel = computed(() => {
 	if (!props.config) return "正在连接";
 	if (props.config.error) return "重新连接";
@@ -53,7 +53,7 @@ const hint = computed(() => {
 	if (listening.value) return "说完稍作停顿，会自动发送";
 	if (props.working || props.playing || props.approval || props.call.active) return "";
 	if (props.config?.error) return "语音服务暂时不可用，可以先用键盘聊";
-	if (missing.value) return "连接语音识别，或用键盘直接聊";
+	if (missing.value) return "选择 Omni 语音输入模型，或用键盘直接聊";
 	if (props.config && !props.config.tts && props.reading) return "当前使用文字回复";
 	return "";
 });

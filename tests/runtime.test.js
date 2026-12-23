@@ -5,7 +5,13 @@ import { mkdtemp, rm, writeFile, readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ownerPid, sweepCacheTmp } from "../extensions/cache/temporary.ts";
-import { AsrSession, loadAsrConfig, saveAsrConfig } from "../extensions/voice/asr.ts";
+import {
+	VoiceSession,
+	loadVoiceInputConfig,
+	resolveVoiceInputConfig,
+	saveVoiceInputConfig,
+	transcribeWavWithOmni,
+} from "../extensions/voice/voice-input.ts";
 import {
 	effectiveCloneMode,
 	loadTtsConfig,
@@ -38,7 +44,7 @@ test("cache sweep only treats extension directory patterns as PID-owned", async 
 
 test("speech reconnect replays only undelivered words and stop runs once", async t => {
 	let stops = 0;
-	const session = new class extends AsrSession {
+	const session = new class extends VoiceSession {
 		async onStop() { stops++; }
 		cleanup() {}
 	}(16000);
@@ -59,7 +65,7 @@ test("speech reconnect replays only undelivered words and stop runs once", async
 	assert.equal(stops, 1);
 });
 
-test("ASR settings merge concurrent updates and recover after a validation error", async t => {
+test("voice input settings select a catalog model and merge concurrent updates", async t => {
 	const dir = await scratch(t);
 	const previous = process.env.NIFE_CODING_AGENT_DIR;
 	t.after(() => {
@@ -68,16 +74,61 @@ test("ASR settings merge concurrent updates and recover after a validation error
 	});
 	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
 	await Promise.all([
-		saveAsrConfig({ url: "wss://first.invalid" }),
-		assert.rejects(saveAsrConfig({ protocol: "invalid" }), /unknown ASR/),
-		saveAsrConfig({ language: "zh" }),
+		saveVoiceInputConfig({ provider: "omni", model: "Qwen/Qwen3-Omni" }),
+		assert.rejects(saveVoiceInputConfig({ provider: 42 }), /provider must be a string/),
+		saveVoiceInputConfig({ language: "zh" }),
 	]);
-	const latest = await loadAsrConfig();
-	assert.equal(latest.url, "wss://first.invalid");
+	const latest = await loadVoiceInputConfig();
+	assert.equal(latest.provider, "omni");
+	assert.equal(latest.model, "Qwen/Qwen3-Omni");
 	assert.equal(latest.language, "zh");
 	// the config rides in models.json next to the catalog, not in a separate file
 	const root = JSON.parse(await readFile(join(dir, "agent", "models.json"), "utf8"));
-	assert.equal(root.asr.url, "wss://first.invalid");
+	assert.equal(root.voiceInput.provider, "omni");
+});
+
+test("voice input resolves an Omni model and transcribes with chat-completions audio parts", async t => {
+	const dir = await scratch(t);
+	const previous = process.env.NIFE_CODING_AGENT_DIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
+		else process.env.NIFE_CODING_AGENT_DIR = previous;
+	});
+	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
+	await mkdir(join(dir, "agent"), { recursive: true });
+	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({
+		providers: {
+			omni: {
+				baseUrl: "http://omni.invalid/v1",
+				apiKey: "secret",
+				models: [{ id: "Qwen/Qwen3-Omni", input: ["text", "audio"] }],
+			},
+		},
+	}));
+	// nothing pinned: an omni/audio model is auto-detected
+	const resolved = await resolveVoiceInputConfig(await loadVoiceInputConfig());
+	assert.equal(resolved.provider, "omni");
+	assert.equal(resolved.model, "Qwen/Qwen3-Omni");
+	assert.equal(resolved.endpoint, "http://omni.invalid/v1/chat/completions");
+	assert.equal(resolved.apiKey, "secret");
+	const previousFetch = globalThis.fetch;
+	const requests = [];
+	t.after(() => { globalThis.fetch = previousFetch; });
+	globalThis.fetch = async (_url, init) => {
+		requests.push(JSON.parse(init.body));
+		if (requests.length === 1) {
+			return { ok: false, status: 400, text: async () => JSON.stringify({ error: { message: "unsupported input_audio" } }) };
+		}
+		return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: " 你好世界 " } }] }) };
+	};
+	const text = await transcribeWavWithOmni(resolved, Buffer.alloc(100), "zh");
+	assert.equal(text, "你好世界");
+	assert.equal(requests.length, 2, "the model retries with audio_url when input_audio is rejected");
+	assert.equal(requests[0].messages[0].content[1].type, "input_audio");
+	assert.match(requests[0].messages[0].content[0].text, /zh/);
+	assert.equal(requests[1].messages[0].content[1].type, "audio_url");
+	assert.match(requests[1].messages[0].content[1].audio_url.url, /^data:audio\/wav;base64,/);
+	assert.equal(requests[1].model, "Qwen/Qwen3-Omni");
 });
 
 test("TTS reference ids are scoped to their provider and stale uploads cannot replace new settings", async t => {
@@ -187,6 +238,9 @@ test("TTS config validates referenceMode and drops cached uploads with the refer
 	// hub sync payloads carry the new fields through normalizeTtsConfig
 	assert.equal(normalizeTtsConfig({ url: "http://x.invalid", referenceMode: "INLINE" }).referenceMode, "inline");
 	assert.equal(normalizeTtsConfig({}).referenceMode, "auto");
+	assert.equal(normalizeTtsConfig({}).maxNewTokens, 2048);
+	assert.equal(normalizeTtsConfig({ maxNewTokens: 0 }).maxNewTokens, 0);
+	assert.throws(() => normalizeTtsConfig({ maxNewTokens: -1 }), /maxNewTokens must be an integer/);
 	assert.throws(() => normalizeTtsConfig({ referenceMode: "nope" }), /referenceMode must be one of/);
 });
 
@@ -268,7 +322,7 @@ test("TTS synthesis carries the cloning payload of the resolved mode", async t =
 	assert.deepEqual(payload.audio_options, { x_vector_only_mode: true });
 });
 
-test("legacy standalone voice files are adopted into models.json and removed", async t => {
+test("legacy standalone tts file is adopted into models.json and removed", async t => {
 	const dir = await scratch(t);
 	const previous = process.env.NIFE_CODING_AGENT_DIR;
 	t.after(() => {
@@ -278,22 +332,16 @@ test("legacy standalone voice files are adopted into models.json and removed", a
 	const agentDir = join(dir, "agent");
 	process.env.NIFE_CODING_AGENT_DIR = agentDir;
 	await mkdir(join(dir, "webui"), { recursive: true });
-	await writeFile(join(dir, "webui", "asr.json"), JSON.stringify({ url: "wss://legacy.invalid", language: "zh" }));
 	await writeFile(join(dir, "webui", "tts.json"), JSON.stringify({ url: "https://legacy.invalid", voice: "nova" }));
 	// a catalog already exists: the adoption must keep the providers intact
 	await mkdir(agentDir, { recursive: true });
 	await writeFile(join(agentDir, "models.json"), JSON.stringify({ providers: { openai: { models: [] } } }));
-	const asr = await loadAsrConfig();
-	assert.equal(asr.url, "wss://legacy.invalid");
-	assert.equal(asr.language, "zh");
 	const tts = await loadTtsConfig();
 	assert.equal(tts.url, "https://legacy.invalid");
 	assert.equal(tts.voice, "nova");
 	const root = JSON.parse(await readFile(join(agentDir, "models.json"), "utf8"));
 	assert.deepEqual(root.providers, { openai: { models: [] } }, "the catalog survived the adoption");
-	assert.equal(root.asr.url, "wss://legacy.invalid");
 	assert.equal(root.tts.voice, "nova");
-	await assert.rejects(readFile(join(dir, "webui", "asr.json")), { code: "ENOENT" });
 	await assert.rejects(readFile(join(dir, "webui", "tts.json")), { code: "ENOENT" });
 });
 

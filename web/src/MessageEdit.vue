@@ -4,7 +4,7 @@ import FileIcon from "./FileIcon.vue";
 import { uploadFile } from "./bridge.js";
 import { formatBytes, splitAttachments } from "./files.js";
 import { INLINE_MAX_CHARS, INLINE_TOTAL_CHARS, inlineTextOf } from "./inline.js";
-import { previewImage } from "./images.js";
+import { blobToBase64, imageFileName, previewImage } from "./images.js";
 import { dataUrl, imagesOf, textOf } from "./message-utils.js";
 import { IMAGE_MAX_COUNT, asImageFile, imageMimeType } from "./paste.js";
 
@@ -24,6 +24,8 @@ const props = defineProps({
 	draft: { type: Object, default: null },
 	// Chat inlines text instead of handing the model a path it has no tool to read.
 	chat: { type: Boolean, default: false },
+	// an upstream S3 is configured: upload images and send URLs instead of inline base64
+	s3Upload: { type: Boolean, default: false },
 	sendKey: { type: String, default: "enter" },
 });
 
@@ -39,7 +41,7 @@ const initial = props.draft ?? {
 };
 const text = ref(initial.text);
 const images = ref(
-	initial.images.map((image, index) => ({ ...image, id: index, url: dataUrl(image) })),
+	initial.images.map((image, index) => ({ ...image, id: index, previewUrl: dataUrl(image) })),
 );
 const files = ref(initial.files.map((file, index) => ({ ...file, id: index })));
 // dropped-but-not-yet-uploaded files and pasted images share one id space with the restored ones
@@ -81,11 +83,29 @@ async function addImages(incoming) {
 		seq += 1;
 		const id = `new-${seq}`;
 		const preview = previewImage(file);
-		images.value = [...images.value, { id, name: file.name, loading: true, url: preview.url }];
+		images.value = [...images.value, { id, name: file.name, loading: true, previewUrl: preview.url }];
 		const patch = (next) =>
 			(images.value = images.value.map((image) => (image.id === id ? { ...image, ...next } : image)));
 		try {
-			patch({ ...(await preview.ready()), loading: false });
+			const prepared = await preview.ready();
+			patch({ mimeType: prepared.mimeType, previewUrl: prepared.previewUrl });
+			if (props.s3Upload) {
+				try {
+					const upload = new File(
+						[prepared.blob],
+						imageFileName(file.name || "image", prepared.mimeType),
+						{ type: prepared.mimeType },
+					);
+					const uploaded = await uploadFile(upload);
+					if (uploaded?.upstream === true && uploaded.key && uploaded.url) {
+						patch({ key: uploaded.key, url: uploaded.url, loading: false });
+						continue;
+					}
+				} catch {
+					// the S3 upload failed: fall through to the inline base64 path
+				}
+			}
+			patch({ data: await blobToBase64(prepared.blob), loading: false });
 		} catch (error) {
 			images.value = images.value.filter((image) => image.id !== id);
 			emit("notice", error instanceof Error ? error.message : "could not read the pasted image");
@@ -217,7 +237,12 @@ const empty = computed(
 /** The card's state as one sendable draft; promptTextOf() turns the files back into marker lines. */
 const draftOf = () => ({
 	text: text.value.trim(),
-	images: images.value.filter((image) => !image.loading).map(({ mimeType, data }) => ({ mimeType, data })),
+	images: images.value.filter((image) => !image.loading).map(({ name, mimeType, data, key, url, previewUrl }) => ({
+		name,
+		mimeType,
+		...(typeof data === "string" && data ? { data } : { key, url }),
+		...(previewUrl ? { previewUrl } : {}),
+	})),
 	// a file that is still uploading has no path and no text: it is not part of the draft
 	files: files.value
 		.filter((file) => file.path || typeof file.text === "string")
@@ -257,7 +282,7 @@ function onKeydown(event) {
 			     exactly the way the input at the bottom does, thumbnails and remove badges included. -->
 			<div v-if="images.length > 0 || files.length > 0" class="attachments">
 				<figure v-for="image in images" :key="image.id" class="attachment" :class="{ loading: image.loading }">
-					<img :src="image.url" alt="" :title="image.loading ? 'preparing…' : image.name || 'pasted image'" />
+					<img :src="image.previewUrl || image.url" alt="" :title="image.loading ? 'preparing…' : image.name || 'pasted image'" />
 					<button type="button" class="attachment-remove" title="Remove image" @click="removeImage(image.id)">×</button>
 				</figure>
 				<div v-for="file in files" :key="file.id" class="file-chip" :title="file.path || file.name">
