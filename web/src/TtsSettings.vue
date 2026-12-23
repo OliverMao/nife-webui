@@ -11,13 +11,6 @@ import { api } from "./bridge.js";
 // model transcribes it so the reference text fills itself). There is deliberately no second
 // "custom reference" path — one audio file means one library voice.
 const FORMATS = ["wav", "mp3", "flac", "opus", "aac"];
-const REFERENCE_MODES = [
-	{ v: "auto", l: "auto（自动）" },
-	{ v: "url", l: "url（服务端直接下载）" },
-	{ v: "voice", l: "voice（vLLM-Omni 上传）" },
-	{ v: "inline", l: "inline（base64 内联）" },
-	{ v: "input-id", l: "input-id（传统）" },
-];
 const SAMPLE_TEXT = "文章本天成，妙手偶得之。[pause] 粹然无疵瑕，[pause] 岂复须人为？";
 const RANDOM_VOICE = "__random__";
 const AUDIO_MAX_BYTES = 20 * 1024 * 1024;
@@ -31,6 +24,10 @@ const form = reactive({
 	speed: 1,
 	maxNewTokens: 2048,
 	stream: false,
+	// voice / referenceMode / referenceAudio / referenceText have no UI any more: the speaker is
+	// the Agent's per-request choice (the tts tool's voice parameter) and referenceMode is a
+	// deployment detail — the stored values still round-trip through save so sync/models.json
+	// settings keep working
 	referenceMode: "auto",
 	// the stored cloning reference: no UI edits it any more (the voice library owns that), but the
 	// values round-trip through save so a config set by sync/models.json keeps working
@@ -604,22 +601,6 @@ onBeforeUnmount(() => {
 			</div>
 			<input ref="editAudioInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onEditAudioChange" />
 			<p class="settings-form-status">当前使用：{{ currentVoiceLabel }}<template v-if="form.referenceAudio.trim()">（配置里有自定义参考音频，将以它为准——可在 models.json 的 tts 节清空）</template></p>
-
-			<details class="settings-advanced">
-				<summary>高级（可选）</summary>
-				<div class="settings-form-grid">
-					<label class="settings-field">
-						<span>说话人 voice（随机音色时省略）</span>
-						<input v-model="form.voice" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="default / alloy / 已上传音色名" />
-					</label>
-					<label class="settings-field">
-						<span>参考模式 referenceMode</span>
-						<select v-model="form.referenceMode" :disabled="busy || !saved">
-							<option v-for="item in REFERENCE_MODES" :key="item.v" :value="item.v">{{ item.l }}</option>
-						</select>
-					</label>
-				</div>
-			</details>
 
 			<p v-if="saved" class="settings-form-status">
 				接口：<code>{{ saved.effective?.url || "未配置" }}</code>

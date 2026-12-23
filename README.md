@@ -179,7 +179,8 @@ raise it for longer clips. For very long text enable `stream` — Drama 3 chunks
 automatically and streams it chunk by chunk (the bridge reassembles the PCM into a WAV).
 
 **Voice cloning** (`referenceAudio` + `referenceText` in the `tts` section) is driven by
-`referenceMode`, which picks how the reference reaches the server:
+`referenceMode`, which picks how the reference reaches the server. The settings page no longer
+exposes these fields — `auto` covers the common case, and power users edit models.json directly:
 
 - `auto` (default) — an `http(s)` locator goes out as `url` (the TTS server downloads it itself);
   a **local** locator with an active upstream S3 store is pushed there automatically first (the
@@ -213,8 +214,10 @@ speakers); event tags (`[sighs]`, `[laughs]`, …) are also plain `input` text a
 bridge unchanged.
 
 **Settings UI**: the 设置 → **文字转语音** tab is the voice counterpart of **图像生成** — it edits
-voice / model / format / speed (saved into the `tts` section of models.json; the endpoint and key
-still arrive via the **同步** page). The **音色** list is the single place voices are managed:
+model / format / speed / max_new_tokens / stream (saved into the `tts` section of models.json; the
+endpoint and key still arrive via the **同步** page). The speaker is deliberately not a settings
+field: the Agent picks it per request with the `tts` tool's `voice` parameter, and the stored
+`voice` / `referenceMode` / `referenceAudio` values simply round-trip as fallbacks. The **音色** list is the single place voices are managed:
 click a row to select it (随机音色 / 跟随默认 / any library voice) and each row carries inline
 编辑 / 删除 — the voice marked（默认）is the stable anchor and its 编辑 stays disabled (add a new
 voice instead). **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
