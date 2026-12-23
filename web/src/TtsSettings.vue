@@ -562,16 +562,10 @@ onBeforeUnmount(() => {
 					@click="chooseVoice(item.id)"
 				>
 					<span class="voice-row-name">{{ item.name }}<template v-if="item.isDefault">（默认）</template></span>
-					<button
-						type="button"
-						class="settings-btn ghost"
-						:disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm || item.isDefault"
-						:title="item.isDefault ? '默认音色不可编辑；要换参考内容请添加新音色' : ''"
-						@click.stop="startEdit(item)"
-					>
-						编辑
-					</button>
-					<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="removeVoice(item)">删除</button>
+					<template v-if="!item.isDefault">
+						<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="startEdit(item)">编辑</button>
+						<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="removeVoice(item)">删除</button>
+					</template>
 				</div>
 			</div>
 			<p v-if="!voices.voices.length" class="settings-form-status">音色库为空：可以保持随机音色（不指定），或先添加音色再选择。</p>
