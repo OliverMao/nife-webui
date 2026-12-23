@@ -4,7 +4,8 @@
  * One tool, `tts`, speaks text through the configured Drama-3 endpoint and saves the clip under
  * `.gen/audio` in the project. It reuses the exact orchestration the WebUI preview runs
  * (`synthesizeSpeech`): the voice library supplies the cloning reference (an upstream public URL the
- * TTS server downloads itself), a local reference is staged to the object store once, and a stale
+ * TTS server downloads itself), a local reference is staged to the object store once (only while the
+ * `modelUrls` switch is on), and a stale
  * reference is re-uploaded and retried. So agent speech and the settings preview never diverge.
  *
  * The result mirrors image_gen's: a text confirmation plus the audio itself as a content block, so

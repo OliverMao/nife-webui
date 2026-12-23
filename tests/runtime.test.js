@@ -131,6 +131,69 @@ test("voice input resolves an Omni model and transcribes with chat-completions a
 	assert.equal(requests[1].model, "Qwen/Qwen3-Omni");
 });
 
+test("voice input audio rides inline base64 by default and the S3 URL only with the modelUrls switch", async t => {
+	const dir = await scratch(t);
+	const previous = process.env.NIFE_CODING_AGENT_DIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
+		else process.env.NIFE_CODING_AGENT_DIR = previous;
+	});
+	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
+	await mkdir(join(dir, "agent"), { recursive: true });
+	await writeFile(join(dir, "agent", "models.json"), JSON.stringify({
+		providers: {
+			omni: {
+				baseUrl: "http://omni.invalid/v1",
+				apiKey: "secret",
+				models: [{ id: "Qwen/Qwen3-Omni", input: ["text", "audio"] }],
+			},
+		},
+	}));
+	const resolved = await resolveVoiceInputConfig(await loadVoiceInputConfig());
+	// an upstream is configured, so only the switch decides whether the WAV rides as a URL
+	const host = {
+		port: 0,
+		token: "test-token",
+		publicUrls: new Map(),
+		s3Config: {
+			enabled: true,
+			accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256,
+			modelUrls: false,
+			upstream: { endpoint: "http://s3.invalid", bucket: "nife", region: "us-east-1", accessKey: "K", secretKey: "S" },
+		},
+	};
+	const previousFetch = globalThis.fetch;
+	const calls = [];
+	const bodies = [];
+	t.after(() => { globalThis.fetch = previousFetch; });
+	globalThis.fetch = async (url, init) => {
+		calls.push(String(url));
+		if (String(url) === resolved.endpoint) {
+			bodies.push(JSON.parse(init.body));
+			return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: " 你好世界 " } }] }) };
+		}
+		if ((init?.method ?? "GET") === "PUT") return { ok: true, status: 200, text: async () => "" };
+		throw new Error(`unexpected fetch to ${url}`);
+	};
+	// switch off: one inline base64 attempt and no S3 traffic at all
+	const text = await transcribeWavWithOmni(resolved, Buffer.from("wav-one"), "zh", host);
+	assert.equal(text, "你好世界");
+	assert.equal(calls.length, 1, "no upstream upload is attempted while the switch is off");
+	assert.equal(calls[0], resolved.endpoint);
+	assert.equal(bodies[0].messages[0].content[1].type, "input_audio");
+	assert.equal(Buffer.from(bodies[0].messages[0].content[1].input_audio.data, "base64").toString(), "wav-one");
+	// switch on: the WAV rides to the upstream first and the request carries its public URL
+	host.s3Config.modelUrls = true;
+	const second = await transcribeWavWithOmni(resolved, Buffer.from("wav-two"), "zh", host);
+	assert.equal(second, "你好世界");
+	assert.equal(calls.length, 3);
+	assert.match(calls[1], /^http:\/\/s3\.invalid\/nife\/voice-input\/[0-9a-f]{64}\.wav$/);
+	assert.equal(calls[2], resolved.endpoint);
+	const part = bodies[1].messages[0].content[1];
+	assert.equal(part.type, "audio_url");
+	assert.match(part.audio_url.url, /^http:\/\/s3\.invalid\/nife\/voice-input\/[0-9a-f]{64}\.wav$/);
+});
+
 test("TTS reference ids are scoped to their provider and stale uploads cannot replace new settings", async t => {
 	const dir = await scratch(t);
 	const previous = process.env.NIFE_CODING_AGENT_DIR;

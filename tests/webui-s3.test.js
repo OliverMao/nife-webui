@@ -332,9 +332,11 @@ test("TTS composes the model request itself: a local reference rides to the upst
 	};
 
 	try {
-		// upstream → mock S3; the TTS endpoint → mock TTS server; the reference is a plain local file
+		// upstream → mock S3; the TTS endpoint → mock TTS server; the reference is a plain local file.
+		// The URL hand-off is opt-in, so the modelUrls switch goes on for this test.
 		assert.equal((await s3ConfigPost(base, bridge.token, {
 			enabled: true,
+			modelUrls: true,
 			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
 		})).status, 200);
 		const configured = await fetch(`${base}/api/tts/config?t=${bridge.token}`, {
@@ -376,6 +378,7 @@ test("TTS composes the model request itself: a local reference rides to the upst
 			mock.closeAllConnections?.();
 			await new Promise((resolve) => mock.close(resolve));
 		}
+		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
 	}
 });
 
@@ -540,9 +543,10 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
 	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
 	try {
-		// enable the store with the upstream pointed at the mock
+		// enable the store with the upstream pointed at the mock; the URL hand-off needs the switch
 		await s3ConfigPost(base, bridge.token, {
 			enabled: true,
+			modelUrls: true,
 			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
 		});
 		// upload a voice: raw audio bytes plus descriptive headers
@@ -574,12 +578,57 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 	} finally {
 		mockS3.closeAllConnections?.();
 		await new Promise((resolve) => mockS3.close(resolve));
+		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
+	}
+});
+
+test("a voice upload keeps its audio on local disk while the modelUrls switch is off", async () => {
+	const { bridge, base } = bridgeBase();
+	const s3Hits = [];
+	const mockS3 = createServer((req, res) => {
+		req.on("data", () => {});
+		req.on("end", () => {
+			s3Hits.push({ method: req.method, url: req.url ?? "" });
+			res.writeHead(200);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
+	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
+	try {
+		// upstream configured, switch off: the library locator stays a local path the bridge reads,
+		// because the synthesis server may not be able to fetch a URL
+		assert.equal((await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			modelUrls: false,
+			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+		})).status, 200);
+		const added = await fetch(`${base}/api/tts/voices?t=${bridge.token}`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/octet-stream",
+				"x-file-name": encodeURIComponent("本地音色.wav"),
+				"x-voice-name": encodeURIComponent("本地音色"),
+				"x-ref-text": encodeURIComponent("参考转录"),
+			},
+			body: Buffer.from("RIFF-local-voice"),
+		});
+		assert.equal(added.status, 200);
+		const list = await added.json();
+		const mine = list.voices.find((voice) => voice.name === "本地音色");
+		assert.ok(mine, "the uploaded voice is registered");
+		assert.ok(mine.refAudio.startsWith(join(scratch, "webui", "tts-voices")), mine.refAudio);
+		assert.equal(s3Hits.length, 0, "no upstream push while the switch is off");
+	} finally {
+		mockS3.closeAllConnections?.();
+		await new Promise((resolve) => mockS3.close(resolve));
+		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
 	}
 });
 
 test("images fall back to base64 when no usable upstream S3 is configured", async () => {
 	const { bridge, base } = bridgeBase();
-	assert.equal((await s3ConfigPost(base, bridge.token, { enabled: true, upstream: null })).status, 200);
+	assert.equal((await s3ConfigPost(base, bridge.token, { enabled: true, modelUrls: false, upstream: null })).status, 200);
 	const handler = handlers.get("before_provider_request");
 	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==", "base64");
 	const data = png.toString("base64");
@@ -618,6 +667,39 @@ test("images fall back to base64 when no usable upstream S3 is configured", asyn
 	}
 });
 
+test("an upstream S3 without the modelUrls switch still carries images as base64", async () => {
+	const { bridge, base } = bridgeBase();
+	// a valid-looking upstream, but the switch stays off: inference services that cannot fetch a URL
+	// are the common case, so nothing may hand them one
+	assert.equal((await s3ConfigPost(base, bridge.token, {
+		enabled: true,
+		modelUrls: false,
+		upstream: { endpoint: "http://127.0.0.1:1", bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+	})).status, 200);
+	const handler = handlers.get("before_provider_request");
+	const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3Q6wAAAABJRU5ErkJggg==", "base64");
+	const data = png.toString("base64");
+	const payload = { messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${data}` } }] }] };
+	// the rewrite hook stays out while the switch is off
+	assert.equal(await handler({ type: "before_provider_request", payload }, ctx), undefined);
+	const previousModel = ctx.model;
+	ctx.model = { id: "vision-test", input: ["text", "image"] };
+	try {
+		assert.equal((await fetch(`${base}/api/prompt?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ text: "look", images: [{ name: "shot.png", mimeType: "image/png", data }] }),
+		})).status, 200);
+		const image = sentMessages.at(-1).find((block) => block.type === "image");
+		assert.ok(image, "the image reached the session as a block");
+		assert.equal(image.data, data);
+		assert.equal(image.url, undefined, "no S3 url rides along while the switch is off");
+	} finally {
+		ctx.model = previousModel;
+		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
+	}
+});
+
 test("a configured upstream S3 carries images by URL in prompts and provider payloads", async () => {
 	const { bridge, base } = bridgeBase();
 	const received = [];
@@ -636,6 +718,7 @@ test("a configured upstream S3 carries images by URL in prompts and provider pay
 	try {
 		assert.equal((await s3ConfigPost(base, bridge.token, {
 			enabled: true,
+			modelUrls: true,
 			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
 		})).status, 200);
 		const png = Buffer.concat([
@@ -708,6 +791,6 @@ test("a configured upstream S3 carries images by URL in prompts and provider pay
 	} finally {
 		mockS3.closeAllConnections?.();
 		await new Promise((resolve) => mockS3.close(resolve));
-		await s3ConfigPost(base, bridge.token, { upstream: null });
+		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
 	}
 });

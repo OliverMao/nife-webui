@@ -437,12 +437,14 @@ const modelhubLastSync = computed(() => {
 	return records.length ? records.reduce((best, item) => (String(item.at) > String(best.at) ? item : best)) : null;
 });
 // S3 file store (Settings → 文件存储): always-on object storage. Every upload (page drops, voice
-// references, images) lands in the store and comes back as a URL models can download themselves.
+// references, images) lands in the store. Media sent to models travels as inline base64 by default;
+// `modelUrls` (opt-in, needs an upstream) switches it to public S3 URLs the server fetches itself.
 // Keys live on the bridge (webui.json); the secret is never echoed back to the page.
 const s3Config = reactive({
 	enabled: true,
 	accessKey: "", secretKey: "", hasSecret: false, secretFromEnv: false,
 	ttlDays: 7, maxMb: 256,
+	modelUrls: false,
 	endpointLocal: "", endpointPublic: "", buckets: [],
 	upstream: { endpoint: "", bucket: "", region: "us-east-1", accessKey: "", secretKey: "", hasSecret: false, publicBase: "", active: false },
 });
@@ -541,7 +543,7 @@ const settingsTabs = [
 	{ id: "voice", label: "语音", group: "", icon: "mic", keywords: "voice input speech microphone agent voice barge in interrupt tts read aloud behavior 语音 输入 识别 麦克风 朗读 打断 停顿 延迟" },
 	{ id: "images", label: "图像生成", group: "", icon: "image", keywords: "生图模型 图像模型 默认分辨率 下拉选择 image generation model resolution size image_gen" },
 	{ id: "tts", label: "文字转语音", group: "", icon: "speaker", keywords: "tts text to speech voice model format speed reference preview play synthesize 文字转语音 合成 试听 播放 语音 模型 格式 语速 参考 克隆" },
-	{ id: "files", label: "文件存储", group: "", icon: "database", keywords: "s3 file storage upload bucket object url 文件 存储 上传 桶 对象 直链 模型下载" },
+	{ id: "files", label: "文件存储", group: "", icon: "database", keywords: "s3 file storage upload bucket object url base64 文件 存储 上传 桶 对象 直链 模型下载" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
 	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen voice-input tts 图像生成 语音" },
 	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
@@ -5616,6 +5618,7 @@ function applyS3Config(data) {
 	s3Config.secretFromEnv = Boolean(data?.secretFromEnv);
 	s3Config.ttlDays = Number.isFinite(Number(data?.ttlDays)) ? Number(data.ttlDays) : 7;
 	s3Config.maxMb = Number.isFinite(Number(data?.maxMb)) ? Number(data.maxMb) : 256;
+	s3Config.modelUrls = Boolean(data?.modelUrls);
 	s3Config.endpointLocal = typeof data?.endpointLocal === "string" ? data.endpointLocal : "";
 	s3Config.endpointPublic = typeof data?.endpointPublic === "string" ? data.endpointPublic : "";
 	s3Config.buckets = Array.isArray(data?.buckets) ? data.buckets : [];
@@ -5628,7 +5631,8 @@ function applyS3Config(data) {
 	s3Config.upstream.hasSecret = Boolean(up?.hasSecret);
 	s3Config.upstream.publicBase = typeof up?.publicBase === "string" ? up.publicBase : "";
 	s3Config.upstream.active = Boolean(up?.active);
-	state.value.s3Upload = Boolean(up?.active);
+	// the composer only takes the S3 upload path when URLs are actually handed to models
+	state.value.s3Upload = Boolean(up?.active && s3Config.modelUrls);
 }
 async function loadS3Config() {
 	s3Error.value = "";
@@ -5648,6 +5652,7 @@ async function saveS3Settings() {
 		accessKey: s3Config.accessKey.trim(),
 		ttlDays: Number(s3Config.ttlDays),
 		maxMb: Number(s3Config.maxMb),
+		modelUrls: s3Config.modelUrls === true,
 	};
 	// a blank secret keeps the stored one
 	if (s3Config.secretKey.trim()) body.secretKey = s3Config.secretKey.trim();
@@ -8230,13 +8235,13 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>文件存储</h1>
-								<p>所有上传文件（拖拽附件、语音参考等）自动进入 S3 对象存储。配置上游 S3 后，图片会上传并发送 URL 给模型；未配置有效上游 S3 时图片自动回退为 base64。</p>
+								<p>所有上传文件（拖拽附件、语音参考等）自动进入 S3 对象存储。发给模型的图片与语音默认以 base64 内联；配置上游 S3 并打开下方开关后，改为上传并发送 URL，由模型服务器自行下载。</p>
 							</div>
 						</header>
 
 						<div class="settings-section" data-settings-label="上游 S3">
 							<div class="settings-section-head"><h2>上游 S3（可选）</h2></div>
-							<p class="mm-sync-note mm-sync-note-sub">填写后，上传会同时用 SigV4 签名推送（path-style）到你的 S3 服务，并返回公网地址——直接发给模型，任何机器都能下载，无需 tunnel。留空则只用 bridge 本地存储。</p>
+							<p class="mm-sync-note mm-sync-note-sub">填写后，上传会同时用 SigV4 签名推送（path-style）到你的 S3 服务，并返回公网地址，任何机器都能下载，无需 tunnel。留空则只用 bridge 本地存储。</p>
 							<div class="settings-form-grid">
 								<label class="settings-field">
 									<span>Endpoint</span>
@@ -8264,6 +8269,22 @@ onBeforeUnmount(() => {
 								</label>
 							</div>
 							<p v-if="s3Config.upstream.active" class="settings-form-status">下载前缀：<code>{{ s3UpstreamPreview }}</code></p>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">给模型发送 S3 URL</span>
+									<span class="settings-row-desc">默认所有图片和语音都以 base64 内联发给推理服务。开启后（需已配置有效上游 S3）改为上传到上游并发送 URL，由模型服务器自行下载——仅当推理服务能访问该 S3 地址时才开启。</span>
+								</div>
+								<button
+									type="button"
+									class="settings-switch"
+									:class="{ on: s3Config.modelUrls }"
+									role="switch"
+									:aria-checked="s3Config.modelUrls"
+									@click="s3Config.modelUrls = !s3Config.modelUrls"
+								>
+									<span></span>
+								</button>
+							</div>
 						</div>
 
 						<div class="settings-section" data-settings-label="S3 端点">

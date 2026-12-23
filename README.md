@@ -29,7 +29,7 @@ WEBUI_TARGET=http://127.0.0.1:PORT npm run dev
 extensions/webui.ts   server: HTTP + SSE, ctx.ui interception, event forwarding
 extensions/voice/voice-input.ts  voice input: Omni LLM audio transcription + SSE sessions
 extensions/voice/tts.ts  text-to-speech proxy: POST /v1/audio/speech, reference upload + cloning
-extensions/files/s3.ts   S3-protocol object store: every upload gets a URL a model can fetch
+extensions/files/s3.ts   S3-protocol object store: uploads land here; models get base64 by default, URLs via the modelUrls switch
 extensions/nife-image-gen.ts  the image_gen tool: generate / edit / reference pictures -> .gen/image
 extensions/cache-policy.ts   temp policy: TMPDIR/TEMP/TMP -> ~/.nife/cache/tmp, start sweep, prompt line
 extensions/cache/temporary.ts  shared cleanup for temporary uploads and SSH credentials
@@ -40,7 +40,7 @@ web/src/MessageEdit.vue  a prompt's bubble, replaced by its inline editor
 web/src/LiveMessage.vue  the streaming turn: `Working` row (LiveThinking.vue) + answer
 web/src/transcript.js  collapses thinking/tool runs into one row
 web/src/voice.js     microphone capture (AudioWorklet), PCM16 resample, voice upload + SSE client
-web/src/images.js     pasted image -> canvas resize -> S3 upload -> URL/key reference
+web/src/images.js     pasted image -> canvas resize -> inline base64 (S3 upload + URL/key reference only with the modelUrls switch)
 web/src/image-viewer.js  one full-size overlay for every picture in the transcript
 web/src/paste.js      text-paste markers + image mime/size rules
 web/src/files.js      dropped-file marker lines, names, sizes, type icons
@@ -154,9 +154,12 @@ auto-detects the first catalog model whose id/name contains `omni` or whose `inp
 `NIFE_WEBUI_VOICE_LANGUAGE`.
 
 Transcription calls the provider's OpenAI-compatible `POST {baseUrl}/v1/chat/completions` with
-the utterance as a WAV audio part. It tries `input_audio` (`{ data, format: "wav" }`) first and
-falls back to `audio_url` (`data:audio/wav;base64,...`) when the server rejects that field shape;
-the model is prompted to return only the transcript. The browser side keeps the streaming session
+the utterance as a WAV audio part. The audio rides as inline base64 by default: it tries
+`input_audio` (`{ data, format: "wav" }`) first and falls back to `audio_url`
+(`data:audio/wav;base64,...`) when the server rejects that field shape. With the S3 store's
+`modelUrls` switch on (and an upstream configured) the WAV is uploaded there first and its public
+URL rides as `audio_url` instead; the model is prompted to return only the transcript. The browser
+side keeps the streaming session
 shape: `POST /api/voice/start` opens a PCM session, `POST /api/voice/audio` feeds chunks,
 `GET /api/voice/events` streams `ready`/`partial`/`final`/`error`/`done`, `POST /api/voice/stop`
 flushes the final transcript and `POST /api/voice/cancel` drops it; `POST /api/voice/test` sends a
@@ -179,7 +182,8 @@ automatically and streams it chunk by chunk (the bridge reassembles the PCM into
 `referenceMode`, which picks how the reference reaches the server:
 
 - `auto` (default) — an `http(s)` locator goes out as `url` (the TTS server downloads it itself);
-  a **local** locator with an active upstream S3 store is pushed there automatically first (the
+  a **local** locator with an active upstream S3 store is pushed there automatically first, but
+  only while the `modelUrls` switch is on (the
   upload is fingerprint-cached under `tts-ref/` and the URL carries a `?v=` tag against CDN
   staleness), so the request rides as `url` too — the bridge composes the whole thing and nobody
   wires URLs by hand; otherwise probe `GET /v1/audio/voices` once per origin: a vLLM-Omni answer
@@ -229,7 +233,8 @@ API (the bridge is authenticated like every `/api` route):
 ```
 GET    /api/tts/voices            list (active / random / defaultId / resolvedId / voices)
 POST   /api/tts/voices            add — multipart/octet-stream uploads the audio (to the S3 upstream
-                                  when configured, else a persistent local path under
+                                  only when the modelUrls switch is on and an upstream is
+                                  configured, else a persistent local path under
                                   ~/.nife/webui/tts-voices); JSON {name,refAudio,refText,isDefault}
                                   registers an existing locator. Headers x-file-name / x-voice-name /
                                   x-ref-text / x-voice-default / x-voice-active for the upload form.
@@ -237,22 +242,25 @@ POST   /api/tts/voices/select     {active?, random?, default?} — pick the voic
 DELETE /api/tts/voices?id=<id>    remove a voice
 ```
 
-Voice audio uploaded while an S3 upstream is configured becomes a public URL the TTS server
-downloads directly (url mode); the local fallback path is read by the bridge. Uploaded voice audio is
+Voice audio uploaded while an S3 upstream is configured **and the `modelUrls` switch is on** becomes
+a public URL the TTS server downloads directly (url mode); by default the audio stays on a local
+path the bridge reads. Uploaded voice audio is
 kept outside the TTL-pruned S3 store, so library voices are not swept.
 
 ## S3 file store
 
 The object store is **always on** (`extensions/files/s3.ts`); there is no user-facing enable switch
-and legacy `enabled: false` records are ignored. Every upload — drops, voice references, images —
-lands in the S3 store and comes back as a URL a model can download itself, so handing a model a file
-is handing it that URL. Pasted/dropped images are resized in the browser, uploaded as bytes to
-`POST /api/upload`, and the prompt carries only the returned key/url (never their base64) **when a
-valid upstream S3 is configured**; a `before_provider_request` hook rewrites
-OpenAI/Anthropic/Mistral image payloads to that upstream URL before the model request leaves the
-bridge (Google inlineData and Bedrock bytes stay inline). Without a valid upstream S3 (or when the
-upload to it fails), images fall back to inline base64 exactly as before; the built-in local URL is
-not handed to the model because remote providers cannot fetch `127.0.0.1`.
+and legacy `enabled: false` records are ignored. Media handed to inference services — images in
+prompts and provider payloads, voice-input audio, TTS references — travels as **inline base64 by
+default**, because many inference endpoints cannot fetch an external URL. The opt-in `modelUrls`
+switch (Settings → 文件存储, `s3.modelUrls` in `webui.json`, default off) flips that: pasted/dropped
+images are then resized in the browser, uploaded as bytes to `POST /api/upload`, and the prompt
+carries only the returned key/url; a `before_provider_request` hook rewrites
+OpenAI/Anthropic/Mistral image payloads to the upstream URL before the model request leaves the
+bridge (Google inlineData and Bedrock bytes stay inline); voice-input WAVs and TTS references ride
+as upstream URLs too. Without the switch — or without a valid upstream S3 (or when an upload to it
+fails) — everything falls back to inline base64; the built-in local URL is never handed to the
+model because remote providers cannot fetch `127.0.0.1`.
 
 ```
 PUT    /{bucket}            CreateBucket          DELETE /{bucket}/{key}   DeleteObject
@@ -268,9 +276,10 @@ and persists one. Env overrides stay per-call: `NIFE_WEBUI_S3_ACCESS_KEY` /
 (default 7, `0` disables the start sweep), `NIFE_WEBUI_S3_MAX_MB` (default 256).
 
 **Upstream S3** (optional): point the store at your own S3 service (rustfs/MinIO/…) and uploads are
-pushed there with a signed PUT (path-style, SigV4) instead of staying local-only. The page and the
-models then get the upstream's public URL — `公网 Base URL` + `/` + key (defaults to
-`endpoint/bucket`) — which any machine can download, no tunnel involved. The local copy still lands
+pushed there with a signed PUT (path-style, SigV4) instead of staying local-only. The page then gets
+the upstream's public URL — `公网 Base URL` + `/` + key (defaults to
+`endpoint/bucket`) — which any machine can download, no tunnel involved; handing those URLs to
+models is what the `modelUrls` switch above is for. The local copy still lands
 in the `uploads` bucket (the agent reads drops by path), and a remote hiccup falls back to the
 bridge's own URL. Configure it on the 文件存储 page (上游 S3 section) or in `webui.json`:
 

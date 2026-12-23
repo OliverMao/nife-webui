@@ -507,11 +507,15 @@ async function rewriteImagePayload(b: Bridge | undefined, value: unknown, depth 
 	return changed ? next : value;
 }
 
-/** Send image URLs rather than base64 to providers that can fetch them (OpenAI/Anthropic/Mistral). */
+/**
+ * Send image URLs rather than base64 to providers that can fetch them (OpenAI/Anthropic/Mistral).
+ * Opt-in only: the `modelUrls` switch stays off by default because many inference servers cannot
+ * reach an external URL, so payloads keep their inline base64.
+ */
 function installProviderImageUrls(api: ExtensionAPI): void {
 	api.on("before_provider_request", async (event) => {
 		const b = store.__nifeWebui;
-		if (!b || !resolveUpstream(b.s3Config)) return undefined;
+		if (!b || !b.s3Config.modelUrls || !resolveUpstream(b.s3Config)) return undefined;
 		const payload = (event as { payload?: unknown }).payload;
 		if (!payload || typeof payload !== "object") return undefined;
 		const next = await rewriteImagePayload(b, payload);
@@ -525,7 +529,8 @@ async function parseImages(b: Bridge, value: unknown): Promise<ImageBlock[] | st
 	if (!Array.isArray(value)) return "images must be an array";
 	if (value.length > MAX_IMAGES) return `at most ${MAX_IMAGES} images per message`;
 	const blocks: ImageBlock[] = [];
-	const upstream = resolveUpstream(b.s3Config);
+	// URLs ride along only while the modelUrls switch is on; otherwise blocks stay pure base64.
+	const upstream = b.s3Config.modelUrls ? resolveUpstream(b.s3Config) : null;
 	for (const entry of value) {
 		const image = (entry ?? {}) as { mimeType?: unknown; data?: unknown; url?: unknown; key?: unknown };
 		const mimeType = typeof image.mimeType === "string" ? image.mimeType : "";
@@ -3240,8 +3245,8 @@ function snapshot(b: Bridge, target: Target, metaOnly = false): unknown {
 		proxy: proxyState(b),
 		// the footer button only exists when a tunnel can actually be made
 		tunnelAvailable: hasTunnel(b.api),
-		// an upstream S3 is the only case where image URLs are useful instead of inline base64
-		s3Upload: Boolean(resolveUpstream(b.s3Config)),
+		// image URLs are useful instead of inline base64 only with the opt-in switch and an upstream S3
+		s3Upload: Boolean(b.s3Config.modelUrls && resolveUpstream(b.s3Config)),
 		// the page shows the published port in the sidebar footer, or that approval is pending
 		tunnel: tunnelState(b),
 		// ports this session's own processes are listening on, offered in the footer
@@ -4677,14 +4682,15 @@ async function authorized(b: Bridge, req: IncomingMessage, url: URL): Promise<bo
 const VOICE_AUDIO_DIR = join(dirname(getAgentDir()), "webui", "tts-voices");
 
 /**
- * Store the audio for a new voice and return the locator synthesis should use: the upstream S3
- * public URL when one is configured (the TTS server then downloads it directly), else a persistent
- * local path the bridge reads. The key is generated, never taken from the upload name.
+ * Store the audio for a new voice and return the locator synthesis should use: a persistent local
+ * path the bridge reads by default; the upstream S3 public URL only while the `modelUrls` switch
+ * is on (the TTS server then downloads it directly). The key is generated, never taken from the
+ * upload name.
  */
 async function uploadVoiceAudio(b: Bridge, bytes: Buffer, filename: string): Promise<string> {
 	const extension = extname(filename.split("?")[0]).toLowerCase();
 	const key = `voice-${randomBytes(6).toString("hex")}${/^\.[a-z0-9]{1,5}$/.test(extension) ? extension : ".wav"}`;
-	const upstream = b.s3Config.enabled ? resolveUpstream(b.s3Config) : null;
+	const upstream = b.s3Config.enabled && b.s3Config.modelUrls ? resolveUpstream(b.s3Config) : null;
 	if (upstream) return putObjectToUpstream(upstream, `tts-voices/${key}`, bytes);
 	await mkdir(VOICE_AUDIO_DIR, { recursive: true });
 	const path = join(VOICE_AUDIO_DIR, key);

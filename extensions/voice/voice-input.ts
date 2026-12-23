@@ -3,7 +3,9 @@
  *
  * A selected model from models.json's provider catalog receives the recorded utterance as an
  * OpenAI-compatible chat-completions audio part (`input_audio`, falling back to `audio_url` when a
- * server rejects that shape) and answers with the transcript. The config lives in the `voiceInput`
+ * server rejects that shape) and answers with the transcript. The audio rides as inline base64 by
+ * default; uploading it to an upstream S3 and sending its URL instead is opt-in via the `modelUrls`
+ * switch, because many inference servers cannot fetch an external URL. The config lives in the `voiceInput`
  * section of models.json (`{ provider, model, language }`); the provider's baseUrl, key and headers
  * are reused, so there is no second endpoint to configure. When nothing is selected, a model whose
  * id/name contains "omni" or declares audio input is picked automatically.
@@ -277,9 +279,13 @@ function audioPart(shape: "input_audio" | "audio_url", base64: string, audioUrl?
 const stagedAudio = new Map<string, string>();
 const STAGED_AUDIO_MAX = 64;
 
-/** Upload the WAV to the configured upstream S3 and return its public URL (null when unavailable). */
+/**
+ * Upload the WAV to the configured upstream S3 and return its public URL (null when unavailable).
+ * Opt-in only: the `modelUrls` switch stays off by default because many inference servers cannot
+ * fetch an external URL, so the WAV rides as inline base64 instead.
+ */
 async function stageAudioForModel(host: S3Host | null | undefined, wav: Buffer): Promise<string | null> {
-	if (!host || !host.s3Config?.enabled) return null;
+	if (!host || !host.s3Config?.enabled || !host.s3Config.modelUrls) return null;
 	const upstream = resolveUpstream(host.s3Config);
 	if (!upstream) return null;
 	const hash = createHash("sha256").update(wav).digest("hex");
@@ -365,7 +371,7 @@ async function askOmni(
 	return { ok: response.ok, status: response.status, text, detail };
 }
 
-/** Transcribe one WAV clip through the resolved Omni model, staging the WAV through S3 when available. */
+/** Transcribe one WAV clip through the resolved Omni model: inline base64 by default, staged through S3 only when the modelUrls switch is on. */
 export async function transcribeWavWithOmni(
 	config: ResolvedVoiceInputConfig,
 	wav: Buffer,

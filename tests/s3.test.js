@@ -27,7 +27,7 @@ const ACCESS_KEY = "TESTACCESSKEY12345";
 const SECRET_KEY = "test-secret-wJalrXUtnFEMI";
 
 function testS3Config(overrides = {}) {
-	return { enabled: true, accessKey: ACCESS_KEY, secretKey: SECRET_KEY, ttlDays: 7, maxMb: 256, ...overrides };
+	return { enabled: true, accessKey: ACCESS_KEY, secretKey: SECRET_KEY, ttlDays: 7, maxMb: 256, modelUrls: false, ...overrides };
 }
 
 async function scratch(t) {
@@ -168,12 +168,16 @@ test("S3 shape detection keeps app paths and reserves bucket names", async (t) =
 });
 
 test("S3 config records parse leniently and merge strictly", () => {
-	// unreadable records fall back to the defaults: store always on, sane limits
-	assert.deepEqual(parseS3ConfigRecord(undefined), { enabled: true, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256 });
-	assert.deepEqual(parseS3ConfigRecord("nonsense"), { enabled: true, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256 });
+	// unreadable records fall back to the defaults: store always on, sane limits, base64 by default
+	assert.deepEqual(parseS3ConfigRecord(undefined), { enabled: true, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256, modelUrls: false });
+	assert.deepEqual(parseS3ConfigRecord("nonsense"), { enabled: true, accessKey: "", secretKey: "", ttlDays: 7, maxMb: 256, modelUrls: false });
 	const parsed = parseS3ConfigRecord({ enabled: false, accessKey: " AK ", secretKey: " s ", ttlDays: "30", maxMb: 1.9 });
-	assert.deepEqual(parsed, { enabled: true, accessKey: "AK", secretKey: "s", ttlDays: 30, maxMb: 1 });
+	assert.deepEqual(parsed, { enabled: true, accessKey: "AK", secretKey: "s", ttlDays: 30, maxMb: 1, modelUrls: false });
 	assert.equal(parseS3ConfigRecord({ enabled: "yes" }).enabled, true);
+	// the URL switch needs a strict true; anything else keeps the base64 default
+	assert.equal(parseS3ConfigRecord({ modelUrls: true }).modelUrls, true);
+	assert.equal(parseS3ConfigRecord({ modelUrls: "yes" }).modelUrls, false);
+	assert.equal(parseS3ConfigRecord({ modelUrls: 1 }).modelUrls, false);
 
 	// the settings payload merges over the current config and rejects bad fields
 	const current = testS3Config();
@@ -184,6 +188,11 @@ test("S3 config records parse leniently and merge strictly", () => {
 	assert.throws(() => normalizeS3ConfigInput({ ttlDays: -1 }, current), /ttlDays must be an integer/);
 	assert.throws(() => normalizeS3ConfigInput({ maxMb: 0 }, current), /maxMb must be an integer/);
 	assert.throws(() => normalizeS3ConfigInput({ secretKey: 42 }, current), /secretKey must be a string/);
+	// the modelUrls switch merges as a strict boolean and defaults to off
+	assert.equal(normalizeS3ConfigInput({}, current).modelUrls, false);
+	assert.equal(normalizeS3ConfigInput({ modelUrls: true }, current).modelUrls, true);
+	assert.equal(normalizeS3ConfigInput({ modelUrls: false }, { ...current, modelUrls: true }).modelUrls, false);
+	assert.throws(() => normalizeS3ConfigInput({ modelUrls: "yes" }, current), /modelUrls must be a boolean/);
 });
 
 test("S3 credentials prefer the env pair and limits follow env overrides", () => {

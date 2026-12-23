@@ -1,10 +1,10 @@
 /**
  * An S3-protocol object store for the WebUI bridge.
  *
- * Every file the page or a tool uploads — voice references, images, drops, anything a model has to
- * fetch — goes through here, so a model only ever needs a URL: upload once, hand the model
- * `http://127.0.0.1:<port>/<bucket>/<key>` (or the published tunnel URL), and the model server
- * downloads it itself.
+ * Every file the page or a tool uploads — voice references, images, drops — goes through here.
+ * Media handed to inference services travels as inline base64 by default, because many inference
+ * endpoints cannot fetch an external URL; when the `modelUrls` switch is on (and an upstream is
+ * configured) the object is also pushed there and the model gets a public URL to download itself.
  *
  * Wire protocol (path-style, what `aws --endpoint-url` / boto3 / rclone speak):
  *
@@ -54,6 +54,13 @@ export interface S3Config {
 	/** Days an object survives before the start sweep removes it; 0 disables pruning. */
 	ttlDays: number;
 	maxMb: number;
+	/**
+	 * When true, media handed to inference services (LLM image payloads, voice-input audio, TTS
+	 * references, voice-library uploads) rides as an upstream S3 URL the server fetches itself.
+	 * Default false: everything travels as inline base64 instead, because many inference endpoints
+	 * cannot reach an external URL. Only takes effect when a valid upstream is configured.
+	 */
+	modelUrls: boolean;
 	/** Remote S3 backend (e.g. the user's own rustfs); uploads go there and come back as public URLs. */
 	upstream?: S3UpstreamConfig;
 }
@@ -76,6 +83,8 @@ export const DEFAULT_S3_CONFIG: S3Config = {
 	secretKey: "",
 	ttlDays: 7,
 	maxMb: 256,
+	// Inline base64 stays the default: inference servers frequently cannot fetch a URL.
+	modelUrls: false,
 };
 
 export interface S3Shape {
@@ -158,6 +167,8 @@ export function parseS3ConfigRecord(value: unknown): S3Config {
 		secretKey: s3Text(record.secretKey, 256),
 		ttlDays: s3Integer(record.ttlDays, 0, 3650, DEFAULT_S3_CONFIG.ttlDays),
 		maxMb: s3Integer(record.maxMb, 1, 10240, DEFAULT_S3_CONFIG.maxMb),
+		// Anything but a strict true keeps the base64 default.
+		modelUrls: record.modelUrls === true,
 	};
 	if (rawUpstream) {
 		const publicBase = s3Text(rawUpstream.publicBase, 500);
@@ -198,6 +209,10 @@ export function normalizeS3ConfigInput(input: Record<string, unknown>, current: 
 			: typeof input.maxMb === "string" && input.maxMb.trim() !== "" ? Number(input.maxMb) : NaN;
 		if (!Number.isInteger(mb) || mb < 1 || mb > 10240) throw new Error("maxMb must be an integer between 1 and 10240");
 		next.maxMb = mb;
+	}
+	if ("modelUrls" in input) {
+		if (typeof input.modelUrls !== "boolean") throw new Error("modelUrls must be a boolean");
+		next.modelUrls = input.modelUrls;
 	}
 	if ("upstream" in input) {
 		const upstream = normalizeUpstreamInput(input.upstream, current.upstream);
@@ -1053,6 +1068,7 @@ export async function s3PublicConfig(b: S3Host) {
 	const up = b.s3Config.upstream;
 	return {
 		enabled: b.s3Config.enabled,
+		modelUrls: b.s3Config.modelUrls === true,
 		endpointLocal: `http://127.0.0.1:${b.port}`,
 		endpointPublic: b.publicUrls.get(b.port) ?? "",
 		accessKey: credentials.accessKey,
