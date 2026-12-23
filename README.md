@@ -786,8 +786,9 @@ The **同步** settings tab pulls one `models.json` from a
 password. The hub file carries every config in one place: `providers` plus the optional
 top-level sections `imageGen`, `asr` and `tts`. Fill in the hub address, account and
 password once and press **同步全部**: the form saves what was typed, then the file is
-downloaded and split back out — `providers` becomes the local catalog, and each section
-present becomes the local `image-gen.json` / `asr.json` / `tts.json` (absent sections
+downloaded and split back out — `providers` becomes the local catalog, the `imageGen` section
+rides along in that same `models.json`, and the `asr` / `tts` sections become
+`~/.nife/webui/asr.json` / `tts.json` (absent sections
 are left untouched, one failing section does not block the others, and only a 401
 aborts the sync so the page can ask for credentials again). Once configured the fields
 collapse to a one-line summary with a 修改 link and a per-section last-sync list, and
@@ -847,12 +848,13 @@ with `DELETE .../gallery/{image_id}`. Cleanup runs on its own 30s timeout, never
 and is silent on success (`galleryPruned` in the result details); a record the backend refuses to
 delete - or none found where one was expected - is reported in the result text instead of hidden.
 
-The endpoint, key, model and default size are configured in one place: the hub's `models.json`
-`imageGen` section, pulled by the **同步** page (or written directly to `image-gen.json`). The size
+The endpoint, key, model and default size are configured in one place: the `imageGen` section of
+`~/.nife/agent/models.json`, pulled by the **同步** page (or written directly to that section; a
+legacy standalone `image-gen.json` is adopted into it on first use and removed). The size
 is `1024x1024`, `auto` or blank (the provider decides); the next tool call reads the new defaults.
 
-The terminal and local Work sessions share `image-gen.json` in the Nife agent directory. This
-file contains the key in plain text and is created with mode `0600` where supported. Keep it private.
+The terminal and local Work sessions share that `models.json` in the Nife agent directory, so the
+key sits inside it in plain text. Keep the file private.
 Explicit tool parameters remain supported and update the corresponding saved defaults.
 
 ## Cache and temporary files (cache-policy)

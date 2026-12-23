@@ -410,12 +410,14 @@ const thinkingDraft = ref(null);
 // in the page. One-time setup, then a single 同步 action saves whatever was typed and
 // pulls the catalog; credentials are only asked again when a sync is rejected (401).
 const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastSync: {}, effectiveUrl: "", fromEnv: false });
-// Documents one sync pulls from the hub, in display order.
+// What one sync updates, in display order. The hub serves a single models.json; each row
+// is one section inside that file and where the section lands locally. The old layout -
+// four separate hub files - is gone, so the rows no longer name hub-side files.
 const MODELHUB_DOCS = [
-	{ doc: "models", label: "模型配置", file: "models.json" },
-	{ doc: "image-gen", label: "图像生成", file: "image-gen.json" },
-	{ doc: "asr", label: "语音识别", file: "asr.json" },
-	{ doc: "tts", label: "文字转语音", file: "tts.json" },
+	{ doc: "models", label: "模型配置", file: "providers → models.json" },
+	{ doc: "image-gen", label: "图像生成", file: "imageGen → models.json" },
+	{ doc: "asr", label: "语音识别", file: "asr → webui/asr.json" },
+	{ doc: "tts", label: "文字转语音", file: "tts → webui/tts.json" },
 ];
 const modelhubLoaded = ref(false);
 const modelhubBusy = ref(false);
@@ -8211,7 +8213,7 @@ onBeforeUnmount(() => {
 						<section class="mm-sync">
 							<h3>远程同步 · nife-modelhub</h3>
 							<p class="mm-sync-note">
-								填写一次服务器地址和账号密码，之后点「同步全部」即可更新本地的模型配置、图像生成和语音配置，无需手动下载、复制文件。
+								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json，同步按节写入本地：模型与图像生成进 models.json，语音识别与合成进 webui 配置目录。
 							</p>
 							<p class="mm-sync-note mm-sync-note-sub">
 								每次同步前自动备份当前文件；某份配置异常或无法加载时只跳过它，本地文件保持不变。
