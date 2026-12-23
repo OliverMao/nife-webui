@@ -163,7 +163,8 @@ side keeps the streaming session
 shape: `POST /api/voice/start` opens a PCM session, `POST /api/voice/audio` feeds chunks,
 `GET /api/voice/events` streams `ready`/`partial`/`final`/`error`/`done`, `POST /api/voice/stop`
 flushes the final transcript and `POST /api/voice/cancel` drops it; `POST /api/voice/test` sends a
-second of silence to verify the model answers.
+second of silence to verify the model answers, and `POST /api/voice/transcribe` transcribes one
+uploaded WAV — the 文字转语音 settings page uses it to auto-fill a cloning reference's text.
 
 **Text-to-speech** works the same way (the `tts` section of that same `models.json`, written directly
 or pulled by the **同步** page; the legacy `~/.nife/webui/tts.json` is adopted into it on first use):
@@ -213,7 +214,12 @@ bridge unchanged.
 
 **Settings UI**: the 设置 → **文字转语音** tab is the voice counterpart of **图像生成** — it edits
 voice / model / format / speed and the voice-cloning reference (saved into the `tts` section of
-models.json; the endpoint and key still arrive via the **同步** page). Below the form, the
+models.json; the endpoint and key still arrive via the **同步** page). The 自定义参考音频 field takes
+a dragged or picked audio file (选择音频…): the bytes upload to `POST /api/tts/reference`, which
+stores them on a persistent local path (`~/.nife/webui/tts-voices`, generated key) and answers with
+the locator; the page then decodes/resamples the file to 16 kHz WAV and transcribes it through
+`POST /api/voice/transcribe` (the same Omni voice-input model), filling 参考文本 automatically.
+Typing a path/URL by hand still works. Below the form, the
 **试听播放** section takes any text, synthesizes it through `POST /api/tts` and plays the clip
 directly in the browser, so the configured voice can be heard without leaving the settings. The
 preview uses the saved settings — save first after changing them.

@@ -71,7 +71,7 @@ const resolvedVoiceName = computed(() => voices.voices.find((voice) => voice.id 
 const currentVoiceLabel = computed(() => (voices.random ? "随机音色（不指定）" : resolvedVoiceName.value || "无"));
 
 function allowLeave() {
-	if (busy.value || playing.value) return false;
+	if (busy.value || playing.value || referenceBusy.value) return false;
 	return !dirty.value || window.confirm("放弃尚未保存的文字转语音设置？");
 }
 defineExpose({ allowLeave });
@@ -162,6 +162,151 @@ async function selectVoice() {
 		if (!controller.signal.aborted) error.value = "无法保存音色选择。";
 	} finally {
 		voicesBusy.value = false;
+	}
+}
+
+// The cloning reference file picker: a picked/dropped audio file is uploaded to the bridge (a
+// persistent local path becomes the locator) and transcribed through the Omni voice-input model,
+// which fills the reference text. The path/URL field itself stays editable for manual entries.
+const referenceFileInput = ref(null);
+const referenceBusy = ref(false);
+const referenceHint = ref("");
+const referenceDrag = ref(false);
+const REFERENCE_MAX_BYTES = 20 * 1024 * 1024;
+const AUDIO_NAME_RE = /\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|webm)$/i;
+
+function pickReferenceFile() {
+	if (referenceBusy.value || busy.value || !saved.value) return;
+	referenceFileInput.value?.click();
+}
+
+function onReferenceFileChange(event) {
+	const file = event.target.files?.[0];
+	// reset first so picking the same file again still fires change
+	event.target.value = "";
+	if (file) void useReferenceFile(file);
+}
+
+function onReferenceDrop(event) {
+	referenceDrag.value = false;
+	const file = [...(event.dataTransfer?.files ?? [])][0];
+	if (file) void useReferenceFile(file);
+}
+
+/** Minimal 44-byte WAV header + PCM16 payload — the shape /api/voice/transcribe expects. */
+function encodeWav(pcm, sampleRate) {
+	const header = new ArrayBuffer(44);
+	const view = new DataView(header);
+	const ascii = (offset, text) => {
+		for (let i = 0; i < text.length; i += 1) view.setUint8(offset + i, text.charCodeAt(i));
+	};
+	ascii(0, "RIFF");
+	view.setUint32(4, 36 + pcm.length * 2, true);
+	ascii(8, "WAVE");
+	ascii(12, "fmt ");
+	view.setUint32(16, 16, true);
+	view.setUint16(20, 1, true);
+	view.setUint16(22, 1, true);
+	view.setUint32(24, sampleRate, true);
+	view.setUint32(28, sampleRate * 2, true);
+	view.setUint16(32, 2, true);
+	view.setUint16(34, 16, true);
+	ascii(36, "data");
+	view.setUint32(40, pcm.length * 2, true);
+	return new Blob([header, pcm], { type: "audio/wav" });
+}
+
+/** Decode any browser-playable audio file and render it to mono PCM16 at `rate` (OfflineAudioContext resamples). */
+async function decodeToPcm16Wav(file, rate) {
+	const Ctor = window.AudioContext || window.webkitAudioContext;
+	if (!Ctor) throw new Error("此浏览器不支持 Web Audio，无法自动转写；请手动填写参考文本");
+	const context = new Ctor();
+	let decoded;
+	try {
+		decoded = await context.decodeAudioData(await file.arrayBuffer());
+	} finally {
+		void context.close().catch(() => {});
+	}
+	const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+	let samples;
+	if (Offline) {
+		const offline = new Offline(1, Math.max(1, Math.ceil(decoded.duration * rate)), rate);
+		const source = offline.createBufferSource();
+		source.buffer = decoded;
+		source.connect(offline.destination);
+		source.start();
+		samples = (await offline.startRendering()).getChannelData(0);
+	} else {
+		if (decoded.sampleRate !== rate) throw new Error("无法重采样音频，请提供 16 kHz WAV");
+		samples = decoded.getChannelData(0);
+	}
+	const pcm = new Int16Array(samples.length);
+	for (let i = 0; i < samples.length; i += 1) {
+		const value = Math.max(-1, Math.min(1, samples[i]));
+		pcm[i] = value < 0 ? Math.round(value * 0x8000) : Math.round(value * 0x7fff);
+	}
+	return encodeWav(pcm, rate);
+}
+
+async function useReferenceFile(file) {
+	if (referenceBusy.value) return;
+	const looksAudio = (file.type || "").startsWith("audio/") || AUDIO_NAME_RE.test(file.name || "");
+	if (!looksAudio) {
+		clearFeedback();
+		error.value = "请选择音频文件（wav / mp3 / ogg / m4a / flac …）";
+		return;
+	}
+	if (file.size > REFERENCE_MAX_BYTES) {
+		clearFeedback();
+		error.value = "参考音频过大（上限 20 MB）";
+		return;
+	}
+	referenceBusy.value = true;
+	clearFeedback();
+	try {
+		referenceHint.value = "正在上传参考音频…";
+		const upload = await fetch(api("tts/reference"), {
+			method: "POST",
+			headers: {
+				"content-type": "application/octet-stream",
+				"x-file-name": encodeURIComponent(file.name || "reference.wav"),
+			},
+			body: file,
+			signal: controller.signal,
+		});
+		if (!upload.ok) {
+			error.value = (await upload.text()).slice(0, 240) || `参考音频上传失败（${upload.status}）`;
+			return;
+		}
+		const info = await upload.json();
+		form.referenceAudio = typeof info.path === "string" ? info.path : "";
+		// The locator is set; now transcribe through the Omni voice-input model so the text fills itself.
+		referenceHint.value = "正在用 Omni 模型转写…";
+		const wav = await decodeToPcm16Wav(file, 16000);
+		const response = await fetch(api("voice/transcribe"), {
+			method: "POST",
+			headers: { "content-type": "audio/wav" },
+			body: wav,
+			signal: controller.signal,
+		});
+		if (!response.ok) {
+			error.value = `参考音频已填入，但转写失败：${(await response.text()).slice(0, 160) || response.status}`;
+			return;
+		}
+		const data = await response.json();
+		const text = typeof data.text === "string" ? data.text.trim() : "";
+		if (text) {
+			form.referenceText = text;
+			status.value = "已填入参考音频与转写文本，点「保存设置」生效。";
+		} else {
+			status.value = "已填入参考音频，但未识别出文本——参考文本可手动填写。";
+		}
+	} catch (err) {
+		if (!controller.signal.aborted) error.value = err instanceof Error ? err.message : "参考音频处理失败";
+	} finally {
+		referenceBusy.value = false;
+		referenceHint.value = "";
+		referenceDrag.value = false;
 	}
 }
 
@@ -323,10 +468,21 @@ onBeforeUnmount(() => {
 							<option v-for="item in REFERENCE_MODES" :key="item.v" :value="item.v">{{ item.l }}</option>
 						</select>
 					</label>
-					<label class="settings-field settings-span-2">
-						<span>自定义参考音频（路径/URL，填写则覆盖上方音色/随机选择）</span>
-						<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="留空则使用上方选择的音色" />
-					</label>
+					<div
+						class="settings-field settings-span-2 reference-drop"
+						:class="{ dragging: referenceDrag }"
+						@dragover.prevent="referenceDrag = true"
+						@dragleave="referenceDrag = false"
+						@drop.prevent="onReferenceDrop"
+					>
+						<span>自定义参考音频（拖拽或点击「选择音频」上传，Omni 模型自动转写；也可填写路径/URL，覆盖上方音色/随机选择）</span>
+						<div class="reference-row">
+							<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved" placeholder="留空则使用上方选择的音色" />
+							<button type="button" class="settings-btn ghost" :disabled="busy || !saved || referenceBusy" @click="pickReferenceFile">选择音频…</button>
+						</div>
+						<input ref="referenceFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onReferenceFileChange" />
+						<p v-if="referenceBusy" class="settings-form-status">{{ referenceHint }}</p>
+					</div>
 					<label class="settings-field settings-span-2">
 						<span>参考文本（参考音频说了什么）</span>
 						<textarea v-model="form.referenceText" rows="2" :disabled="busy || !saved" placeholder="参考音频的转录文本"></textarea>
@@ -365,7 +521,33 @@ onBeforeUnmount(() => {
 			</div>
 			<p v-if="previewError" class="settings-form-status bad" role="alert">{{ previewError }}</p>
 			<audio v-if="previewUrl" ref="previewAudioEl" :src="previewUrl" controls style="width: 100%; margin-top: 8px;"></audio>
-			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色（或随机音色）；改了设置或音色请先保存。配置了上游 S3 时，参考音频会自动上传并以公网 URL 合成。</p>
+			<p class="mm-sync-note mm-sync-note-sub">试听使用已保存的配置与所选音色（或随机音色）；改了设置或音色请先保存。参考音频默认以 base64 内联发给合成服务；开启「文件存储」页的 modelUrls 开关并配置上游 S3 后，才会改为上传并以公网 URL 合成。</p>
 		</div>
 	</section>
 </template>
+
+<style scoped>
+.reference-drop {
+	border: 1px dashed transparent;
+	border-radius: 8px;
+	padding: 6px;
+	margin: -6px;
+}
+.reference-drop.dragging {
+	border-color: var(--accent);
+	background: #26262b;
+}
+.reference-row {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+}
+.reference-row input {
+	flex: 1;
+	min-width: 0;
+}
+.reference-row .settings-btn {
+	flex-shrink: 0;
+	white-space: nowrap;
+}
+</style>

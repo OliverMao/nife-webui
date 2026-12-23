@@ -65,8 +65,10 @@ import {
 	loadVoiceInputConfig,
 	normalizeVoiceInputConfig,
 	publicVoiceInputConfig,
+	resolveVoiceInputConfig,
 	saveVoiceInputConfig,
 	testVoiceInputConfig,
+	transcribeWavWithOmni,
 	type VoiceSession,
 } from "./voice/voice-input.ts";
 import {
@@ -5281,6 +5283,31 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		return send(res, result.ok ? 200 : 502, JSON.stringify(result), "application/json");
 	}
 
+	// Transcribe one uploaded WAV with the selected Omni model — the TTS settings page uses it to
+	// fill the cloning reference text after a reference file is picked. It follows the same rules as
+	// microphone sessions: inline base64 by default, an upstream S3 URL only with the modelUrls switch.
+	if (req.method === "POST" && path === "/api/voice/transcribe") {
+		let wav: Buffer;
+		try {
+			wav = await readBody(req, 20 * 1024 * 1024);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "bad audio";
+			return send(res, message === "body too large" ? 413 : 400, message);
+		}
+		if (wav.length < 44 || wav.toString("latin1", 0, 4) !== "RIFF" || wav.toString("latin1", 8, 12) !== "WAVE") {
+			return send(res, 400, "参考音频转写需要 WAV 数据");
+		}
+		try {
+			const config = await resolveVoiceInputConfig(await loadVoiceInputConfig());
+			const text = await transcribeWavWithOmni(config, wav, config.language, b);
+			return send(res, 200, JSON.stringify({ text }), "application/json");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : "transcription failed";
+			const unconfigured = /未配置|不在 models\.json|没有配置 baseUrl/.test(message);
+			return send(res, unconfigured ? 409 : 502, message);
+		}
+	}
+
 	if (req.method === "POST" && path === "/api/voice/start") {
 		let body: Record<string, unknown> = {};
 		try {
@@ -5514,6 +5541,40 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
 		} catch (error) {
 			return send(res, 400, error instanceof Error ? error.message : "could not remove voice");
+		}
+	}
+
+	// The TTS settings page drops a picked cloning reference here: it lands on a persistent local
+	// path the synthesis reads (whether it also rides to an upstream is decided at synthesis time by
+	// the modelUrls switch). The page transcribes the picked file separately via /api/voice/transcribe.
+	if (req.method === "POST" && path === "/api/tts/reference") {
+		try {
+			let bytes: Buffer;
+			try {
+				bytes = await readBody(req, 20 * 1024 * 1024);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : "bad upload";
+				return send(res, message === "body too large" ? 413 : 400, message);
+			}
+			if (!bytes.length) return send(res, 400, "empty audio");
+			const header = req.headers["x-file-name"];
+			let name = "reference.wav";
+			if (typeof header === "string" && header) {
+				try {
+					name = sanitizeFileName(decodeURIComponent(header));
+				} catch {
+					// a malformed escape is not worth a different status: sanitize the raw header
+					name = sanitizeFileName(header);
+				}
+			}
+			const extension = extname(name.split("?")[0]).toLowerCase();
+			const key = `ref-${randomBytes(6).toString("hex")}${/^\.[a-z0-9]{1,5}$/.test(extension) ? extension : ".wav"}`;
+			await mkdir(VOICE_AUDIO_DIR, { recursive: true });
+			const dest = join(VOICE_AUDIO_DIR, key);
+			await writeFile(dest, bytes);
+			return send(res, 200, JSON.stringify({ path: dest, name }), "application/json");
+		} catch (error) {
+			return send(res, 500, error instanceof Error ? error.message : "could not save reference audio");
 		}
 	}
 

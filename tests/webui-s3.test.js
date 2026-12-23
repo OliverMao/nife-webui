@@ -794,3 +794,87 @@ test("a configured upstream S3 carries images by URL in prompts and provider pay
 		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
 	}
 });
+
+test("the TTS reference upload stores the picked audio on a persistent local path", async () => {
+	const { bridge, base } = bridgeBase();
+	const response = await fetch(`${base}/api/tts/reference?t=${bridge.token}`, {
+		method: "POST",
+		headers: {
+			"content-type": "application/octet-stream",
+			"x-file-name": encodeURIComponent("我的参考.wav"),
+		},
+		body: Buffer.from("RIFF-reference-bytes"),
+	});
+	assert.equal(response.status, 200);
+	const answer = await response.json();
+	// the locator is a generated name under the persistent voice-audio dir, never the upload name
+	assert.ok(answer.path.startsWith(join(scratch, "webui", "tts-voices")), answer.path);
+	assert.match(answer.path, /ref-[0-9a-f]{12}\.wav$/);
+	assert.equal(answer.name, "我的参考.wav");
+	assert.equal(await readFile(answer.path, "utf8"), "RIFF-reference-bytes");
+	// an empty body is refused
+	const empty = await fetch(`${base}/api/tts/reference?t=${bridge.token}`, { method: "POST", body: Buffer.alloc(0) });
+	assert.equal(empty.status, 400);
+});
+
+test("voice transcription answers a picked reference file through the Omni model", async () => {
+	const { bridge, base } = bridgeBase();
+	const hits = [];
+	const mockOmni = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			hits.push({ url: req.url ?? "", body: Buffer.concat(chunks).toString("utf8") });
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ choices: [{ message: { content: " 这是参考音频的转写文本 " } }] }));
+		});
+	});
+	await new Promise((resolve) => mockOmni.listen(0, "127.0.0.1", resolve));
+	const modelsPath = join(scratch, "agent", "models.json");
+	let previous = null;
+	try {
+		previous = await readFile(modelsPath, "utf8");
+	} catch {
+		previous = null;
+	}
+	try {
+		// an omni model in the catalog is all the transcription endpoint needs
+		await writeFile(modelsPath, JSON.stringify({
+			providers: {
+				omni: {
+					baseUrl: `http://127.0.0.1:${mockOmni.address().port}`,
+					models: [{ id: "Qwen/Qwen3-Omni", input: ["text", "audio"] }],
+				},
+			},
+		}));
+		const header = Buffer.alloc(44);
+		header.write("RIFF", 0);
+		header.writeUInt32LE(36 + 64, 4);
+		header.write("WAVE", 8);
+		const wav = Buffer.concat([header, Buffer.alloc(64)]);
+		const response = await fetch(`${base}/api/voice/transcribe?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "audio/wav" },
+			body: wav,
+		});
+		assert.equal(response.status, 200, await response.clone().text());
+		const answer = await response.json();
+		assert.equal(answer.text, "这是参考音频的转写文本");
+		assert.equal(hits.length, 1);
+		assert.match(hits[0].url, /chat\/completions$/);
+		const payload = JSON.parse(hits[0].body);
+		const part = payload.messages[0].content[1];
+		assert.equal(part.type, "input_audio", "the default shape is inline base64");
+		assert.equal(part.input_audio.format, "wav");
+		assert.equal(Buffer.from(part.input_audio.data, "base64").toString("hex"), wav.toString("hex"));
+		// a non-WAV body is refused before any model call
+		const bad = await fetch(`${base}/api/voice/transcribe?t=${bridge.token}`, { method: "POST", body: Buffer.from("not-a-wav") });
+		assert.equal(bad.status, 400);
+		assert.equal(hits.length, 1, "the rejected body never reached the model");
+	} finally {
+		mockOmni.closeAllConnections?.();
+		await new Promise((resolve) => mockOmni.close(resolve));
+		if (previous === null) await rm(modelsPath, { force: true });
+		else await writeFile(modelsPath, previous);
+	}
+});
