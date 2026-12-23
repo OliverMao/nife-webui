@@ -877,3 +877,83 @@ test("voice transcription answers a picked reference file through the Omni model
 		else await writeFile(modelsPath, previous);
 	}
 });
+
+test("editing a voice replaces it in place, by JSON text or multipart audio", async () => {
+	const { bridge, base } = bridgeBase();
+	const s3Hits = [];
+	const mockS3 = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			s3Hits.push({ method: req.method, url: req.url ?? "", body: Buffer.concat(chunks) });
+			res.writeHead(req.method === "PUT" ? 200 : 204);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
+	const mockS3Base = `http://127.0.0.1:${mockS3.address().port}`;
+	let voiceId = "";
+	try {
+		// upstream configured: voice audio rides to it as a URL
+		assert.equal((await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
+		})).status, 200);
+		const added = await fetch(`${base}/api/tts/voices?t=${bridge.token}`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/octet-stream",
+				"x-file-name": encodeURIComponent("编辑测试.wav"),
+				"x-voice-name": encodeURIComponent("编辑测试"),
+				"x-ref-text": encodeURIComponent("第一版文本"),
+			},
+			body: Buffer.from("RIFF-first"),
+		});
+		assert.equal(added.status, 200);
+		let list = await added.json();
+		const voice = list.voices.find((v) => v.name === "编辑测试");
+		assert.ok(voice, "the voice is registered");
+		voiceId = voice.id;
+		const firstUrl = voice.refAudio;
+		// JSON edit: same id, new name/text, the stored locator is kept
+		const edited = await fetch(`${base}/api/tts/voices?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ id: voiceId, name: "改名后", refAudio: firstUrl, refText: "第二版文本" }),
+		});
+		assert.equal(edited.status, 200);
+		list = await edited.json();
+		const renamed = list.voices.find((v) => v.id === voiceId);
+		assert.ok(renamed, "the edit replaces in place (same id)");
+		assert.equal(renamed.name, "改名后");
+		assert.equal(renamed.refText, "第二版文本");
+		assert.equal(renamed.refAudio, firstUrl);
+		assert.equal(list.voices.filter((v) => v.id === voiceId).length, 1, "no duplicate voice was added");
+		// multipart edit: x-voice-id swaps the audio, name/text carried along
+		const swapped = await fetch(`${base}/api/tts/voices?t=${bridge.token}`, {
+			method: "POST",
+			headers: {
+				"content-type": "application/octet-stream",
+				"x-file-name": encodeURIComponent("新音频.wav"),
+				"x-voice-name": encodeURIComponent("改名后"),
+				"x-ref-text": encodeURIComponent("第三版文本"),
+				"x-voice-id": encodeURIComponent(voiceId),
+			},
+			body: Buffer.from("RIFF-second"),
+		});
+		assert.equal(swapped.status, 200);
+		list = await swapped.json();
+		const final = list.voices.find((v) => v.id === voiceId);
+		assert.ok(final, "the swap keeps the same voice slot");
+		assert.equal(final.refText, "第三版文本");
+		assert.notEqual(final.refAudio, firstUrl, "the audio locator changed");
+		assert.equal(s3Hits.filter((h) => h.body.toString() === "RIFF-second").length, 1, "the new bytes rode to the upstream");
+	} finally {
+		mockS3.closeAllConnections?.();
+		await new Promise((resolve) => mockS3.close(resolve));
+		if (voiceId) {
+			await fetch(`${base}/api/tts/voices?id=${encodeURIComponent(voiceId)}&t=${bridge.token}`, { method: "DELETE" });
+		}
+		await s3ConfigPost(base, bridge.token, { upstream: null });
+	}
+});

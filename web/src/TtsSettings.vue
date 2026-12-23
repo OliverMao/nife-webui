@@ -2,12 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { api } from "./bridge.js";
 
-// Text-to-speech settings, the voice library picker, and a play preview — the voice counterpart of
+// Text-to-speech settings, the voice library, and a play preview — the voice counterpart of
 // ImageSettings. The endpoint / API key live in the tts section of models.json and arrive through
-// the 同步 page (like imageGen); this form edits the synthesis settings and the cloning reference.
-// Voices are a curated library (its own `ttsVoices` section): pick one, or leave it on the default.
-// An explicit referenceAudio in the form overrides the picked voice; otherwise the active/default
-// voice supplies the reference and synthesis composes the rest automatically.
+// the 同步 page (like imageGen); this form edits the synthesis settings.
+//
+// The voice list is the single place voices are managed: click a row to select it, edit/delete
+// inline, and 添加音色 turns a picked audio file into a named library voice (the Omni voice-input
+// model transcribes it so the reference text fills itself). There is deliberately no second
+// "custom reference" path — one audio file means one library voice.
 const FORMATS = ["wav", "mp3", "flac", "opus", "aac"];
 const REFERENCE_MODES = [
 	{ v: "auto", l: "auto（自动）" },
@@ -18,6 +20,8 @@ const REFERENCE_MODES = [
 ];
 const SAMPLE_TEXT = "文章本天成，妙手偶得之。[pause] 粹然无疵瑕，[pause] 岂复须人为？";
 const RANDOM_VOICE = "__random__";
+const AUDIO_MAX_BYTES = 20 * 1024 * 1024;
+const AUDIO_NAME_RE = /\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|webm)$/i;
 
 const saved = ref(null); // the public tts config the server reports
 const form = reactive({
@@ -28,6 +32,8 @@ const form = reactive({
 	maxNewTokens: 2048,
 	stream: false,
 	referenceMode: "auto",
+	// the stored cloning reference: no UI edits it any more (the voice library owns that), but the
+	// values round-trip through save so a config set by sync/models.json keeps working
 	referenceAudio: "",
 	referenceText: "",
 });
@@ -44,7 +50,6 @@ const controller = new AbortController();
 let previewObjectUrl = "";
 
 // The voice library: which voice is active ("" = follow default) and the resolved one in use.
-// The dropdown also carries a random sentinel: no voice/reference is sent, so the server picks one.
 const voices = reactive({ active: "", random: false, defaultId: "", resolvedId: "", voices: [] });
 const voicesBusy = ref(false);
 const activeVoice = ref("");
@@ -71,7 +76,7 @@ const resolvedVoiceName = computed(() => voices.voices.find((voice) => voice.id 
 const currentVoiceLabel = computed(() => (voices.random ? "随机音色（不指定）" : resolvedVoiceName.value || "无"));
 
 function allowLeave() {
-	if (busy.value || playing.value || referenceBusy.value) return false;
+	if (busy.value || playing.value || voiceBusy.value || voiceSaving.value) return false;
 	return !dirty.value || window.confirm("放弃尚未保存的文字转语音设置？");
 }
 defineExpose({ allowLeave });
@@ -130,7 +135,7 @@ async function loadVoices() {
 		const response = await fetch(api("tts/voices"), { signal: controller.signal });
 		if (response.ok) applyVoices(await response.json());
 	} catch {
-		// the picker is supplementary: a failed load must not break the settings page
+		// the list is supplementary: a failed load must not break the settings page
 	} finally {
 		voicesBusy.value = false;
 	}
@@ -146,6 +151,12 @@ async function loadModels() {
 	} catch {
 		// the model list is supplementary: a failed load leaves the dropdown on the saved model
 	}
+}
+
+function chooseVoice(value) {
+	if (voicesBusy.value) return;
+	activeVoice.value = value;
+	void selectVoice();
 }
 
 async function selectVoice() {
@@ -165,14 +176,16 @@ async function selectVoice() {
 	}
 }
 
-// Voice library management: add (pick an audio file, transcribe it through the Omni voice-input
-// model, confirm name + reference text, then one multipart add — the bridge stores the audio and,
-// with an upstream configured, hands synthesis its public URL) and remove.
+/* ------------------------------------------------------------------ voice library management */
+
+// One form serves add and edit: { mode, id, name, refText, file, isDefault }. Adding picks an
+// audio file, transcribes it through the Omni voice-input model, then confirms name + reference
+// text; editing changes the name/text and may swap the audio (same file, no re-transcribe).
 const voiceFileInput = ref(null);
-const voiceBusy = ref(false);
-const voiceSaving = ref(false);
-const voiceAdd = ref(null); // { name, refText } confirm form, null when not adding
-const voicePendingFile = ref(null);
+const editAudioInput = ref(null);
+const voiceBusy = ref(false); // transcription in flight
+const voiceSaving = ref(false); // confirm in flight
+const voiceForm = ref(null);
 
 function pickVoiceFile() {
 	if (voicesBusy.value || voiceBusy.value || voiceSaving.value) return;
@@ -185,22 +198,43 @@ function onVoiceFileChange(event) {
 	if (file) void prepareVoice(file);
 }
 
+function pickEditAudio() {
+	if (voiceSaving.value) return;
+	editAudioInput.value?.click();
+}
+
+function onEditAudioChange(event) {
+	const file = event.target.files?.[0];
+	event.target.value = "";
+	if (!file || !voiceForm.value) return;
+	const looksAudio = (file.type || "").startsWith("audio/") || AUDIO_NAME_RE.test(file.name || "");
+	if (!looksAudio) {
+		error.value = "请选择音频文件（wav / mp3 / ogg / m4a / flac …）";
+		return;
+	}
+	if (file.size > AUDIO_MAX_BYTES) {
+		error.value = "音频过大（上限 20 MB）";
+		return;
+	}
+	error.value = "";
+	voiceForm.value.file = file;
+}
+
 async function prepareVoice(file) {
 	const looksAudio = (file.type || "").startsWith("audio/") || AUDIO_NAME_RE.test(file.name || "");
 	if (!looksAudio) {
 		error.value = "请选择音频文件（wav / mp3 / ogg / m4a / flac …）";
 		return;
 	}
-	if (file.size > REFERENCE_MAX_BYTES) {
+	if (file.size > AUDIO_MAX_BYTES) {
 		error.value = "音频过大（上限 20 MB）";
 		return;
 	}
 	voiceBusy.value = true;
-	voiceAdd.value = null;
-	voicePendingFile.value = null;
+	voiceForm.value = null;
 	error.value = "";
 	try {
-		// transcribe first so the confirm form opens with the reference text already filled
+		// transcribe first so the form opens with the reference text already filled
 		const wav = await decodeToPcm16Wav(file, 16000);
 		const response = await fetch(api("voice/transcribe"), {
 			method: "POST",
@@ -215,10 +249,13 @@ async function prepareVoice(file) {
 		} else {
 			error.value = `自动转写失败（${response.status}），参考文本可手动填写。`;
 		}
-		voicePendingFile.value = file;
-		voiceAdd.value = {
+		voiceForm.value = {
+			mode: "add",
+			id: "",
 			name: (file.name || "voice").replace(/\.[^.]+$/, ""),
 			refText,
+			file,
+			isDefault: false,
 		};
 	} catch (err) {
 		if (!controller.signal.aborted) error.value = err instanceof Error ? err.message : "参考音频处理失败";
@@ -227,47 +264,78 @@ async function prepareVoice(file) {
 	}
 }
 
-async function confirmAddVoice() {
-	const file = voicePendingFile.value;
-	const info = voiceAdd.value;
-	if (!file || !info || voiceSaving.value) return;
-	const name = info.name.trim();
+function startEdit(voice) {
+	if (voicesBusy.value || voiceBusy.value || voiceSaving.value || !voice?.id) return;
+	clearFeedback();
+	voiceForm.value = {
+		mode: "edit",
+		id: voice.id,
+		name: voice.name,
+		refText: voice.refText ?? "",
+		file: null,
+		isDefault: voice.isDefault === true,
+	};
+}
+
+function cancelVoice() {
+	voiceForm.value = null;
+}
+
+async function confirmVoice() {
+	const state = voiceForm.value;
+	if (!state || voiceSaving.value) return;
+	const name = state.name.trim();
 	if (!name) {
 		error.value = "请填写音色名称";
+		return;
+	}
+	if (state.mode === "add" && !state.file) {
+		error.value = "请选择音频文件";
 		return;
 	}
 	voiceSaving.value = true;
 	error.value = "";
 	try {
-		const response = await fetch(api("tts/voices"), {
-			method: "POST",
-			headers: {
+		let response;
+		if (state.mode === "add" || state.file) {
+			// multipart carries the audio bytes; x-voice-id makes an edit replace that voice
+			const headers = {
 				"content-type": "application/octet-stream",
-				"x-file-name": encodeURIComponent(file.name || "voice.wav"),
+				"x-file-name": encodeURIComponent(state.file.name || "voice.wav"),
 				"x-voice-name": encodeURIComponent(name),
-				"x-ref-text": encodeURIComponent(info.refText.trim()),
-			},
-			body: file,
-			signal: controller.signal,
-		});
+				"x-ref-text": encodeURIComponent(state.refText.trim()),
+			};
+			if (state.mode === "edit") headers["x-voice-id"] = encodeURIComponent(state.id);
+			if (state.isDefault) headers["x-voice-default"] = "1";
+			response = await fetch(api("tts/voices"), { method: "POST", headers, body: state.file, signal: controller.signal });
+		} else {
+			// name/text only: JSON replace, keeping the stored locator
+			const existing = voices.voices.find((voice) => voice.id === state.id);
+			response = await fetch(api("tts/voices"), {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					id: state.id,
+					name,
+					refAudio: existing?.refAudio ?? "",
+					refText: state.refText.trim(),
+					isDefault: state.isDefault,
+				}),
+				signal: controller.signal,
+			});
+		}
 		if (!response.ok) {
-			error.value = (await response.text()).slice(0, 240) || `添加音色失败（${response.status}）`;
+			error.value = (await response.text()).slice(0, 240) || `保存音色失败（${response.status}）`;
 			return;
 		}
 		applyVoices(await response.json());
-		voiceAdd.value = null;
-		voicePendingFile.value = null;
-		status.value = `已添加音色「${name}」。`;
+		voiceForm.value = null;
+		status.value = state.mode === "add" ? `已添加音色「${name}」。` : `已更新音色「${name}」。`;
 	} catch (err) {
-		if (!controller.signal.aborted) error.value = err instanceof Error ? err.message : "添加音色失败";
+		if (!controller.signal.aborted) error.value = err instanceof Error ? err.message : "保存音色失败";
 	} finally {
 		voiceSaving.value = false;
 	}
-}
-
-function cancelAddVoice() {
-	voiceAdd.value = null;
-	voicePendingFile.value = null;
 }
 
 async function removeVoice(voice) {
@@ -282,6 +350,7 @@ async function removeVoice(voice) {
 		});
 		if (response.ok) {
 			applyVoices(await response.json());
+			if (voiceForm.value?.id === voice.id) voiceForm.value = null;
 			status.value = `已删除音色「${voice.name}」。`;
 		} else {
 			error.value = (await response.text()).slice(0, 160) || "删除音色失败";
@@ -291,37 +360,6 @@ async function removeVoice(voice) {
 	} finally {
 		voicesBusy.value = false;
 	}
-}
-
-// The cloning reference file picker: a picked/dropped audio file is uploaded to the bridge (a
-// persistent local path becomes the locator) and transcribed through the Omni voice-input model,
-// which fills the reference text. The path/URL field itself stays editable for manual entries.
-const referenceFileInput = ref(null);
-const referenceBusy = ref(false);
-const referenceHint = ref("");
-const referenceDrag = ref(false);
-// the flow in flight: its own controller backs the cancel button and the hard timeout
-const referenceAbort = ref(null);
-const REFERENCE_MAX_BYTES = 20 * 1024 * 1024;
-const REFERENCE_TIMEOUT_MS = 150_000;
-const AUDIO_NAME_RE = /\.(wav|mp3|ogg|oga|opus|m4a|aac|flac|webm)$/i;
-
-function pickReferenceFile() {
-	if (referenceBusy.value || busy.value || !saved.value) return;
-	referenceFileInput.value?.click();
-}
-
-function onReferenceFileChange(event) {
-	const file = event.target.files?.[0];
-	// reset first so picking the same file again still fires change
-	event.target.value = "";
-	if (file) void useReferenceFile(file);
-}
-
-function onReferenceDrop(event) {
-	referenceDrag.value = false;
-	const file = [...(event.dataTransfer?.files ?? [])][0];
-	if (file) void useReferenceFile(file);
 }
 
 /** Minimal 44-byte WAV header + PCM16 payload — the shape /api/voice/transcribe expects. */
@@ -377,81 +415,6 @@ async function decodeToPcm16Wav(file, rate) {
 		pcm[i] = value < 0 ? Math.round(value * 0x8000) : Math.round(value * 0x7fff);
 	}
 	return encodeWav(pcm, rate);
-}
-
-async function useReferenceFile(file) {
-	if (referenceBusy.value) return;
-	const looksAudio = (file.type || "").startsWith("audio/") || AUDIO_NAME_RE.test(file.name || "");
-	if (!looksAudio) {
-		clearFeedback();
-		error.value = "请选择音频文件（wav / mp3 / ogg / m4a / flac …）";
-		return;
-	}
-	if (file.size > REFERENCE_MAX_BYTES) {
-		clearFeedback();
-		error.value = "参考音频过大（上限 20 MB）";
-		return;
-	}
-	referenceBusy.value = true;
-	clearFeedback();
-	const abort = new AbortController();
-	referenceAbort.value = abort;
-	// an omni gateway can hang for a long time; never wait forever, and let the user cancel
-	const signal = AbortSignal.any([controller.signal, abort.signal, AbortSignal.timeout(REFERENCE_TIMEOUT_MS)]);
-	try {
-		referenceHint.value = "正在上传参考音频…";
-		const upload = await fetch(api("tts/reference"), {
-			method: "POST",
-			headers: {
-				"content-type": "application/octet-stream",
-				"x-file-name": encodeURIComponent(file.name || "reference.wav"),
-			},
-			body: file,
-			signal,
-		});
-		if (!upload.ok) {
-			error.value = (await upload.text()).slice(0, 240) || `参考音频上传失败（${upload.status}）`;
-			return;
-		}
-		const info = await upload.json();
-		form.referenceAudio = typeof info.path === "string" ? info.path : "";
-		// The locator is set; now transcribe through the Omni voice-input model so the text fills itself.
-		referenceHint.value = "正在用 Omni 模型转写…";
-		const wav = await decodeToPcm16Wav(file, 16000);
-		const response = await fetch(api("voice/transcribe"), {
-			method: "POST",
-			headers: { "content-type": "audio/wav" },
-			body: wav,
-			signal,
-		});
-		if (!response.ok) {
-			error.value = `参考音频已填入，但转写失败：${(await response.text()).slice(0, 160) || response.status}`;
-			return;
-		}
-		const data = await response.json();
-		const text = typeof data.text === "string" ? data.text.trim() : "";
-		if (text) {
-			form.referenceText = text;
-			status.value = "已填入参考音频与转写文本，请核对后点「保存设置」生效。";
-		} else {
-			status.value = "已填入参考音频，但未识别出文本——参考文本可手动填写。";
-		}
-	} catch (err) {
-		if (controller.signal.aborted) {
-			// the settings dialog is closing; say nothing
-		} else if (abort.signal.aborted) {
-			status.value = "已取消转写；参考音频路径已填入，转写文本可手动填写。";
-		} else if (signal.reason?.name === "TimeoutError") {
-			error.value = `转写超时（超过 ${Math.round(REFERENCE_TIMEOUT_MS / 1000)} 秒）：参考音频已填入，可点「重新载入」后重试或更换转写模型。`;
-		} else {
-			error.value = err instanceof Error ? err.message : "参考音频处理失败";
-		}
-	} finally {
-		referenceBusy.value = false;
-		referenceHint.value = "";
-		referenceDrag.value = false;
-		referenceAbort.value = null;
-	}
 }
 
 async function save() {
@@ -586,47 +549,54 @@ onBeforeUnmount(() => {
 			<p class="mm-sync-note mm-sync-note-sub">Drama 3 约 21.5 帧/秒：500 约 23 秒，2048 约 95 秒；超长文本请同时开启 stream，让服务端分段流式生成。</p>
 
 			<div class="settings-section-head"><h2>音色</h2></div>
-			<div class="settings-form-grid">
-				<label class="settings-field settings-span-2">
-					<span>音色</span>
-					<select v-model="activeVoice" :disabled="voicesBusy" @change="selectVoice">
-						<option :value="RANDOM_VOICE">随机音色（不指定，由服务端随机选择）</option>
-						<option value="">跟随默认音色{{ defaultVoiceName ? `（${defaultVoiceName}）` : "" }}</option>
-						<option v-for="item in voices.voices" :key="item.id" :value="item.id">{{ item.name }}{{ item.isDefault ? "（默认）" : "" }}</option>
-					</select>
-				</label>
-			</div>
-			<div v-if="voices.voices.length" class="voice-manage">
-				<div v-for="item in voices.voices" :key="item.id" class="voice-manage-row">
-					<span class="voice-manage-name">{{ item.name }}<template v-if="item.isDefault">（默认）</template></span>
-					<button type="button" class="settings-btn ghost" :disabled="voicesBusy" @click="removeVoice(item)">删除</button>
+			<div class="voice-list">
+				<button type="button" class="voice-row" :class="{ selected: voices.random }" :disabled="voicesBusy" @click="chooseVoice(RANDOM_VOICE)">
+					<span class="voice-row-name">随机音色（不指定，由服务端随机选择）</span>
+				</button>
+				<button type="button" class="voice-row" :class="{ selected: !voices.random && !activeVoice }" :disabled="voicesBusy" @click="chooseVoice('')">
+					<span class="voice-row-name">跟随默认音色{{ defaultVoiceName ? `（${defaultVoiceName}）` : "" }}</span>
+				</button>
+				<div
+					v-for="item in voices.voices"
+					:key="item.id"
+					class="voice-row voice-row-item"
+					:class="{ selected: !voices.random && activeVoice === item.id }"
+					@click="chooseVoice(item.id)"
+				>
+					<span class="voice-row-name">{{ item.name }}<template v-if="item.isDefault">（默认）</template></span>
+					<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="startEdit(item)">编辑</button>
+					<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="removeVoice(item)">删除</button>
 				</div>
 			</div>
 			<p v-if="!voices.voices.length" class="settings-form-status">音色库为空：可以保持随机音色（不指定），或先添加音色再选择。</p>
 			<div class="settings-form-actions">
-				<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving" @click="pickVoiceFile">{{ voiceBusy ? "转写中…" : "添加音色…" }}</button>
+				<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click="pickVoiceFile">{{ voiceBusy ? "转写中…" : "添加音色…" }}</button>
 			</div>
 			<input ref="voiceFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onVoiceFileChange" />
-			<div v-if="voiceAdd" class="voice-add">
+			<div v-if="voiceForm" class="voice-add">
 				<div class="settings-form-grid">
 					<label class="settings-field">
 						<span>音色名称</span>
-						<input v-model="voiceAdd.name" type="text" spellcheck="false" autocomplete="off" :disabled="voiceSaving" placeholder="如：旁白 / 客服女声" />
+						<input v-model="voiceForm.name" type="text" spellcheck="false" autocomplete="off" :disabled="voiceSaving" placeholder="如：旁白 / 客服女声" />
 					</label>
 					<label class="settings-field settings-span-2">
 						<span>参考文本（参考音频说了什么，留空则不发送）</span>
-						<textarea v-model="voiceAdd.refText" rows="2" :disabled="voiceSaving" placeholder="Omni 模型已自动转写，可修改"></textarea>
+						<textarea v-model="voiceForm.refText" rows="2" :disabled="voiceSaving" placeholder="Omni 模型已自动转写，可修改"></textarea>
 					</label>
 				</div>
+				<p v-if="voiceForm.file" class="settings-form-status voice-file-note">音频：{{ voiceForm.file.name }}</p>
 				<div class="settings-form-actions">
-					<button type="button" class="settings-btn primary" :disabled="voiceSaving" @click="confirmAddVoice">{{ voiceSaving ? "添加中…" : "确认添加" }}</button>
-					<button type="button" class="settings-btn ghost" :disabled="voiceSaving" @click="cancelAddVoice">取消</button>
+					<button v-if="voiceForm.mode === 'add'" type="button" class="settings-btn ghost" :disabled="voiceSaving || voiceBusy" @click="pickVoiceFile">重新选择音频…</button>
+					<button v-else type="button" class="settings-btn ghost" :disabled="voiceSaving" @click="pickEditAudio">替换音频…</button>
+					<button type="button" class="settings-btn primary" :disabled="voiceSaving" @click="confirmVoice">{{ voiceSaving ? "保存中…" : (voiceForm.mode === "add" ? "确认添加" : "确认修改") }}</button>
+					<button type="button" class="settings-btn ghost" :disabled="voiceSaving" @click="cancelVoice">取消</button>
 				</div>
 			</div>
-			<p class="settings-form-status">当前使用：{{ currentVoiceLabel }}<template v-if="form.referenceAudio.trim()">（已填写自定义参考音频，将以它为准）</template></p>
+			<input ref="editAudioInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onEditAudioChange" />
+			<p class="settings-form-status">当前使用：{{ currentVoiceLabel }}<template v-if="form.referenceAudio.trim()">（配置里有自定义参考音频，将以它为准——可在 models.json 的 tts 节清空）</template></p>
 
 			<details class="settings-advanced">
-				<summary>高级声音克隆（可选）</summary>
+				<summary>高级（可选）</summary>
 				<div class="settings-form-grid">
 					<label class="settings-field">
 						<span>说话人 voice（随机音色时省略）</span>
@@ -637,29 +607,6 @@ onBeforeUnmount(() => {
 						<select v-model="form.referenceMode" :disabled="busy || !saved">
 							<option v-for="item in REFERENCE_MODES" :key="item.v" :value="item.v">{{ item.l }}</option>
 						</select>
-					</label>
-					<div
-						class="settings-field settings-span-2 reference-drop"
-						:class="{ dragging: referenceDrag }"
-						@dragover.prevent="referenceDrag = true"
-						@dragleave="referenceDrag = false"
-						@drop.prevent="onReferenceDrop"
-					>
-						<span>自定义参考音频（拖拽或点击「选择音频」上传，Omni 模型自动转写；也可填写路径/URL，覆盖上方音色/随机选择）</span>
-						<div class="reference-row">
-							<input v-model="form.referenceAudio" type="text" spellcheck="false" autocomplete="off" :disabled="busy || !saved || referenceBusy" placeholder="留空则使用上方选择的音色" />
-							<button v-if="!referenceBusy" type="button" class="settings-btn ghost" :disabled="busy || !saved" @click="pickReferenceFile">选择音频…</button>
-							<span v-else class="reference-busy" role="status">
-								<span class="reference-spinner" aria-hidden="true"></span>
-								{{ referenceHint }}
-								<button type="button" class="settings-btn ghost" @click="referenceAbort?.abort()">取消</button>
-							</span>
-						</div>
-						<input ref="referenceFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden @change="onReferenceFileChange" />
-					</div>
-					<label class="settings-field settings-span-2">
-						<span>参考文本（参考音频说了什么）</span>
-						<textarea v-model="form.referenceText" rows="2" :disabled="busy || !saved" placeholder="参考音频的转录文本"></textarea>
 					</label>
 				</div>
 			</details>
@@ -701,80 +648,53 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.reference-drop {
-	border: 1px dashed transparent;
-	border-radius: 8px;
-	padding: 6px;
-	margin: -6px;
-}
-.reference-drop.dragging {
-	border-color: var(--accent);
-	background: #26262b;
-}
-.reference-row {
-	display: flex;
-	gap: 8px;
-	align-items: center;
-}
-.reference-row input {
-	flex: 1;
-	min-width: 0;
-}
-.reference-row .settings-btn {
-	flex-shrink: 0;
-	white-space: nowrap;
-}
-.reference-busy {
-	display: inline-flex;
-	align-items: center;
-	gap: 8px;
-	flex-shrink: 0;
-	white-space: nowrap;
-	color: var(--muted);
-	font-size: 11.5px;
-}
-.reference-spinner {
-	width: 14px;
-	height: 14px;
-	border: 2px solid var(--muted);
-	border-top-color: transparent;
-	border-radius: 50%;
-	animation: reference-spin 0.8s linear infinite;
-}
-@keyframes reference-spin {
-	to {
-		transform: rotate(360deg);
-	}
-}
-@media (prefers-reduced-motion: reduce) {
-	.reference-spinner {
-		animation: none;
-	}
-}
-.voice-manage {
+.voice-list {
 	display: flex;
 	flex-direction: column;
-	gap: 6px;
-	margin-top: 4px;
+	gap: 4px;
 }
-.voice-manage-row {
+.voice-row {
 	display: flex;
 	align-items: center;
-	justify-content: space-between;
 	gap: 8px;
+	width: 100%;
+	padding: 7px 10px;
+	border: 1px solid transparent;
+	border-radius: 8px;
+	background: transparent;
+	color: var(--text);
+	font-size: 12.5px;
+	text-align: left;
+	cursor: pointer;
 }
-.voice-manage-name {
+.voice-row:disabled {
+	cursor: default;
+	opacity: 0.6;
+}
+.voice-row:hover:not(:disabled) {
+	background: var(--hover);
+}
+.voice-row.selected {
+	border-color: var(--accent);
+	background: var(--active);
+}
+.voice-row-name {
+	flex: 1;
 	min-width: 0;
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
-	font-size: 12px;
-	color: var(--text);
+}
+.voice-row .settings-btn {
+	flex-shrink: 0;
 }
 .voice-add {
 	margin-top: 8px;
 	padding: 10px;
 	border: 1px solid var(--line);
 	border-radius: 8px;
+}
+.voice-file-note {
+	margin-top: 0;
 }
 </style>

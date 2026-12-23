@@ -5482,14 +5482,16 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				const body = await readJson(req, 32 * 1024);
 				const refAudio = typeof body.refAudio === "string" ? body.refAudio.trim() : "";
 				if (!refAudio) return send(res, 400, "refAudio is required");
+				// an existing id replaces that voice in place — the settings page edits by id
+				const targetId = typeof body.id === "string" && body.id.trim() ? body.id.trim() : voiceId;
 				updated = await addTtsVoice({
-					id: voiceId,
+					id: targetId,
 					name: typeof body.name === "string" ? body.name : "",
 					refAudio,
 					refText: typeof body.refText === "string" ? body.refText : "",
 					isDefault: body.isDefault === true || body.isDefault === "1",
 				});
-				if (body.active === true || body.active === "1") updated = await setActiveVoice(voiceId);
+				if (body.active === true || body.active === "1") updated = await setActiveVoice(targetId);
 			} else {
 				let bytes: Buffer;
 				try {
@@ -5501,14 +5503,16 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				if (!bytes.length) return send(res, 400, "empty audio");
 				const filename = header("x-file-name") || "voice.wav";
 				const refAudio = await uploadVoiceAudio(b, bytes, filename);
+				// x-voice-id replaces that voice's audio in place (the edit form's 替换音频)
+				const targetId = header("x-voice-id") || voiceId;
 				updated = await addTtsVoice({
-					id: voiceId,
+					id: targetId,
 					name: header("x-voice-name") || sanitizeFileName(filename),
 					refAudio,
 					refText: header("x-ref-text"),
 					isDefault: flag("x-voice-default"),
 				});
-				if (flag("x-voice-active")) updated = await setActiveVoice(voiceId);
+				if (flag("x-voice-active")) updated = await setActiveVoice(targetId);
 			}
 			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
 		} catch (error) {

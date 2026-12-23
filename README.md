@@ -213,15 +213,15 @@ speakers); event tags (`[sighs]`, `[laughs]`, …) are also plain `input` text a
 bridge unchanged.
 
 **Settings UI**: the 设置 → **文字转语音** tab is the voice counterpart of **图像生成** — it edits
-voice / model / format / speed and the voice-cloning reference (saved into the `tts` section of
-models.json; the endpoint and key still arrive via the **同步** page). The 自定义参考音频 field takes
-a dragged or picked audio file (选择音频…): the bytes upload to `POST /api/tts/reference`, which
-stores them on a persistent local path (`~/.nife/webui/tts-voices`, generated key) and answers with
-the locator; the page then decodes/resamples the file to 16 kHz WAV and transcribes it through
-`POST /api/voice/transcribe` (the same Omni voice-input model), filling 参考文本 automatically —
-the field shows a spinner with the current phase, a 取消 button, and a 150 s timeout, and the
-answer carries a warning when the model never declared audio input. Typing a path/URL by hand
-still works. Below the form, the
+voice / model / format / speed (saved into the `tts` section of models.json; the endpoint and key
+still arrive via the **同步** page). The **音色** list is the single place voices are managed:
+click a row to select it (随机音色 / 跟随默认 / any library voice) and each row carries inline
+编辑 / 删除. **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
+transcribes it through `POST /api/voice/transcribe` (the same Omni voice-input model) so the
+reference text fills itself; confirming name + text runs one multipart add that stores the audio
+(a public URL when an upstream is configured). 编辑 changes the name/text and can swap the audio —
+`x-voice-id` (multipart) or `id` (JSON) replaces the voice in place. There is deliberately no
+second "custom reference" path: one audio file means one library voice. Below the form, the
 **试听播放** section takes any text, synthesizes it through `POST /api/tts` and plays the clip
 directly in the browser, so the configured voice can be heard without leaving the settings. The
 preview uses the saved settings — save first after changing them.
@@ -229,7 +229,7 @@ preview uses the saved settings — save first after changing them.
 **Voice library (音色列表)**: TTS keeps a curated list of cloning voices in the `ttsVoices` section
 of models.json (`extensions/voice/voices.ts`) — each voice is a name, a reference locator
 (`refAudio`, an http(s) URL or a local path) and its transcript (`refText`), and one is the default.
-The settings tab's 音色 dropdown picks the active voice, or **随机音色（不指定）** for a random
+The settings tab's 音色 list picks the active voice, or **随机音色（不指定）** for a random
 speaker: synthesis then omits `voice` plus `ref_audio`/`ref_text`/`reference` so the TTS server
 (Drama 3 without a reference) picks a fresh voice itself. Otherwise synthesis resolves the reference
 as *explicit `referenceAudio` in the tts config → the active voice → the default voice → no
@@ -240,11 +240,13 @@ API (the bridge is authenticated like every `/api` route):
 
 ```
 GET    /api/tts/voices            list (active / random / defaultId / resolvedId / voices)
-POST   /api/tts/voices            add — multipart/octet-stream uploads the audio (to the S3 upstream
-                                  when one is configured, else a persistent local path under
-                                  ~/.nife/webui/tts-voices); JSON {name,refAudio,refText,isDefault}
-                                  registers an existing locator. Headers x-file-name / x-voice-name /
-                                  x-ref-text / x-voice-default / x-voice-active for the upload form.
+POST   /api/tts/voices            add/edit — multipart/octet-stream uploads the audio (to the S3
+                                  upstream when one is configured, else a persistent local path
+                                  under ~/.nife/webui/tts-voices); JSON {name,refAudio,refText,
+                                  isDefault} registers an existing locator. Headers x-file-name /
+                                  x-voice-name / x-ref-text / x-voice-default / x-voice-active for
+                                  the upload form. An existing id (JSON `id` or the `x-voice-id`
+                                  header) replaces that voice in place instead of adding one.
 POST   /api/tts/voices/select     {active?, random?, default?} — pick the voice / random mode / default ("" = follow default)
 DELETE /api/tts/voices?id=<id>    remove a voice
 ```
