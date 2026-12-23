@@ -218,9 +218,10 @@ model / format / speed / max_new_tokens / stream (saved into the `tts` section o
 endpoint and key still arrive via the **同步** page). The speaker is deliberately not a settings
 field: the Agent picks it per request with the `tts` tool's `voice` parameter, and the stored
 `voice` / `referenceMode` / `referenceAudio` values simply round-trip as fallbacks. The **音色** list is the single place voices are managed:
-click a row to select it (随机音色 / 跟随默认 / any library voice) and each row carries inline
-编辑 / 删除 — the voice marked（默认）is the stable anchor: it shows no buttons at all (add a new
-voice instead). **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
+click a row to select it (随机音色 or any library voice — a radio dot marks the selection; while
+no voice is explicitly picked, the（默认）voice lights up as the one synthesis uses) and each row
+carries inline 编辑 / 删除 — the voice marked（默认）is the stable anchor: it shows no buttons at
+all (add a new voice instead). **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
 transcribes it through `POST /api/voice/transcribe` (the same Omni voice-input model) so the
 reference text fills itself; confirming name + text runs one multipart add that stores the audio
 (a public URL when an upstream is configured). 编辑 changes the name/text and can swap the audio —

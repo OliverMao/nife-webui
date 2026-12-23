@@ -68,9 +68,15 @@ const modelOptions = computed(() => {
 	if (current && !list.includes(current)) list.unshift(current);
 	return list;
 });
-const defaultVoiceName = computed(() => voices.voices.find((voice) => voice.id === voices.defaultId)?.name ?? "");
 const resolvedVoiceName = computed(() => voices.voices.find((voice) => voice.id === voices.resolvedId)?.name ?? "");
 const currentVoiceLabel = computed(() => (voices.random ? "随机音色（不指定）" : resolvedVoiceName.value || "无"));
+
+// A voice row is selected when it is the active one; while no voice is explicitly picked
+// (active "" = follow default) the default voice lights up, since that is the voice synthesis uses.
+function isVoiceSelected(voice) {
+	if (voices.random) return false;
+	return activeVoice.value === voice.id || (activeVoice.value === "" && voice.isDefault === true);
+}
 
 function allowLeave() {
 	if (busy.value || playing.value || voiceBusy.value || voiceSaving.value) return false;
@@ -549,18 +555,17 @@ onBeforeUnmount(() => {
 			<div class="settings-section-head"><h2>音色</h2></div>
 			<div class="voice-list">
 				<button type="button" class="voice-row" :class="{ selected: voices.random }" :disabled="voicesBusy" @click="chooseVoice(RANDOM_VOICE)">
+					<span class="voice-dot" :class="{ on: voices.random }"></span>
 					<span class="voice-row-name">随机音色（不指定，由服务端随机选择）</span>
-				</button>
-				<button type="button" class="voice-row" :class="{ selected: !voices.random && !activeVoice }" :disabled="voicesBusy" @click="chooseVoice('')">
-					<span class="voice-row-name">跟随默认音色{{ defaultVoiceName ? `（${defaultVoiceName}）` : "" }}</span>
 				</button>
 				<div
 					v-for="item in voices.voices"
 					:key="item.id"
 					class="voice-row voice-row-item"
-					:class="{ selected: !voices.random && activeVoice === item.id }"
+					:class="{ selected: isVoiceSelected(item) }"
 					@click="chooseVoice(item.id)"
 				>
+					<span class="voice-dot" :class="{ on: isVoiceSelected(item) }"></span>
 					<span class="voice-row-name">{{ item.name }}<template v-if="item.isDefault">（默认）</template></span>
 					<template v-if="!item.isDefault">
 						<button type="button" class="settings-btn ghost" :disabled="voicesBusy || voiceBusy || voiceSaving || !!voiceForm" @click.stop="startEdit(item)">编辑</button>
@@ -670,6 +675,24 @@ onBeforeUnmount(() => {
 	overflow: hidden;
 	text-overflow: ellipsis;
 	white-space: nowrap;
+}
+.voice-dot {
+	width: 12px;
+	height: 12px;
+	border-radius: 50%;
+	border: 1.5px solid var(--dim);
+	flex-shrink: 0;
+	position: relative;
+}
+.voice-dot.on {
+	border-color: var(--accent);
+}
+.voice-dot.on::after {
+	content: "";
+	position: absolute;
+	inset: 2px;
+	border-radius: 50%;
+	background: var(--accent);
 }
 .voice-row .settings-btn {
 	flex-shrink: 0;
