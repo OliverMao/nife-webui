@@ -542,10 +542,9 @@ onBeforeUnmount(() => {
 				</label>
 				<label class="settings-check">
 					<input v-model="form.stream" type="checkbox" :disabled="busy || !saved" />
-					<span>流式响应 stream — 边生成边推送 PCM，避免慢合成触发网关超时（524）；输出自动封装为 WAV</span>
+					<span>流式</span>
 				</label>
 			</div>
-			<p class="mm-sync-note mm-sync-note-sub">Drama 3 约 21.5 帧/秒：500 约 23 秒，2048 约 95 秒；超长文本请同时开启 stream，让服务端分段流式生成。</p>
 
 			<div class="settings-section-head"><h2>音色</h2></div>
 			<div class="voice-list">
