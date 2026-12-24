@@ -294,6 +294,25 @@ function assistantText(data: any): string {
 	return "";
 }
 
+/**
+ * The ASR instruction sent with each clip. The default (auto) asks the model to detect the spoken
+ * language itself and transcribe faithfully; an explicit language pins the transcript language.
+ */
+function asrPrompt(language: string): string {
+	const chosen = (language ?? "").trim();
+	if (chosen && chosen !== "auto") {
+		return (
+			`ASR (automatic speech recognition): transcribe the speech in the audio faithfully and verbatim in ${chosen}. ` +
+			"Output only the exact transcript text. Do not translate, summarize, explain, label, quote, or use markdown."
+		);
+	}
+	return (
+		"ASR (automatic speech recognition): automatically detect the spoken language and transcribe the speech " +
+		"faithfully and verbatim in its original language. Output only the exact transcript of what was said. " +
+		"Do not translate, summarize, explain, label, quote, or add anything that was not spoken."
+	);
+}
+
 async function askOmni(
 	config: ResolvedVoiceInputConfig,
 	wav: Buffer,
@@ -302,10 +321,7 @@ async function askOmni(
 	audioUrl?: string,
 ): Promise<{ ok: boolean; status: number; text: string; detail: string }> {
 	const base64 = audioUrl ? "" : wav.toString("base64");
-	const target = language && language !== "auto" ? language : "the spoken language";
-	const prompt =
-		`You are a speech recognition engine. Transcribe the speech in the audio verbatim into ${target}. ` +
-		"Output only the transcript text. Do not add explanations, labels, quotes, or markdown.";
+	const prompt = asrPrompt(language);
 	const body = {
 		model: config.model,
 		messages: [

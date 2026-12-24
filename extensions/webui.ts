@@ -4700,6 +4700,19 @@ async function uploadVoiceAudio(b: Bridge, bytes: Buffer, filename: string): Pro
 	return path;
 }
 
+/**
+ * Re-read models.json after a voice-library write so the running model/agent sees the new voice
+ * immediately. The voice entries live in the top-level `ttsVoices` section (nife ignores it), so
+ * the refresh is best-effort: the TTS synthesis path already reads the file on every call.
+ */
+async function refreshModelConfig(b: Bridge): Promise<void> {
+	try {
+		await b.ctx.modelRegistry?.refresh?.({ allowNetwork: false });
+	} catch {
+		// the file is already on disk; a catalog refresh failure must not fail the voice save
+	}
+}
+
 async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Promise<void> {
 	// `new URL("//x/y")` parses as a scheme-relative host, so the leading slash is collapsed first:
 	// a doubled slash must stay a path, not become a hostname.
@@ -5284,8 +5297,9 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	}
 
 	// Transcribe one uploaded WAV with the selected Omni model — the TTS settings page uses it to
-	// fill the cloning reference text after a reference file is picked. It follows the same rules as
-	// microphone sessions: inline base64 by default, an upstream S3 URL only with the modelUrls switch.
+	// fill the cloning reference text after a reference file is picked. The audio always rides as
+	// inline base64 (never a staged S3 URL), and the language is auto-detected so a reference clip
+	// in any language transcribes faithfully into its own language.
 	if (req.method === "POST" && path === "/api/voice/transcribe") {
 		let wav: Buffer;
 		try {
@@ -5299,7 +5313,8 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		}
 		try {
 			const config = await resolveVoiceInputConfig(await loadVoiceInputConfig());
-			const text = await transcribeWavWithOmni(config, wav, config.language, b);
+			// No S3 host: the model gets the clip as base64 and the language is auto-detected.
+			const text = await transcribeWavWithOmni(config, wav, "auto");
 			return send(res, 200, JSON.stringify({ text }), "application/json");
 		} catch (error) {
 			const message = error instanceof Error ? error.message : "transcription failed";
@@ -5514,6 +5529,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				});
 				if (flag("x-voice-active")) updated = await setActiveVoice(targetId);
 			}
+			await refreshModelConfig(b);
 			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
 		} catch (error) {
 			return send(res, 400, error instanceof Error ? error.message : "could not add voice");
@@ -5533,6 +5549,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 			if (typeof body.random === "boolean") updated = await setRandomVoice(body.random);
 			if (typeof body.active === "string") updated = await setActiveVoice(body.active.trim());
 			if (typeof body.default === "string") updated = await setDefaultVoice(body.default.trim());
+			await refreshModelConfig(b);
 			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
 		} catch (error) {
 			return send(res, 400, error instanceof Error ? error.message : "could not select voice");
@@ -5542,6 +5559,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 	if (req.method === "DELETE" && path === "/api/tts/voices") {
 		try {
 			const updated = await removeTtsVoice(url.searchParams.get("id") ?? "");
+			await refreshModelConfig(b);
 			return send(res, 200, JSON.stringify(publicTtsVoices(updated)), "application/json");
 		} catch (error) {
 			return send(res, 400, error instanceof Error ? error.message : "could not remove voice");

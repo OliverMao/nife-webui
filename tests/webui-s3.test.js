@@ -88,6 +88,7 @@ const projectDir = join(scratch, "project");
 let handlers;
 let ctx;
 const sentMessages = [];
+const modelRegistryRefreshes = [];
 before(async () => {
 	({ handlers, ctx } = mockBridge());
 	await handlers.get("session_start")({ reason: "startup" }, ctx);
@@ -122,7 +123,14 @@ function mockBridge() {
 		mode: "tui",
 		isIdle: () => true,
 		ui: { notify() {}, confirm: async () => true, select: async () => "", input: async () => "", editor: async () => "" },
-		modelRegistry: { getAvailable: () => [], find: () => undefined },
+		modelRegistry: {
+			getAvailable: () => [],
+			find: () => undefined,
+			refresh: async (options) => {
+				modelRegistryRefreshes.push(options);
+				return { errors: new Map() };
+			},
+		},
 		scopedModels: [],
 		model: undefined,
 		thinkingLevel: "off",
@@ -548,6 +556,7 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 			upstream: { endpoint: mockS3Base, bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET" },
 		});
 		// upload a voice: raw audio bytes plus descriptive headers
+		const refreshesBefore = modelRegistryRefreshes.length;
 		const added = await fetch(`${base}/api/tts/voices?t=${bridge.token}`, {
 			method: "POST",
 			headers: {
@@ -573,6 +582,13 @@ test("adding a voice by upload pushes the audio to the S3 upstream and registers
 		assert.match(s3Hits[0].url, /^\/nife\/tts-voices\/voice-[0-9a-f]{12}\.wav$/);
 		assert.equal(s3Hits[0].body.toString(), "RIFF-voice-audio");
 		assert.equal(mine.refAudio, `${mockS3Base}${s3Hits[0].url}`);
+		// the S3 URL and the ASR text are persisted to models.json and the config is refreshed
+		const root = JSON.parse(await readFile(join(scratch, "agent", "models.json"), "utf8"));
+		const stored = root.ttsVoices.voices.find((voice) => voice.id === mine.id);
+		assert.ok(stored, "the voice was written to models.json");
+		assert.equal(stored.refAudio, `${mockS3Base}${s3Hits[0].url}`);
+		assert.equal(stored.refText, "参考转录");
+		assert.equal(modelRegistryRefreshes.length, refreshesBefore + 1, "the model config is refreshed after the write");
 	} finally {
 		mockS3.closeAllConnections?.();
 		await new Promise((resolve) => mockS3.close(resolve));
@@ -842,7 +858,8 @@ test("voice transcription answers a picked reference file through the Omni model
 				url: `http://127.0.0.1:${mockOmni.address().port}`,
 				apiKey: "test-key",
 				model: "Qwen/Qwen3-Omni",
-				language: "auto",
+				// an explicit language must not pin the reference transcription: it auto-detects
+				language: "zh",
 			},
 		}));
 		const header = Buffer.alloc(44);
@@ -862,6 +879,11 @@ test("voice transcription answers a picked reference file through the Omni model
 		assert.match(hits[0].url, /chat\/completions$/);
 		const payload = JSON.parse(hits[0].body);
 		assert.equal(payload.model, "Qwen/Qwen3-Omni", "the record's model id goes out in the request");
+		const prompt = payload.messages[0].content[0].text;
+		assert.match(prompt, /ASR/);
+		assert.match(prompt, /automatically detect the spoken language/i);
+		assert.match(prompt, /faithfully and verbatim/i);
+		assert.doesNotMatch(prompt, /\bzh\b/, "the reference transcription auto-detects its language");
 		const part = payload.messages[0].content[1];
 		assert.equal(part.type, "input_audio", "the default shape is inline base64");
 		assert.equal(part.input_audio.format, "wav");
@@ -875,6 +897,80 @@ test("voice transcription answers a picked reference file through the Omni model
 		await new Promise((resolve) => mockOmni.close(resolve));
 		if (previous === null) await rm(modelsPath, { force: true });
 		else await writeFile(modelsPath, previous);
+	}
+});
+
+test("reference transcription keeps the audio inline base64 even when modelUrls would stage ASR audio", async () => {
+	const { bridge, base } = bridgeBase();
+	const omniHits = [];
+	const s3Hits = [];
+	const mockOmni = createServer((req, res) => {
+		const chunks = [];
+		req.on("data", (chunk) => chunks.push(chunk));
+		req.on("end", () => {
+			omniHits.push(Buffer.concat(chunks).toString("utf8"));
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ choices: [{ message: { content: "参考转写" } }] }));
+		});
+	});
+	const mockS3 = createServer((req, res) => {
+		req.on("data", () => {});
+		req.on("end", () => {
+			s3Hits.push(req.url ?? "");
+			res.writeHead(200);
+			res.end();
+		});
+	});
+	await new Promise((resolve) => mockOmni.listen(0, "127.0.0.1", resolve));
+	await new Promise((resolve) => mockS3.listen(0, "127.0.0.1", resolve));
+	const modelsPath = join(scratch, "agent", "models.json");
+	let previous = null;
+	try {
+		previous = await readFile(modelsPath, "utf8");
+	} catch {
+		previous = null;
+	}
+	try {
+		await s3ConfigPost(base, bridge.token, {
+			enabled: true,
+			modelUrls: true,
+			upstream: {
+				endpoint: `http://127.0.0.1:${mockS3.address().port}`,
+				bucket: "nife", region: "us-east-1", accessKey: "UPKEY", secretKey: "UPSECRET",
+			},
+		});
+		await writeFile(modelsPath, JSON.stringify({
+			voiceInput: {
+				url: `http://127.0.0.1:${mockOmni.address().port}`,
+				apiKey: "test-key",
+				model: "LFM3-Omni-2B",
+				language: "auto",
+			},
+		}));
+		const header = Buffer.alloc(44);
+		header.write("RIFF", 0);
+		header.writeUInt32LE(36 + 32, 4);
+		header.write("WAVE", 8);
+		const wav = Buffer.concat([header, Buffer.alloc(32)]);
+		const response = await fetch(`${base}/api/voice/transcribe?t=${bridge.token}`, {
+			method: "POST", headers: { "content-type": "audio/wav" }, body: wav,
+		});
+		assert.equal(response.status, 200, await response.clone().text());
+		assert.equal((await response.json()).text, "参考转写");
+		assert.equal(s3Hits.length, 0, "the ASR clip is never staged to S3 for the model");
+		assert.equal(omniHits.length, 1);
+		const payload = JSON.parse(omniHits[0]);
+		const part = payload.messages[0].content[1];
+		assert.equal(part.type, "input_audio");
+		assert.equal(Buffer.from(part.input_audio.data, "base64").toString("hex"), wav.toString("hex"));
+	} finally {
+		mockOmni.closeAllConnections?.();
+		await new Promise((resolve) => mockOmni.close(resolve));
+		mockS3.closeAllConnections?.();
+		await new Promise((resolve) => mockS3.close(resolve));
+		if (previous === null) await rm(modelsPath, { force: true });
+		else await writeFile(modelsPath, previous);
+		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
 	}
 });
 

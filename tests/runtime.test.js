@@ -122,10 +122,42 @@ test("voice input resolves its own endpoint and transcribes with chat-completion
 	assert.equal(text, "你好世界");
 	assert.equal(requests.length, 2, "the model retries with audio_url when input_audio is rejected");
 	assert.equal(requests[0].messages[0].content[1].type, "input_audio");
+	assert.match(requests[0].messages[0].content[0].text, /ASR/);
 	assert.match(requests[0].messages[0].content[0].text, /zh/);
 	assert.equal(requests[1].messages[0].content[1].type, "audio_url");
 	assert.match(requests[1].messages[0].content[1].audio_url.url, /^data:audio\/wav;base64,/);
 	assert.equal(requests[1].model, "Qwen/Qwen3-Omni");
+});
+
+test("auto-language ASR prompt asks Omni to detect the language and transcribe faithfully", async t => {
+	const dir = await scratch(t);
+	const previous = process.env.NIFE_CODING_AGENT_DIR;
+	t.after(() => {
+		if (previous === undefined) delete process.env.NIFE_CODING_AGENT_DIR;
+		else process.env.NIFE_CODING_AGENT_DIR = previous;
+	});
+	process.env.NIFE_CODING_AGENT_DIR = join(dir, "agent");
+	const resolved = await resolveVoiceInputConfig(await saveVoiceInputConfig({
+		url: "http://omni.invalid/v1",
+		apiKey: "secret",
+		model: "LFM3-Omni-2B",
+		language: "auto",
+	}));
+	const previousFetch = globalThis.fetch;
+	const requests = [];
+	t.after(() => { globalThis.fetch = previousFetch; });
+	globalThis.fetch = async (_url, init) => {
+		requests.push(JSON.parse(init.body));
+		return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: "你好世界" } }] }) };
+	};
+	const text = await transcribeWavWithOmni(resolved, Buffer.from("wav"), "auto");
+	assert.equal(text, "你好世界");
+	assert.equal(requests.length, 1);
+	const prompt = requests[0].messages[0].content[0].text;
+	assert.match(prompt, /ASR/);
+	assert.match(prompt, /automatically detect the spoken language/i);
+	assert.match(prompt, /faithfully and verbatim/i);
+	assert.doesNotMatch(prompt, /verbatim into the spoken language/i, "auto must not pin one target language");
 });
 
 test("voice input configuration resolves its endpoint and never echoes the key", async t => {

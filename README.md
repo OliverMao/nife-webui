@@ -157,13 +157,16 @@ the utterance as a WAV audio part. The audio rides as inline base64 by default: 
 `input_audio` (`{ data, format: "wav" }`) first and falls back to `audio_url`
 (`data:audio/wav;base64,...`) when the server rejects that field shape. With the S3 store's
 `modelUrls` switch on (and an upstream configured) the WAV is uploaded there first and its public
-URL rides as `audio_url` instead; the model is prompted to return only the transcript. The browser
+URL rides as `audio_url` instead; the model is prompted as an ASR engine to auto-detect the spoken
+language and return only a faithful, verbatim transcript. The browser
 side keeps the streaming session
 shape: `POST /api/voice/start` opens a PCM session, `POST /api/voice/audio` feeds chunks,
 `GET /api/voice/events` streams `ready`/`partial`/`final`/`error`/`done`, `POST /api/voice/stop`
 flushes the final transcript and `POST /api/voice/cancel` drops it; `POST /api/voice/test` sends a
 second of silence to verify the model answers, and `POST /api/voice/transcribe` transcribes one
-uploaded WAV — the 文字转语音 settings page uses it to auto-fill a cloning reference's text.
+uploaded WAV — the 文字转语音 settings page uses it to auto-fill a cloning reference's text. That
+call always sends the clip as inline base64 (never a staged S3 URL) and auto-detects the language,
+so a reference clip in any language transcribes faithfully into its own language.
 
 **Text-to-speech** works the same way (the `tts` section of that same `models.json`, written directly
 or pulled by the **同步** page; the legacy `~/.nife/webui/tts.json` is adopted into it on first use):
@@ -222,9 +225,12 @@ click a row to select it (随机音色 or any library voice — a radio dot mark
 no voice is explicitly picked, the（默认）voice lights up as the one synthesis uses) and each row
 carries inline 编辑 / 删除 — the voice marked（默认）is the stable anchor: it shows no buttons at
 all (add a new voice instead). **添加音色…** takes a picked audio file, decodes/resamples it to 16 kHz WAV and
-transcribes it through `POST /api/voice/transcribe` (the same Omni voice-input model) so the
-reference text fills itself; confirming name + text runs one multipart add that stores the audio
-(a public URL when an upstream is configured). 编辑 changes the name/text and can swap the audio —
+transcribes it through `POST /api/voice/transcribe` — the Omni model gets the audio as base64 with
+an ASR prompt that auto-detects the language and asks for a faithful, verbatim transcript — so the
+reference text fills itself. Confirming name + text uploads the **original** audio file to the S3
+upstream (when one is configured), writes its S3 URL plus the ASR text into the `ttsVoices`
+section of models.json, and refreshes the model config so the running agent reads the new voice.
+编辑 changes the name/text and can swap the audio —
 `x-voice-id` (multipart) or `id` (JSON) replaces the voice in place. There is deliberately no
 second "custom reference" path: one audio file means one library voice. Below the form, the
 **试听播放** section takes any text, synthesizes it through `POST /api/tts` and plays the clip
@@ -252,6 +258,7 @@ POST   /api/tts/voices            add/edit — multipart/octet-stream uploads th
                                   x-voice-name / x-ref-text / x-voice-default / x-voice-active for
                                   the upload form. An existing id (JSON `id` or the `x-voice-id`
                                   header) replaces that voice in place instead of adding one.
+                                  Voice writes persist models.json and refresh the model config.
 POST   /api/tts/voices/select     {active?, random?, default?} — pick the voice / random mode / default ("" = follow default)
 DELETE /api/tts/voices?id=<id>    remove a voice
 ```
