@@ -1452,6 +1452,12 @@ const agentUsesTools = computed(() => requestsAgentAction(text.value));
 const agentToolLabel = computed(() => agentUsesTools.value ? "可用工具" : "仅对话");
 const showComposer = computed(() => !isAgent.value || (agentKeyboard.value && agentCall.phase !== "editing"));
 
+/** Wait until navigation has rendered and re-enabled the composer before focusing it. */
+async function focusComposer() {
+	await nextTick();
+	if (showComposer.value) inputEl.value?.focus();
+}
+
 function toggleAgentKeyboard(focusInput = true) {
 	agentKeyboard.value = !agentKeyboard.value;
 	menu.value = null;
@@ -4171,7 +4177,7 @@ async function closePrivateSession() {
 	showNotice("隐私对话已关闭，未保存会话文件");
 	conversations.forget(closedSid);
 	await openDestination({ sid: "host" });
-	inputEl.value?.focus();
+	await focusComposer();
 }
 
 /**
@@ -4210,7 +4216,7 @@ async function togglePrivateMode() {
 	}
 	showNotice("隐私对话已开始，本地不保存会话文件。工具操作和上传仍可能留存。");
 	if (!(await openDestination(result.data, { fresh: true }))) return;
-	inputEl.value?.focus();
+	await focusComposer();
 }
 
 let pasteSeq = 0;
@@ -5001,15 +5007,16 @@ async function pickMode(next) {
 		showNotice(result.message || "could not switch mode");
 		return;
 	}
-	await openDestination(result.data);
+	if (await openDestination(result.data)) await focusComposer();
 }
 
 /**
  * Global keyboard shortcuts (listed on the 快捷键 settings page): Shift+Tab cycles the thinking
- * level, Ctrl/Cmd+L cycles the models this session can use, Ctrl/Cmd+M toggles Work and Chat.
- * They stand down while the page is busy elsewhere - a dialog returns earlier, the settings card,
- * the image viewer and the search palette own their keys - and IME composition owns every key.
- * The switch on the settings page turns all three off together.
+ * level, Ctrl/Cmd+L cycles the models this session can use, Ctrl/Cmd+M toggles Work and Chat,
+ * and Ctrl/Cmd+Alt+N starts a new conversation (Ctrl/Cmd+N is only a best-effort fallback because
+ * browsers reserve it). They stand down while the page is busy elsewhere - a
+ * dialog returns earlier, the settings card, the image viewer and the search palette own their keys -
+ * and IME composition owns every key. The switch on the settings page turns all four off together.
  */
 function shortcutsIdle() {
 	return appSettings.shortcutsEnabled && !settingsOpen.value && !viewerImage.value && !searchOpen.value;
@@ -5872,7 +5879,7 @@ async function startNewSession(path, { inline = false, host = "" } = {}) {
 		localStorage.setItem("nife-webui.new-cwd", resolved);
 		newCwd.value = resolved;
 	}
-	inputEl.value?.focus();
+	await focusComposer();
 }
 
 /** Open the project picker above the composer, starting at the directory this session runs in. */
@@ -6027,6 +6034,14 @@ onMounted(async () => {
 			if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "l") {
 				event.preventDefault();
 				cycleModel();
+				return;
+			}
+			// Ctrl+N is reserved by browsers such as Chrome and Firefox. Prefer Ctrl+Alt+N, while
+			// retaining Ctrl+N as a best-effort fallback for embedded browsers that permit it.
+			const newConversationKey = event.code === "KeyN" || event.key.toLowerCase() === "n";
+			if ((event.ctrlKey || event.metaKey) && !event.shiftKey && newConversationKey) {
+				event.preventDefault();
+				void newSession();
 				return;
 			}
 			if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "m") {
@@ -8093,7 +8108,7 @@ onBeforeUnmount(() => {
 							<div class="settings-row">
 								<div class="settings-row-copy">
 									<span class="settings-row-label">启用全局快捷键</span>
-									<span class="settings-row-desc">关闭后，下面三个快捷键不再响应。</span>
+									<span class="settings-row-desc">关闭后，下面四个快捷键不再响应。</span>
 								</div>
 								<button
 									type="button"
@@ -8119,6 +8134,13 @@ onBeforeUnmount(() => {
 									<span class="settings-row-desc">在当前会话可用的模型列表间循环切换。</span>
 								</div>
 								<span class="settings-keys"><kbd>Ctrl / ⌘</kbd>+<kbd>L</kbd></span>
+							</div>
+							<div class="settings-row">
+								<div class="settings-row-copy">
+									<span class="settings-row-label">新建对话</span>
+									<span class="settings-row-desc">在上次使用的项目中创建一个空对话，避免浏览器保留的 Ctrl+N。</span>
+								</div>
+								<span class="settings-keys"><kbd>Ctrl / ⌘</kbd>+<kbd>Alt / ⌥</kbd>+<kbd>N</kbd></span>
 							</div>
 							<div class="settings-row">
 								<div class="settings-row-copy">
