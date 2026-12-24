@@ -413,8 +413,9 @@ const thinkingDraft = ref(null);
 // pulls the catalog; credentials are only asked again when a sync is rejected (401).
 const modelhubConfig = reactive({ url: "", username: "", password: "", hasPassword: false, lastSync: {}, effectiveUrl: "", fromEnv: false });
 // Sync result labels: one sync updates the hub's single models.json, and every section inside
-// it (providers/imageGen/voiceInput/tts) lands in that same local models.json.
-const MODELHUB_LABELS = { models: "模型配置", "image-gen": "图像生成", "voice-input": "语音输入", tts: "文字转语音" };
+// it (providers/imageGen/voiceInput/tts/ttsVoices) lands in that same local models.json — the
+// voice library merges with the local list instead of replacing it.
+const MODELHUB_LABELS = { models: "模型配置", "image-gen": "图像生成", "voice-input": "语音输入", tts: "文字转语音", "tts-voices": "音色" };
 const modelhubLoaded = ref(false);
 const modelhubBusy = ref(false);
 const modelhubError = ref("");
@@ -545,7 +546,7 @@ const settingsTabs = [
 	{ id: "tts", label: "文字转语音", group: "", icon: "speaker", keywords: "tts text to speech voice model format speed reference preview play synthesize 文字转语音 合成 试听 播放 语音 模型 格式 语速 参考 克隆" },
 	{ id: "files", label: "文件存储", group: "", icon: "database", keywords: "s3 file storage upload bucket object url base64 文件 存储 上传 桶 对象 直链 模型下载" },
 	{ id: "models", label: "模型", group: "工作区", icon: "cube", keywords: "providers endpoints api keys catalog models.json 供应商 接口 密钥 目录" },
-	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen voice-input tts 图像生成 语音" },
+	{ id: "sync", label: "同步", group: "工作区", icon: "sync", keywords: "modelhub sync 远程同步 同步全部 服务器 账号 密码 models.json image-gen voice-input tts tts-voices 图像生成 语音 音色" },
 	{ id: "devices", label: "设备", group: "工作区", icon: "terminal", keywords: "ssh remote hosts server 远程 主机 服务器" },
 	{ id: "about", label: "关于", group: "", icon: "info", keywords: "version paths machine build 版本 路径 机器 构建" },
 ];
@@ -582,8 +583,8 @@ const SETTINGS_INDEX = [
 	{ tab: "models", label: "添加模型", action: "add-model", keywords: "new model create 新建 创建" },
 	{ tab: "models", label: "添加供应商", action: "add-provider", keywords: "new provider endpoint 新建 接口" },
 	{ tab: "models", label: "models.json", keywords: "path file reload 路径 文件 重新载入" },
-	{ tab: "sync", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码 models.json image-gen voice-input tts" },
-	{ tab: "sync", label: "同步全部配置", keywords: "sync all models image voice voice-input tts 图像生成 语音 模型" },
+	{ tab: "sync", label: "远程同步", keywords: "modelhub sync 拉取 远程 服务器 同步 账号 密码 models.json image-gen voice-input tts tts-voices 音色" },
+	{ tab: "sync", label: "同步全部配置", keywords: "sync all models image voice voice-input tts tts-voices 图像生成 语音 模型 音色" },
 	{ tab: "devices", label: "添加 SSH 设备", action: "add-device", keywords: "new device host ssh 新建 主机" },
 	{ tab: "devices", label: "SSH 设备", keywords: "ssh devices remote hosts keys password 远程 主机 密钥 密码" },
 	{ tab: "about", label: "版本", keywords: "version build release 构建 发布" },
@@ -8471,13 +8472,13 @@ onBeforeUnmount(() => {
 						<header class="settings-panel-head">
 							<div>
 								<h1>同步</h1>
-								<p>从 nife-modelhub 一键同步模型、图像生成和语音配置。</p>
+								<p>从 nife-modelhub 一键同步模型、图像生成、语音和音色配置。</p>
 							</div>
 						</header>
 						<section class="mm-sync">
 							<h3>远程同步 · nife-modelhub</h3>
 							<p class="mm-sync-note">
-								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json：模型、图像生成、语音输入与文字转语音全部写进本地同一个 models.json。
+								填写一次服务器地址和账号密码，之后点「同步全部」即可更新全部配置，无需手动下载、复制文件。服务器端只有一份 models.json：模型、图像生成、语音输入、文字转语音与音色全部写进本地同一个 models.json；音色与本机已有列表合并（保留本机独有音色）。
 							</p>
 							<p class="mm-sync-note mm-sync-note-sub">
 								每次同步前自动备份当前文件；某份配置异常或无法加载时只跳过它，本地文件保持不变。

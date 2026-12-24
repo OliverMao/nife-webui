@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import {
 	addTtsVoice,
 	loadTtsVoices,
+	mergeTtsVoices,
 	parseTtsVoices,
 	removeTtsVoice,
 	resolveActiveVoice,
@@ -111,6 +112,56 @@ test("voice library CRUD, default promotion and persistence", async (t) => {
 	await assert.rejects(setDefaultVoice("nope"), /unknown voice/);
 	await assert.rejects(removeTtsVoice("nope"), /unknown voice/);
 	await assert.rejects(addTtsVoice({ refAudio: "   " }), /参考音频不能为空/);
+});
+
+test("mergeTtsVoices merges hub voices into the local library without losing local ones", () => {
+	const local = parseTtsVoices({
+		active: "v1",
+		random: false,
+		voices: [
+			{ id: "v1", name: "甲", refAudio: "https://s3/1.wav", refText: "one", isDefault: true },
+			{ id: "v2", name: "乙", refAudio: "https://s3/2.wav", refText: "two-old" },
+			{ id: "local-only", name: "本机", refAudio: "https://s3/local.wav", refText: "local" },
+		],
+	});
+	const remote = parseTtsVoices({
+		active: "r3",
+		random: true,
+		voices: [
+			// same id: hub metadata wins, id stays
+			{ id: "v1", name: "甲（新）", refAudio: "https://s3/1-new.wav", refText: "one-new" },
+			// same name but another id: updates the local voice in place and keeps its id
+			{ id: "remote-b", name: "乙", refAudio: "https://s3/2-new.wav", refText: "two-new", isDefault: true },
+			// hub-only voice is appended
+			{ id: "r3", name: "丙", refAudio: "https://s3/3.wav", refText: "three" },
+		],
+	});
+	const merged = mergeTtsVoices(local, remote);
+	assert.deepEqual(merged.voices.map((voice) => voice.id), ["v1", "v2", "local-only", "r3"]);
+	assert.equal(merged.voices.find((voice) => voice.id === "v1").name, "甲（新）");
+	assert.equal(merged.voices.find((voice) => voice.id === "v1").refAudio, "https://s3/1-new.wav");
+	// matched by name: the local id stays, the hub content wins
+	assert.equal(merged.voices.find((voice) => voice.id === "v2").refText, "two-new");
+	assert.equal(merged.voices.find((voice) => voice.id === "v2").refAudio, "https://s3/2-new.wav");
+	// local-only voice survives untouched
+	assert.equal(merged.voices.find((voice) => voice.id === "local-only").refText, "local");
+	// the hub's default replaces the local default
+	assert.equal(merged.voices.find((voice) => voice.isDefault)?.id, "v2");
+	// the local active/random selection is preserved while the library was non-empty
+	assert.equal(merged.active, "v1");
+	assert.equal(merged.random, false);
+	// an empty local library adopts the hub selection
+	const fresh = mergeTtsVoices(parseTtsVoices(undefined), remote);
+	assert.deepEqual(fresh.voices.map((voice) => voice.id), ["v1", "remote-b", "r3"]);
+	assert.equal(fresh.active, "");
+	assert.equal(fresh.random, true, "the hub's random mode is adopted by an empty library");
+	assert.equal(fresh.voices.find((voice) => voice.isDefault)?.id, "remote-b");
+	// with no hub default, the local default stays
+	const noDefault = mergeTtsVoices(local, parseTtsVoices({
+		voices: [{ id: "v1", name: "甲", refAudio: "https://s3/1-new.wav", refText: "one-new" }],
+	}));
+	assert.equal(noDefault.voices.find((voice) => voice.isDefault)?.id, "v1");
+	assert.equal(noDefault.active, "v1");
 });
 
 test("resolveVoiceReference: a custom reference wins, otherwise the active/default voice", async (t) => {

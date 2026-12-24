@@ -90,6 +90,8 @@ import {
 import {
 	addTtsVoice,
 	loadTtsVoices,
+	mergeTtsVoices,
+	parseTtsVoices,
 	publicTtsVoices,
 	removeTtsVoice,
 	resolveVoiceReference,
@@ -5791,9 +5793,11 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 
 	// One sync fetches the hub's single models.json: `providers` becomes the local catalog and
 	// the optional `imageGen` / `voiceInput` / `tts` sections all ride along inside that same local
-	// models.json (nife ignores unknown top-level sections). The legacy standalone voice files
-	// are adopted into it by the voice modules on first use. Sections absent from the hub file
-	// are left untouched; one failing section does not block the others.
+	// models.json (nife ignores unknown top-level sections). The hub's `ttsVoices` voice library is
+	// merged into the local one instead of replacing it — local-only voices survive and matching
+	// voices take the hub metadata. The legacy standalone voice files are adopted into it by the
+	// voice modules on first use. Sections absent from the hub file are left untouched; one failing
+	// section does not block the others.
 	if (req.method === "POST" && (path === "/api/modelhub/sync" || path === "/api/modelhub/pull")) {
 		const config = resolveModelhubConfig(await loadModelhubConfig(MODELHUB_CONFIG_FILE));
 		if (!config.url || !config.username || !config.password) {
@@ -5847,6 +5851,19 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				sectionErrors[key] = error instanceof Error ? error.message : String(error);
 			}
 		}
+		// The voice library merges with the local one: hub voices are added or updated, local-only
+		// voices stay, and the local active/random pick is kept unless the library was empty.
+		let mergedVoices: TtsVoicesConfig | undefined;
+		if (remoteRecord.ttsVoices !== undefined) {
+			try {
+				if (!remoteRecord.ttsVoices || typeof remoteRecord.ttsVoices !== "object" || Array.isArray(remoteRecord.ttsVoices)) {
+					throw new Error("models.json 的 ttsVoices 节必须是对象");
+				}
+				mergedVoices = mergeTtsVoices(parseTtsVoices(localRoot?.ttsVoices), parseTtsVoices(remoteRecord.ttsVoices));
+			} catch (error) {
+				sectionErrors.ttsVoices = error instanceof Error ? error.message : String(error);
+			}
+		}
 		let modelsOk = false;
 		if (loadError) {
 			results.push({ doc: "models", status: "failed", error: `本地 models.json 无法读取，未覆盖：${loadError}` });
@@ -5858,6 +5875,9 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 				const nextRoot: ModelsRoot = { ...(localRoot ?? {}), providers: remoteRecord.providers as ModelsRoot["providers"] };
 				if (remoteRecord.imageGen !== undefined) nextRoot.imageGen = remoteRecord.imageGen;
 				Object.assign(nextRoot, carried);
+				if (mergedVoices) {
+					nextRoot.ttsVoices = { active: mergedVoices.active, random: mergedVoices.random, voices: mergedVoices.voices };
+				}
 				const backup = await backupModelsJson();
 				const failure = await saveCatalog(b, nextRoot, content, "");
 				if (failure) {
@@ -5890,6 +5910,7 @@ async function handle(b: Bridge, req: IncomingMessage, res: ServerResponse): Pro
 		sectionOutcome("image-gen", "imageGen", remoteRecord.imageGen !== undefined);
 		sectionOutcome("voice-input", "voiceInput", remoteRecord.voiceInput !== undefined);
 		sectionOutcome("tts", "tts", remoteRecord.tts !== undefined);
+		sectionOutcome("tts-voices", "ttsVoices", remoteRecord.ttsVoices !== undefined);
 		if (applied.length > 0) {
 			await recordModelhubSync(MODELHUB_CONFIG_FILE, applied);
 			broadcast(b, { type: "state_changed", sid: requestTarget(b, url.searchParams.get("sid"))?.sid ?? "host" });

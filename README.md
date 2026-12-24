@@ -944,13 +944,16 @@ more" without an ellipsis cutting a glyph in half.
 The **同步** settings tab pulls one `models.json` from a
 [nife-modelhub](https://github.com/OliverMao/nife-modelhub) hub with one account and
 password. The hub file carries every config in one place: `providers` plus the optional
-top-level sections `imageGen`, `voiceInput` and `tts`. Fill in the hub address, account and
-password once and press **同步全部**: the form saves what was typed, then the file is
-downloaded and written back — `providers` becomes the local catalog, and the optional
+top-level sections `imageGen`, `voiceInput`, `tts` and `ttsVoices`. Fill in the hub address,
+account and password once and press **同步全部**: the form saves what was typed, then the file
+is downloaded and written back — `providers` becomes the local catalog, and the optional
 `imageGen` / `voiceInput` / `tts` sections all ride along in that same local `models.json`
 (nife ignores unknown top-level sections; the legacy standalone files — `image-gen.json`
 in the agent directory, `tts.json` under `~/.nife/webui` — are adopted into
-it on first use and removed). Absent sections
+it on first use and removed). The hub's `ttsVoices` voice library is **merged** into the local
+one: hub-only voices are added, voices matching by id (or by name when ids differ) take the hub
+metadata while keeping the local id, local-only voices stay, and the local active/random
+selection is preserved unless the library was empty. Absent sections
 are left untouched, one failing section does not block the others, and only a 401
 aborts the sync so the page can ask for credentials again). Once configured the fields
 collapse to a one-line summary with a 修改 link and a one-line last-sync record, and

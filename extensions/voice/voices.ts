@@ -8,10 +8,11 @@
  * reference in this order: an explicit `referenceAudio` in the tts config wins, then the active
  * voice, then the default voice, and only then does the request go out without a reference.
  *
- * The list lives in the `ttsVoices` section of models.json — a local top-level section the hub sync
- * preserves (it rebuilds the file as `{...localRoot, providers}` and only carries imageGen/voiceInput/tts),
- * and nife ignores as an unknown section. Audio files themselves are uploaded separately (to the S3
- * upstream when configured, else the local store); this module only holds the metadata.
+ * The list lives in the `ttsVoices` section of models.json — a top-level section nife ignores as
+ * unknown. Hub sync merges the hub's section into the local one (local-only voices survive,
+ * matching voices take the hub metadata) instead of replacing it. Audio files themselves are
+ * uploaded separately (to the S3 upstream when configured, else the local store); this module
+ * only holds the metadata.
  */
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -96,6 +97,65 @@ export function parseTtsVoices(value: unknown): TtsVoicesConfig {
 	const active = text(record.active, 64);
 	const random = record.random === true;
 	return { active: random ? "" : voices.some((voice) => voice.id === active) ? active : "", random, voices };
+}
+
+/**
+ * Merge a hub-synced voice library into the local one. Local-only voices survive; a hub voice
+ * that matches a local voice by id (or by name when the ids differ) replaces its metadata in
+ * place while keeping the local id — an explicit local selection keeps pointing at the same
+ * voice — and hub-only voices are appended. A default on the hub replaces the local default;
+ * otherwise the local default is kept. The active/random selection is local state and stays as
+ * is, unless the local library was empty and the hub supplies a selection.
+ */
+export function mergeTtsVoices(local: TtsVoicesConfig, remote: TtsVoicesConfig): TtsVoicesConfig {
+	const hadLocalVoices = local.voices.length > 0;
+	const merged: TtsVoice[] = local.voices.map((voice) => ({ ...voice }));
+	const byId = new Map<string, number>();
+	const byName = new Map<string, number>();
+	const remember = (voice: TtsVoice, index: number): void => {
+		byId.set(voice.id, index);
+		const key = voice.name.trim();
+		if (key && !byName.has(key)) byName.set(key, index);
+	};
+	merged.forEach(remember);
+	let remoteDefault = -1;
+	for (const incoming of remote.voices) {
+		const key = incoming.name.trim();
+		let index = byId.get(incoming.id);
+		if (index === undefined) index = byName.get(key);
+		if (index === undefined) {
+			const added: TtsVoice = { id: incoming.id, name: incoming.name, refAudio: incoming.refAudio, refText: incoming.refText };
+			merged.push(added);
+			index = merged.length - 1;
+			remember(added, index);
+		} else {
+			const existing = merged[index];
+			// Hub metadata wins; the local id stays so the local active pick keeps matching.
+			const updated: TtsVoice = {
+				id: existing.id,
+				name: incoming.name,
+				refAudio: incoming.refAudio,
+				refText: incoming.refText,
+				...(existing.isDefault ? { isDefault: true } : {}),
+			};
+			merged[index] = updated;
+			const updatedKey = updated.name.trim();
+			if (updatedKey) byName.set(updatedKey, index);
+		}
+		if (incoming.isDefault && remoteDefault === -1) remoteDefault = index;
+	}
+	// A hub default wins over a local default; with no hub default the local one is preserved.
+	if (remoteDefault !== -1) {
+		for (const [index, voice] of merged.entries()) {
+			if (index === remoteDefault) voice.isDefault = true;
+			else delete voice.isDefault;
+		}
+	}
+	return parseTtsVoices({
+		active: hadLocalVoices ? local.active : remote.active,
+		random: hadLocalVoices ? local.random : remote.random,
+		voices: merged,
+	});
 }
 
 export async function loadTtsVoices(): Promise<TtsVoicesConfig> {

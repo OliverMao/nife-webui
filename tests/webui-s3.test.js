@@ -126,6 +126,7 @@ function mockBridge() {
 		modelRegistry: {
 			getAvailable: () => [],
 			find: () => undefined,
+			getError: () => undefined,
 			refresh: async (options) => {
 				modelRegistryRefreshes.push(options);
 				return { errors: new Map() };
@@ -971,6 +972,91 @@ test("reference transcription keeps the audio inline base64 even when modelUrls 
 		if (previous === null) await rm(modelsPath, { force: true });
 		else await writeFile(modelsPath, previous);
 		await s3ConfigPost(base, bridge.token, { upstream: null, modelUrls: false });
+	}
+});
+
+test("modelhub sync merges the hub voice library into the local one", async () => {
+	const { bridge, base } = bridgeBase();
+	let remotePayload = {
+		providers: {
+			Hub: { baseUrl: "https://hub.example/v1", api: "openai-completions", apiKey: "k", models: [] },
+		},
+		ttsVoices: {
+			active: "r3",
+			random: true,
+			voices: [
+				{ id: "v1", name: "甲（新）", refAudio: "https://s3.example/1-new.wav", refText: "one-new" },
+				{ id: "remote-b", name: "乙", refAudio: "https://s3.example/2-new.wav", refText: "two-new", isDefault: true },
+				{ id: "r3", name: "丙", refAudio: "https://s3.example/3.wav", refText: "three" },
+			],
+		},
+	};
+	const mockHub = createServer((req, res) => {
+		if (req.url === "/api/models.json") {
+			res.writeHead(200, { "content-type": "application/json", "x-models-version": "9" });
+			res.end(JSON.stringify(remotePayload));
+			return;
+		}
+		res.writeHead(404);
+		res.end();
+	});
+	await new Promise((resolve) => mockHub.listen(0, "127.0.0.1", resolve));
+	const modelsPath = join(scratch, "agent", "models.json");
+	let previous = null;
+	try {
+		previous = await readFile(modelsPath, "utf8");
+	} catch {
+		previous = null;
+	}
+	try {
+		await writeFile(modelsPath, JSON.stringify({
+			providers: {},
+			ttsVoices: {
+				active: "v1",
+				random: false,
+				voices: [
+					{ id: "v1", name: "甲", refAudio: "https://s3.example/1.wav", refText: "one", isDefault: true },
+					{ id: "v2", name: "乙", refAudio: "https://s3.example/2.wav", refText: "two-old" },
+					{ id: "local-only", name: "本机", refAudio: "https://s3.example/local.wav", refText: "local" },
+				],
+			},
+		}));
+		const saved = await fetch(`${base}/api/modelhub?t=${bridge.token}`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ url: `http://127.0.0.1:${mockHub.address().port}`, username: "alice", password: "secret" }),
+		});
+		assert.equal(saved.status, 200);
+		const sync = await fetch(`${base}/api/modelhub/sync?t=${bridge.token}`, { method: "POST" });
+		assert.equal(sync.status, 200, await sync.clone().text());
+		const data = await sync.json();
+		const result = data.results.find((entry) => entry.doc === "tts-voices");
+		assert.ok(result, "the sync reports the voice library section");
+		assert.equal(result.status, "synced");
+		const root = JSON.parse(await readFile(modelsPath, "utf8"));
+		assert.ok(root.providers.Hub, "the catalog still comes from the hub");
+		assert.deepEqual(root.ttsVoices.voices.map((voice) => voice.id), ["v1", "v2", "local-only", "r3"]);
+		assert.equal(root.ttsVoices.voices.find((voice) => voice.id === "v1").refText, "one-new");
+		// matching by name keeps the local id, hub metadata wins
+		assert.equal(root.ttsVoices.voices.find((voice) => voice.id === "v2").refText, "two-new");
+		// local-only voice survives, hub-only voice is appended
+		assert.equal(root.ttsVoices.voices.find((voice) => voice.id === "local-only").refText, "local");
+		assert.equal(root.ttsVoices.voices.find((voice) => voice.id === "r3").name, "丙");
+		assert.equal(root.ttsVoices.voices.find((voice) => voice.isDefault)?.id, "v2");
+		assert.equal(root.ttsVoices.active, "v1", "the local selection is preserved");
+		assert.equal(root.ttsVoices.random, false);
+		// a hub without a voice library leaves the local one untouched
+		remotePayload = { providers: remotePayload.providers };
+		const second = await fetch(`${base}/api/modelhub/sync?t=${bridge.token}`, { method: "POST" });
+		assert.equal(second.status, 200);
+		const secondData = await second.json();
+		assert.equal(secondData.results.find((entry) => entry.doc === "tts-voices")?.status, "skipped");
+		assert.deepEqual(JSON.parse(await readFile(modelsPath, "utf8")).ttsVoices, root.ttsVoices);
+	} finally {
+		mockHub.closeAllConnections?.();
+		await new Promise((resolve) => mockHub.close(resolve));
+		if (previous === null) await rm(modelsPath, { force: true });
+		else await writeFile(modelsPath, previous);
 	}
 });
 
