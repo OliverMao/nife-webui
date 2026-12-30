@@ -53,8 +53,8 @@ export const countItems = (items) => {
 
 export const stepLabel = ({ tools, thoughts }) => {
 	const parts = [];
-	if (tools > 0) parts.push(`${tools} tool${tools === 1 ? "" : "s"}`);
-	if (thoughts > 0) parts.push(`${thoughts} thought${thoughts === 1 ? "" : "s"}`);
+	if (tools > 0) parts.push(`${tools} 次工具调用`);
+	if (thoughts > 0) parts.push(`${thoughts} 次思考`);
 	return parts.join(" · ");
 };
 

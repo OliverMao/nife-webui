@@ -3,7 +3,7 @@
 // Deliberately no dependency except KaTeX: math is a syntax no hand-written renderer gets right,
 // and nested lists and reference links are still out of scope.
 
-import { shallowRef } from "vue";
+import { shallowRef } from "./reactivity.js";
 
 // Most sessions never use math. Keep the parser, stylesheet and fonts off the
 // initial path, then invalidate rendered formulas once the module is available.
@@ -156,7 +156,7 @@ function table(header, delimiters, rows) {
 
 function codeBlock(language, code) {
 	const label = language ? `<span class="code-lang">${escapeHtml(language)}</span>` : "<span></span>";
-	return `<div class="code-block">${label}<button type="button" class="code-copy" data-copy>Copy</button><pre><code>${escapeHtml(
+	return `<div class="code-block">${label}<button type="button" class="code-copy" data-copy>复制</button><pre><code>${escapeHtml(
 		code,
 	)}</code></pre></div>`;
 }

@@ -1,4 +1,4 @@
-import { computed, reactive, shallowRef } from "vue";
+import { computed, reactive, shallowRef } from "./reactivity.js";
 
 // Kept only in this tab. Async work holds its original object even while another
 // conversation is visible, including uploads that finish after a switch.
@@ -32,7 +32,10 @@ export function createConversations() {
 		if (previousKey) saved.delete(previousKey);
 		if (moveDraft && !old.preparing && !target.text && !target.files.length && !target.attachments.length) {
 			for (const name of ["text", "attachments", "files", "pastes"]) target[name] = old[name];
-			Object.assign(old, { text: "", attachments: [], files: [], pastes: new Map() });
+			old.text = "";
+			old.attachments = [];
+			old.files = [];
+			old.pastes = new Map();
 		}
 		active.value = target;
 		key = next;
@@ -65,8 +68,8 @@ export async function sendHead(owner, post) {
 	try {
 		const result = await post(head);
 		if (owner.queue[0]?.id !== head.id) return;
-		if (result.ok) owner.queue.shift();
-		else if (result.message !== "busy") head.error = result.message || "could not send";
+		if (result.ok) owner.queue = owner.queue.slice(1);
+		else if (result.message !== "busy") owner.queue = [{ ...head, error: result.message || "发送失败" }, ...owner.queue.slice(1)];
 		return result;
 	} finally {
 		owner.sending = null;

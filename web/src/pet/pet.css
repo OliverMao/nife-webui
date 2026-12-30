@@ -1,0 +1,92 @@
+.naigai-pet, .naigai-pet * { box-sizing: border-box; }
+.naigai-pet button {
+	background: none;
+	border: none;
+	padding: 0;
+	font: inherit;
+	color: inherit;
+	cursor: pointer;
+}
+.naigai-pet {
+	position: absolute;
+	z-index: 14;
+	width: var(--naigai-width, 128px);
+	aspect-ratio: 640 / 314;
+	user-select: none;
+	-webkit-user-select: none;
+	-webkit-touch-callout: none;
+}
+.naigai-pet[inert] { pointer-events: none; }
+button.naigai-cat:not(:disabled) {
+	position: relative;
+	display: block;
+	width: 100%;
+	height: 100%;
+	touch-action: none;
+	cursor: grab;
+	border-radius: 40%;
+	filter: drop-shadow(0 2px 2px rgb(0 0 0 / 14%));
+	transition: filter .2s;
+}
+button.naigai-cat:hover { filter: drop-shadow(0 3px 4px rgb(0 0 0 / 23%)); }
+.naigai-pet[data-dragging="true"] button.naigai-cat { cursor: grabbing; }
+.naigai-cat > * { pointer-events: none; }
+/* Each 336 × 176 drawing has an 8px left and 16px top margin for motion. */
+.naigai-cat canvas {
+	position: absolute;
+	left: calc(-8 / 320 * 100%);
+	top: calc(-16 / 157 * 100%);
+	width: calc(336 / 320 * 100%);
+	height: calc(176 / 157 * 100%);
+	max-width: none;
+}
+.naigai-cat canvas:not(.is-ready) {
+	background: var(--naigai-poster) 50% 84.21% / 95.238% 89.205% no-repeat;
+}
+.naigai-panel {
+	position: absolute;
+	width: min(238px, 100cqw - 12px);
+	padding: 7px;
+	border: 1px solid var(--border, #dedede);
+	border-radius: 16px;
+	background: var(--popover, white);
+	color: var(--popover-foreground, #252932);
+	box-shadow: 0 8px 28px #0002, 0 2px 6px #0001;
+	font-size: 12px;
+}
+.naigai-panel::after {
+	content: "";
+	position: absolute;
+	left: calc(var(--tip) - 5px);
+	width: 10px;
+	height: 10px;
+	background: inherit;
+	border: solid var(--border, #dedede);
+	border-width: 0 1px 1px 0;
+	transform: rotate(45deg);
+	bottom: -6px;
+}
+.naigai-panel[data-above="false"]::after { top: -6px; transform: rotate(225deg); }
+.naigai-panel[data-lifted="true"]::after { display: none; }
+.naigai-line, .naigai-actions, .naigai-panel button { display: flex; align-items: center; }
+.naigai-line { padding: 0 0 3px 6px; gap: 8px; }
+.naigai-line strong { font-size: 13px; font-weight: 600; }
+.naigai-line [role="status"] { color: var(--muted-foreground, #777); }
+.naigai-panel button {
+	border-radius: 9px;
+	justify-content: center;
+	transition: background .16s;
+}
+.naigai-line button { margin-left: auto; height: 26px; width: 26px; color: var(--muted-foreground, #777); font-size: 15px; }
+.naigai-panel button:hover, .naigai-panel button:focus-visible { background: var(--accent, #eee); }
+.naigai-actions { gap: 2px; }
+.naigai-actions button { flex: 1; flex-direction: column; height: 48px; gap: 3px; }
+.naigai-actions svg { font-size: 18px; }
+.naigai-actions button:nth-child(1) svg { color: light-dark(#b84655, #ff97a5); }
+.naigai-actions button:nth-child(2) svg { color: light-dark(#ae5d15, #ffb676); }
+.naigai-actions button:nth-child(3) svg { color: light-dark(#6650c6, #b7a5ff); }
+.naigai-actions button:nth-child(4) svg { color: light-dark(#3260ab, #8abaff); }
+@media (prefers-reduced-motion: reduce) {
+	.naigai-pet button { transition: none !important; }
+}
+.naigai-pet[data-reduce-motion="true"] button { transition: none; }

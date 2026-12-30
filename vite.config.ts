@@ -1,4 +1,5 @@
-import vue from "@vitejs/plugin-vue";
+import tailwindcss from "@tailwindcss/vite";
+import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
 /**
@@ -25,7 +26,7 @@ const target = process.env.WEBUI_TARGET;
 
 export default defineConfig({
 	root: "web",
-	plugins: [vue(), woff2Only()],
+	plugins: [woff2Only(), react(), tailwindcss()],
 	// Relative asset URLs: the bundle works at / and under a tunnel prefix (/t/<id>/) without
 	// relying on the edge rewriting index.html.
 	base: "./",
