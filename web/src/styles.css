@@ -220,34 +220,6 @@
 	padding-bottom: 4px;
 }
 
-/* ─── «进行中» 指示器 ─── */
-@keyframes spin-slow {
-	to {
-		transform: rotate(360deg);
-	}
-}
-.think-icon.spinning {
-	animation: spin-slow 3s linear infinite;
-	color: var(--primary);
-}
-@media (prefers-reduced-motion: reduce) {
-	.think-icon.spinning {
-		animation: none;
-	}
-}
-@keyframes pulse-soft {
-	0%,
-	100% {
-		opacity: 1;
-	}
-	50% {
-		opacity: 0.4;
-	}
-}
-.pulse-soft {
-	animation: pulse-soft 1.6s ease-in-out infinite;
-}
-
 /* ─── markdown output ─── */
 .md {
 	display: flex;

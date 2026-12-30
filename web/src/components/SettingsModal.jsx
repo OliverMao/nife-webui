@@ -1,3 +1,4 @@
+import { Activity, BusyLabel } from "./Loading.jsx";
 import { useEffect, useRef } from "react";
 import { cn } from "@vetta-org/ui/utils";
 import { useTracked } from "../hooks.js";
@@ -91,7 +92,7 @@ function GeneralPanel() {
 						<Toggle label="常驻宠物" checked={t.ornament} onChange={(value) => { S.appSettings.ornament = value; }} />
 					</div>
 				</Row>
-				<Row label="减少动态效果" desc="关闭跑马灯、弹窗和对话记录的动画。" labelAttr="减少动态效果">
+				<Row label="减少动态效果" desc="暂停加载动画，减少跑马灯、弹窗和对话记录的动效。" labelAttr="减少动态效果">
 					<Toggle
 						label="减少动态效果"
 						checked={t.reduceMotion}
@@ -105,7 +106,7 @@ function GeneralPanel() {
 				<Section>
 					<Row label="退出登录" desc="清除这个浏览器记住的登录状态；下次打开需要重新输入密码。" labelAttr="退出登录">
 						<button type="button" className={btnDanger} disabled={t.loggingOut} onClick={() => void S.logout()}>
-							{t.loggingOut ? "退出中…" : "退出登录"}
+							{t.loggingOut ? <BusyLabel>退出中</BusyLabel> : "退出登录"}
 						</button>
 					</Row>
 				</Section>
@@ -172,6 +173,7 @@ function ChatPanel() {
 				</Row>
 				{t.codemodeAvailable ? (
 					<Row label="Codemode" desc="模型编写 JavaScript 并行调用其他工具；只有脚本输出会返回给模型。" labelAttr="Codemode">
+						{t.codemodeBusy && <Activity label="正在切换 Codemode" />}
 						<Toggle label="Codemode" checked={Boolean(t.codemode)} disabled={t.codemodeBusy} onChange={() => void S.toggleCodemode()} />
 					</Row>
 				) : null}
@@ -336,7 +338,7 @@ function FilesPanel() {
 			</Section>
 			<div className="flex items-center gap-2">
 				<button type="button" className={btnPrimary} disabled={t.busy} onClick={() => void S.saveS3Settings()}>
-					{t.busy ? "保存中…" : "保存"}
+					{t.busy ? <BusyLabel>保存中</BusyLabel> : "保存"}
 				</button>
 				<button type="button" className={btnGhost} disabled={t.busy} onClick={() => void S.loadS3Config()}>
 					重新载入
@@ -420,7 +422,7 @@ function SyncPanel() {
 				) : null}
 				<div className="flex items-center gap-2 p-3.5">
 					<button type="button" className={btnPrimary} disabled={t.busy} onClick={() => void S.syncModelhub()}>
-						{t.busy ? "同步中…" : "同步全部"}
+						{t.busy ? <BusyLabel>同步中</BusyLabel> : "同步全部"}
 					</button>
 					{t.visible ? <span className="text-[11px] text-muted-foreground">填写一次即可，之后点「同步全部」更新所有配置。</span> : null}
 				</div>
@@ -439,6 +441,7 @@ function SyncPanel() {
 function DevicesPanel() {
 	const t = useTracked(() => ({
 		hosts: S.hostRows.value,
+		loadingHosts: S.hostRequests.value > 0,
 		deviceDraft: snap(S.deviceDraft),
 		deviceForm: S.deviceForm.value,
 		deviceStatus: S.deviceStatus.value,
@@ -446,6 +449,7 @@ function DevicesPanel() {
 		deviceBusy: S.deviceBusy.value,
 		deviceHasPassword: S.deviceHasPassword.value,
 		hostTesting: S.hostTesting.value,
+		removingHost: S.removingHost.value,
 		hostTestText: { ...S.hostTestText },
 	}));
 	useEffect(() => {
@@ -463,7 +467,9 @@ function DevicesPanel() {
 			}
 		>
 			<Section title="SSH 设备" label="SSH 设备">
-				{t.hosts.length === 0 ? (
+				{t.loadingHosts && !t.hosts.length ? (
+					<p className="px-2 py-2 text-xs text-muted-foreground"><BusyLabel>正在载入设备</BusyLabel></p>
+				) : t.hosts.length === 0 ? (
 					<p className="px-3.5 py-3 text-[11.5px] text-muted-foreground">还没有 SSH 设备。添加一个即可在另一台机器上运行对话。</p>
 				) : (
 					t.hosts.map((host) => (
@@ -481,7 +487,7 @@ function DevicesPanel() {
 									</span>
 								) : null}
 								{t.hostTestText[host.alias] ? (
-									<span className="block text-[11px] text-muted-foreground">{t.hostTestText[host.alias]}</span>
+									<span className="block text-[11px] text-muted-foreground">{t.hostTesting === host.alias ? <BusyLabel>{t.hostTestText[host.alias]}</BusyLabel> : t.hostTestText[host.alias]}</span>
 								) : null}
 							</div>
 							<span
@@ -514,9 +520,10 @@ function DevicesPanel() {
 								type="button"
 								className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-destructive"
 								title="移除设备"
+								disabled={t.deviceBusy}
 								onClick={() => void S.removeHostAlias(host)}
 							>
-								<span className="icon-[solar--trash-bin-trash-linear] h-3.5 w-3.5" aria-hidden="true" />
+								{t.removingHost === host.alias ? <Activity label="正在移除设备" /> : <span className="icon-[solar--trash-bin-trash-linear] h-3.5 w-3.5" aria-hidden="true" />}
 							</button>
 						</div>
 					))
@@ -548,7 +555,7 @@ function DevicesPanel() {
 						</Field>
 					</div>
 					{t.deviceStatus ? (
-						<p className={cn("px-3.5 text-[11.5px]", t.deviceBad ? "text-destructive" : "text-muted-foreground")}>{t.deviceStatus}</p>
+						<p className={cn("px-3.5 text-[11.5px]", t.deviceBad ? "text-destructive" : "text-muted-foreground")}>{t.deviceBusy ? <BusyLabel>{t.deviceStatus}</BusyLabel> : t.deviceStatus}</p>
 					) : null}
 					<div className="flex items-center gap-2 p-3.5">
 						{t.deviceForm !== "new" ? (
@@ -601,7 +608,7 @@ function AboutPanel() {
 				{t.update?.outOfDate ? (
 					<Row label="更新">
 						<button type="button" className="text-[12px] font-semibold text-primary hover:underline disabled:opacity-50" disabled={t.updateBusy} onClick={() => void S.doUpdate()}>
-							{t.updateBusy ? "更新中…" : `→ ${t.update.latest}`}
+							{t.updateBusy ? <BusyLabel>更新中</BusyLabel> : `→ ${t.update.latest}`}
 						</button>
 					</Row>
 				) : null}

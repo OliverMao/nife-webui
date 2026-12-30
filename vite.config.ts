@@ -1,6 +1,27 @@
+import { readFileSync } from "node:fs";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { InlineLoader } from "generative-loaders";
+import postcss from "postcss";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { defineConfig, type Plugin } from "vite";
+
+// The password gate cannot fetch the app bundle. Prerender just its loader
+// and the matching rules so the extension still works without React installed.
+const loginLoader = (): Plugin => ({
+	name: "login-loader",
+	apply: "build",
+	generateBundle() {
+		const html = renderToStaticMarkup(createElement(InlineLoader, { variant: "orbit", size: 16 }));
+		const sheet = postcss.parse(readFileSync(new URL(import.meta.resolve("generative-loaders/styles.css")), "utf8"));
+		const css = sheet.nodes.filter(node =>
+			(node.type === "rule" && /\.il-(loader|orbit)\b/.test(node.selector)) ||
+			(node.type === "atrule" && node.name === "keyframes" && node.params === "il-turn")
+		).join("\n");
+		this.emitFile({ type: "asset", fileName: "login-loader.json", source: JSON.stringify({ html, css }) });
+	},
+});
 
 /**
  * KaTeX ships every glyph in ttf, woff and woff2 and its stylesheet lists all three, which would put
@@ -26,7 +47,7 @@ const target = process.env.WEBUI_TARGET;
 
 export default defineConfig({
 	root: "web",
-	plugins: [woff2Only(), react(), tailwindcss()],
+	plugins: [woff2Only(), loginLoader(), react(), tailwindcss()],
 	// Relative asset URLs: the bundle works at / and under a tunnel prefix (/t/<id>/) without
 	// relying on the edge rewriting index.html.
 	base: "./",

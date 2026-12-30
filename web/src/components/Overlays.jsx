@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { useContext, useEffect, useRef, useState } from "react";
 import { ContextMenuView } from "@vetta-org/theme-ui/shared/ContextMenuView";
 import { Button } from "@vetta-org/ui/button";
@@ -151,7 +152,7 @@ export function DeleteConfirm() {
 						取消
 					</Button>
 					<Button variant="destructive" disabled={t.deleting} onClick={() => void S.confirmDeleteSessions()}>
-						{t.deleting ? "删除中…" : t.workspace ? "删除工作区" : single ? "删除该对话" : "删除这些对话"}
+						{t.deleting ? <BusyLabel>删除中</BusyLabel> : t.workspace ? "删除工作区" : single ? "删除该对话" : "删除这些对话"}
 					</Button>
 				</div>
 			</div>

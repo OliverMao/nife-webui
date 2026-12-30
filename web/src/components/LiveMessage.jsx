@@ -1,3 +1,4 @@
+import { Activity } from "./Loading.jsx";
 import { useEffect, useRef, useState } from "react";
 import { mathRenderer, renderMarkdown } from "../markdown.js";
 import { stepLabel } from "../transcript.js";
@@ -99,7 +100,7 @@ export default function LiveMessage() {
 				<details className="process working group/proc" open={opened} onToggle={(event) => setOpened(event.currentTarget.open)}>
 					<summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-lg px-1 py-1 text-[12px] text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground [&::-webkit-details-marker]:hidden">
 						<span className="icon-[solar--alt-arrow-right-linear] h-3 w-3 shrink-0 transition-transform group-open/proc:rotate-90" aria-hidden="true" />
-						<span className="icon-[solar--refresh-linear] think-icon spinning h-3 w-3" aria-hidden="true" />
+						<Activity variant="signal" size={16} className="text-primary" />
 						<span className="shrink-0 font-medium text-foreground/85">处理中</span>
 						{elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
 						<span className="min-w-0 truncate">{stepLabel({ tools: 0, thoughts: 1 })}</span>

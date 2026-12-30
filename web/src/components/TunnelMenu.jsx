@@ -1,3 +1,4 @@
+import { Activity, BusyLabel } from "./Loading.jsx";
 import { GlassButton } from "@vetta-org/ui/glass-button";
 import { cn } from "@vetta-org/ui/utils";
 import { useTracked } from "../hooks.js";
@@ -27,17 +28,7 @@ export default function TunnelMenu() {
 				aria-label={tracked.title}
 				title={tracked.title}
 				className={cn(pageTunnel && "text-emerald-400")}
-				icon={
-					<span
-						className={cn(
-							"h-4 w-4",
-							pending
-								? "icon-[mdi--loading] animate-spin"
-								: "icon-[solar--link-linear]",
-						)}
-						aria-hidden="true"
-					/>
-				}
+				icon={pending ? <Activity size={16} /> : <span className="icon-[solar--link-linear] h-4 w-4" aria-hidden="true" />}
 				onClick={(event) => {
 					event.stopPropagation();
 					S.tunnelMenu.value = !S.tunnelMenu.value;
@@ -57,7 +48,7 @@ export default function TunnelMenu() {
 						<span className="icon-[solar--link-linear] h-3.5 w-3.5 shrink-0" aria-hidden="true" />
 						<span className="min-w-0 flex-1 truncate">Nife Web</span>
 						<span className={cn("text-[11px]", pending ? "text-amber-400" : "text-muted-foreground")}>
-							{tracked.pageAction}
+							{pending ? <BusyLabel>{tracked.pageAction}</BusyLabel> : tracked.pageAction}
 						</span>
 					</button>
 					<div className="px-2 pb-0.5 pt-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -84,7 +75,7 @@ export default function TunnelMenu() {
 												className="px-1 text-muted-foreground hover:text-foreground"
 												onClick={() => void S.unpublishService(row)}
 											>
-												×
+												{tracked.serviceBusy === row.port ? <Activity label="正在停止发布" /> : "×"}
 											</button>
 										</>
 									) : (
@@ -95,7 +86,7 @@ export default function TunnelMenu() {
 											className="px-1 text-primary hover:underline disabled:opacity-40"
 											onClick={() => void S.publishService(row)}
 										>
-											{tracked.serviceBusy === row.port ? "…" : "+"}
+											{tracked.serviceBusy === row.port ? <Activity label="正在发布" /> : "+"}
 										</button>
 									)}
 								</div>
@@ -117,10 +108,11 @@ export default function TunnelMenu() {
 								className="px-1 text-muted-foreground hover:text-foreground"
 								onClick={() => void S.unpublishService(row)}
 							>
-								×
+								{tracked.serviceBusy === row.port ? <Activity label="正在停止发布" /> : "×"}
 							</button>
 						</div>
 					))}
+					{tracked.manualBusy && <span className="px-2 text-xs"><BusyLabel>正在发布端口</BusyLabel></span>}
 					<input
 						value={tracked.manual}
 						className="mt-1 h-7 w-full rounded-lg border border-border bg-secondary px-2 text-[12px] outline-none focus-visible:border-primary/60"

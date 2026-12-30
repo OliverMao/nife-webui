@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { SplashPanel } from "@vetta-org/theme-ui/overlays/SplashPanel";
 import { SplashInputHeader } from "@vetta-org/theme-ui/overlays/SplashParts";
 import { useTracked } from "../hooks.js";
@@ -83,6 +84,9 @@ export default function SearchOverlay() {
 			}
 		>
 			<div className="max-h-[52vh] overflow-y-auto px-2 pb-3">
+				{t.busy && t.results.length > 0 && t.query.trim() && (
+					<p className="px-2 py-1 text-xs text-muted-foreground"><BusyLabel>正在搜索</BusyLabel></p>
+				)}
 				{!t.query.trim() ? (
 					<p className="px-2 py-6 text-center text-[12px] leading-relaxed text-muted-foreground">
 						搜索当前工作区的标题和消息
@@ -90,7 +94,7 @@ export default function SearchOverlay() {
 						↑ ↓ 选择结果 · Enter 打开 · Esc 关闭
 					</p>
 				) : t.busy && t.results.length === 0 ? (
-					<p className="px-2 py-6 text-center text-[12px] text-muted-foreground">正在搜索…</p>
+					<p className="px-2 py-6 text-center text-[12px] text-muted-foreground"><BusyLabel>正在搜索</BusyLabel></p>
 				) : t.error ? (
 					<p className="px-2 py-6 text-center text-[12px] text-destructive">{t.error}</p>
 				) : t.results.length === 0 ? (

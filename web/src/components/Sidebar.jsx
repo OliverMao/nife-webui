@@ -1,3 +1,4 @@
+import { Activity, BusyLabel } from "./Loading.jsx";
 import { useState } from "react";
 import { SidebarPanel, SidebarTopBar } from "@vetta-org/theme-ui/sidebar";
 import { ProjectsPanelView } from "@vetta-org/theme-ui/project/ProjectsPanelView";
@@ -37,20 +38,20 @@ function SessionRow({ session, opts = {} }) {
 		pinned: opts.pinned ?? S.isPinned(session.path),
 	}));
 	const label = S.sessionTitle(session) || session.name || session.path || "会话";
-	return (
+	const row = (
 		<SessionRowView
 			key={session.path || session.sid || label}
 			active={active}
 			label={label}
 			sessionPath={session.path}
 			pinned={pinned}
-			running={Boolean(session.running)}
+			running={false}
 			scheduled={false}
 			waiting={false}
 			renaming={renaming}
 			moreLabel="会话操作"
 			titleExtra={session.device ? `ssh:${session.device}` : session.cwd}
-			iconClassName={session.private ? "icon-[solar--lock-keyhole-linear]" : undefined}
+			iconClassName={session.running ? "invisible" : session.private ? "icon-[solar--lock-keyhole-linear]" : undefined}
 			onOpenContextMenu={(event) => session.private ? event.preventDefault() : S.openSessionMenu(event, session)}
 			onRename={(name) => void S.commitRename(session, name)}
 			onRenameDone={S.cancelRename}
@@ -60,6 +61,15 @@ function SessionRow({ session, opts = {} }) {
 				else void S.switchTo(session.path);
 			}}
 		/>
+	);
+	// The theme only accepts an icon class. Reserve its 14px slot next to the pin.
+	return (
+		<div className="relative">
+			{row}
+			{session.running && !renaming && (
+				<Activity className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-primary" variant="signal" label="运行中" />
+			)}
+		</div>
 	);
 }
 
@@ -96,16 +106,24 @@ function GroupView({ group, scrollParent }) {
 			{sessions.map((session) => <SessionRow key={session.path} session={session} />)}
 		</section>
 	);
+	const loading = expanded && group.loading;
+	const running = !expanded && sessions.some((session) => session.running);
 	return (
 		<ProjectGroupView
 			projectRow={{
 				badge: undefined,
-				displayName: group.name,
+				displayName: (
+					<>
+						{(loading || running) && (
+							<Activity className="mr-1.5 text-primary" variant={loading ? "orbit" : "signal"} label={loading ? "载入会话" : "运行中"} />
+						)}
+						{group.name}
+					</>
+				),
 				expanded,
-				hasRunning: sessions.some((session) => session.running),
+				hasRunning: false,
 				hasWaiting: false,
 				isActive: group.current && Boolean(selected) && (!expanded || !active),
-				loading: group.loading,
 				newSessionTitle: "新建会话",
 				onCollapse: () => void S.toggleProjectGroup(group),
 				onExpand: () => void S.toggleProjectGroup(group),
@@ -127,7 +145,7 @@ function GroupView({ group, scrollParent }) {
 			sessions={{
 				expanded,
 				hasMore: sessions.length > limit,
-				loading: group.loading && !group.loaded,
+				loading: false,
 				labels: { collapse: "收起", expand: "显示全部 " + sessions.length + " 个会话" },
 				onToggleShowAll: () => setShowAll(!showAll),
 				scrollParent,
@@ -219,7 +237,7 @@ export default function Sidebar({ floating, width, onResize, onResizeEnd }) {
 				{projects.map((group) => (
 					<GroupView key={group.key} group={group} scrollParent={scrollEl} />
 				))}
-				{!projects.length && <p className="px-2 py-1 text-xs text-muted-foreground">{tracked.online ? "暂无项目记录" : "正在连接…"}</p>}
+				{!projects.length && <p className="px-2 py-1 text-xs text-muted-foreground">{tracked.online ? "暂无项目记录" : <BusyLabel>正在连接</BusyLabel>}</p>}
 			</div>
 		) },
 	];

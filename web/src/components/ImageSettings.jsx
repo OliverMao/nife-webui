@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../bridge.js";
 import * as S from "../store.js";
@@ -11,7 +12,8 @@ export default function ImageSettings() {
 	const [model, setModel] = useState("");
 	const [size, setSize] = useState("");
 	const [customSize, setCustomSize] = useState(false);
-	const [busy, setBusy] = useState(false);
+	const [operation, setOperation] = useState(null);
+	const busy = operation !== null;
 	const [error, setError] = useState("");
 	const [status, setStatus] = useState("");
 	const controller = useRef(null);
@@ -50,7 +52,7 @@ export default function ImageSettings() {
 
 	const load = async () => {
 		busyRef.current = true;
-		setBusy(true);
+		setOperation("load");
 		clearFeedback();
 		try {
 			const response = await fetch(api("image-gen/config"), { signal: controller.current?.signal });
@@ -69,14 +71,14 @@ export default function ImageSettings() {
 			if (!controller.current?.signal.aborted) setError("无法连接 Nife，请稍后重试。");
 		} finally {
 			busyRef.current = false;
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
 	const save = async () => {
 		if (!saved || !dirty || busy) return;
 		busyRef.current = true;
-		setBusy(true);
+		setOperation("save");
 		clearFeedback();
 		try {
 			const response = await fetch(api("image-gen/config"), {
@@ -100,7 +102,7 @@ export default function ImageSettings() {
 			if (!controller.current?.signal.aborted) setError("无法连接 Nife，请稍后重试。");
 		} finally {
 			busyRef.current = false;
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
@@ -165,10 +167,10 @@ export default function ImageSettings() {
 			) : null}
 			<div className="flex items-center gap-2">
 				<button type="button" className={btnPrimary} disabled={!saved || !dirty || busy} onClick={() => void save()}>
-					{busy ? "保存中…" : "保存设置"}
+					{operation === "save" ? <BusyLabel>保存中</BusyLabel> : "保存设置"}
 				</button>
 				<button type="button" className={btnGhost} disabled={busy} onClick={() => void load()}>
-					重新载入
+					{operation === "load" ? <BusyLabel>载入中</BusyLabel> : "重新载入"}
 				</button>
 			</div>
 		</Panel>

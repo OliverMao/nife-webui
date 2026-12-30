@@ -1,0 +1,33 @@
+.image-generation {
+	position: relative;
+	isolation: isolate;
+	overflow: hidden;
+	min-width: min(144px, 100%);
+	max-width: 100%;
+	max-height: 240px;
+	border-radius: 14px;
+	background:
+		radial-gradient(ellipse at 8% 75%, light-dark(#b4e4ed, #184762), transparent 64%),
+		radial-gradient(ellipse at 95% 65%, light-dark(#ddd2ff, #443775), transparent 66%),
+		light-dark(#eff4fa, #192537);
+	box-shadow: inset 0 0 0 1px light-dark(#53688e18, #ffffff10);
+}
+.image-generation .iml-loader {
+	position: absolute;
+	inset: 0;
+	color: light-dark(#597bd3, #95d9ff);
+	mask-image: linear-gradient(transparent 8%, #000 52%, #0009);
+}
+.image-generation-label {
+	position: absolute;
+	top: 15px;
+	left: 16px;
+	display: inline-flex;
+	align-items: center;
+	gap: 7px;
+	font-size: 13px;
+	line-height: 18px;
+	font-weight: 500;
+	color: light-dark(#334563, #e1ecff);
+}
+.image-generation-label svg { width: 17px; height: 17px; }

@@ -1,3 +1,4 @@
+import { Activity, BusyLabel } from "./Loading.jsx";
 import { useEffect, useRef } from "react";
 import { cn } from "@vetta-org/ui/utils";
 import { useTracked } from "../hooks.js";
@@ -7,20 +8,23 @@ import { openViewer } from "../image-viewer.js";
 import MessageItem from "./MessageItem.jsx";
 import MessageEdit from "./MessageEdit.jsx";
 import LiveMessage from "./LiveMessage.jsx";
+import ImageGeneration from "./ImageGeneration.jsx";
 
 function PromotedMedia({ media }) {
 	if (!media?.length) return null;
 	return (
 		<div className="mt-1 flex flex-wrap items-start gap-2">
 			{media.map((item, i) =>
-				item.type === "audio" ? (
+				item.type === "image-loading" ? (
+					<ImageGeneration key={item.id} job={item} />
+				) : item.type === "audio" ? (
 					<audio key={i} src={dataUrl(item)} controls preload="metadata" className="max-w-full" />
 				) : (
 					<button
 						key={i}
 						type="button"
 						className="overflow-hidden rounded-xl border border-border"
-						aria-label={`Show image ${i + 1}`}
+						aria-label={`查看图片 ${i + 1}`}
 						onClick={() => openViewer(item)}
 					>
 						<img src={dataUrl(item)} alt="" className="block max-h-60 w-auto" />
@@ -31,7 +35,7 @@ function PromotedMedia({ media }) {
 	);
 }
 
-function ProcessRow({ row, rowIndex, rowKeyValue }) {
+function ProcessRow({ row, rowIndex, rowKeyValue, generating }) {
 	const open = useTracked(() => S.openRows.value.has(rowKeyValue));
 	const loading = useTracked(() => S.stepsLoading.has(rowKeyValue));
 	const failed = useTracked(() => S.stepsFailed.has(rowKeyValue));
@@ -55,17 +59,17 @@ function ProcessRow({ row, rowIndex, rowKeyValue }) {
 					)}
 					aria-hidden="true"
 				/>
-				{working ? (
-					<span className="icon-[solar--refresh-linear] think-icon spinning h-3 w-3" aria-hidden="true" />
+				{working && !generating ? (
+					<Activity variant="signal" size={16} className="text-primary" />
 				) : null}
-				<span className="shrink-0 font-medium text-foreground/85">{working ? "处理中" : "已完成"}</span>
-				{working && elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
+				{!generating && <span className="shrink-0 font-medium text-foreground/85">{working ? "处理中" : row.counts.failed ? "有步骤失败" : "已完成"}</span>}
 				<span className="min-w-0 truncate">{S.stepLabel(counts)}</span>
+				{(working || generating) && elapsed ? <span className="shrink-0 tabular-nums">{elapsed}</span> : null}
 			</summary>
 			<div className="ml-3 mt-1 flex flex-col gap-2 border-l border-border pl-3">
 				{loading ? (
 					<div className="flex items-center gap-1.5 text-[12px] text-muted-foreground">
-						<span className="icon-[solar--refresh-linear] think-icon spinning h-3 w-3" aria-hidden="true" />
+						<Activity className="text-primary" />
 						<span>正在加载 {row.counts.tools + row.counts.thoughts} 个步骤…</span>
 					</div>
 				) : failed ? (
@@ -115,6 +119,7 @@ function Row({ row, index }) {
 		editBusy: S.editing.value?.busy,
 		entryId: S.editing.value?.entryId,
 		streaming: S.streaming.value,
+		imageJobs: row.kind === "process" ? S.imageJobs.value : null,
 		draining: S.draining.value,
 		compacting: S.compacting.value,
 		turnPending: S.turnPending.value,
@@ -124,10 +129,11 @@ function Row({ row, index }) {
 		sendKey: S.appSettings.sendKey,
 	}));
 	if (row.kind === "process") {
-		const media = S.promotedMedia(row);
+		const media = S.promotedMedia(row, live.imageJobs);
+		const generating = media.some(item => item.type === "image-loading");
 		return (
 			<div className="flex flex-col gap-2">
-				<ProcessRow row={row} rowIndex={rowIndex} rowKeyValue={key} />
+				<ProcessRow row={row} rowIndex={rowIndex} rowKeyValue={key} generating={generating} />
 				<PromotedMedia media={media} />
 			</div>
 		);
@@ -239,6 +245,7 @@ function Rail() {
 export default function Transcript() {
 	const t = useTracked(() => ({
 		visibleRows: S.visibleRows.value,
+		loadingOlder: S.loadingOlder.value,
 		runStart: S.runStart.value,
 		padPx: S.padPx.value,
 		tailPad: S.tailPad.value,
@@ -247,6 +254,7 @@ export default function Transcript() {
 		liveHosted: S.liveHosted.value,
 		liveThinking: Boolean(S.live.value?.thinking),
 		waitingForModel: S.waitingForModel.value,
+		unplacedImages: S.unplacedImageJobs.value,
 		elapsed: S.elapsedLabel.value,
 		stick: S.stick.value,
 	}));
@@ -273,11 +281,12 @@ export default function Transcript() {
 					))}
 
 					{t.live && (t.liveHasText || (!t.liveHosted && t.liveThinking)) ? <LiveMessage /> : null}
+					<PromotedMedia media={t.unplacedImages} />
 
 					{t.waitingForModel ? (
 						<div className="msg waiting flex items-center gap-1.5 py-1 text-[12px] text-muted-foreground" aria-live="polite">
 							<span className="inline-block w-3.5 shrink-0" aria-hidden="true" />
-							<span className="icon-[solar--refresh-linear] think-icon spinning h-3 w-3" aria-hidden="true" />
+							<Activity variant="signal" size={16} className="text-primary" />
 							<span className="font-medium text-foreground/85">处理中</span>
 							{t.elapsed ? <span className="tabular-nums">{t.elapsed}</span> : null}
 						</div>
@@ -288,6 +297,13 @@ export default function Transcript() {
 					) : null}
 				</div>
 			</section>
+			{t.loadingOlder && (
+				<div className="pointer-events-none absolute inset-x-0 top-2 flex justify-center">
+					<span className="rounded-full border border-border bg-background px-3 py-1 text-xs text-muted-foreground shadow-sm">
+						<BusyLabel>正在加载历史消息</BusyLabel>
+					</span>
+				</div>
+			)}
 			<Rail />
 			{!t.stick ? (
 				<button

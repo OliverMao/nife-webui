@@ -4276,6 +4276,12 @@ const loginFails = new Map<string, { count: number; until: number }>();
  * the machine · project line says which conversation is behind the door.
  */
 function loginPage(title: string): string {
+	let loader = { html: "", css: "" };
+	try {
+		loader = JSON.parse(readFileSync(join(DIST_DIR, "login-loader.json"), "utf8"));
+	} catch {
+		// Keep the password gate usable during an update from an older build.
+	}
 	return `<!doctype html>
 <html lang="zh">
 <head>
@@ -4286,7 +4292,9 @@ function loginPage(title: string): string {
 <script>
 	// Mirror the app's theme so the gate does not flash the wrong palette.
 	try {
-		const saved = JSON.parse(localStorage.getItem("nife-webui.settings.v1") || "{}").theme;
+		const settings = JSON.parse(localStorage.getItem("nife-webui.settings.v1") || "{}");
+		const saved = settings.theme;
+		if (settings.reduceMotion) document.documentElement.dataset.reduceMotion = "true";
 		const light = saved === "light" || (saved === "system" && matchMedia("(prefers-color-scheme: light)").matches);
 		if (light) document.documentElement.dataset.theme = "light";
 	} catch {}
@@ -4403,6 +4411,10 @@ function loginPage(title: string): string {
 	.submit:hover:not(:disabled) { filter: brightness(1.1); box-shadow: 0 12px 32px rgba(92, 110, 240, 0.4); }
 	.submit:active:not(:disabled) { transform: translateY(1px); }
 	.submit:disabled { opacity: 0.65; cursor: default; }
+	${loader.css}
+	.submit .il-loader { margin-right: 6px; }
+	.submit:disabled .idle, .submit:enabled .busy { display: none; }
+	[data-reduce-motion="true"] .il-loader * { animation: none; }
 	.shake { animation: shake 240ms ease; }
 	@keyframes shake {
 		20% { transform: translateX(-5px); }
@@ -4411,6 +4423,7 @@ function loginPage(title: string): string {
 		80% { transform: translateX(3px); }
 	}
 	@media (prefers-reduced-motion: reduce) {
+		.il-loader * { animation: none; }
 		.shake { animation: none; }
 		input, .submit { transition: none; }
 	}
@@ -4436,7 +4449,7 @@ function loginPage(title: string): string {
 			<span class="caps" id="c" hidden>⇪ 大写锁定已开启</span>
 			<span class="error" id="e" role="alert" hidden></span>
 		</div>
-		<button class="submit" id="s" type="submit">进入</button>
+		<button class="submit" id="s" type="submit"><span class="idle">进入</span><span class="busy">${loader.html}验证中</span></button>
 	</form>
 </main>
 <script>
@@ -4467,7 +4480,7 @@ function loginPage(title: string): string {
 
 	function fail(message) {
 		button.disabled = false;
-		button.textContent = "进入";
+		button.removeAttribute("aria-busy");
 		error.textContent = message;
 		error.hidden = false;
 		card.classList.remove("shake");
@@ -4480,7 +4493,7 @@ function loginPage(title: string): string {
 		event.preventDefault();
 		if (button.disabled) return;
 		button.disabled = true;
-		button.textContent = "验证中…";
+		button.setAttribute("aria-busy", "true");
 		error.hidden = true;
 		try {
 			const response = await fetch(base + "/api/login", {

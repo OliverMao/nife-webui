@@ -1,3 +1,4 @@
+import { Activity, AttachmentLoading, BusyLabel } from "./Loading.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { uploadFile } from "../bridge.js";
 import { formatBytes, splitAttachments } from "../files.js";
@@ -262,6 +263,7 @@ export default function MessageEdit({
 								title={image.loading ? "准备中…" : image.name || "粘贴的图片"}
 							>
 								<img src={image.previewUrl || image.url} alt="" />
+								{image.loading && <AttachmentLoading />}
 								<button type="button" className="attachment-remove" title="移除图片" onClick={() => removeImage(image.id)}>
 									×
 								</button>
@@ -273,7 +275,7 @@ export default function MessageEdit({
 								className="relative flex min-w-0 items-center gap-1.5 rounded-lg border border-border/60 bg-secondary/60 px-2 py-1.5 text-[12px]"
 								title={file.path || file.name}
 							>
-								<FileIcon name={file.name} />
+								{!file.path && typeof file.text !== "string" ? <Activity /> : <FileIcon name={file.name} />}
 								<span className="flex min-w-0 flex-col">
 									<span className="max-w-[140px] truncate">{file.name}</span>
 									<span className="text-[10.5px] text-muted-foreground">{fileSize(file)}</span>
@@ -323,7 +325,9 @@ export default function MessageEdit({
 						title={interrupt ? "停止当前回复，从这条消息重新开始" : "从这条消息重新开始"}
 						onClick={submit}
 					>
-						{busy ? "处理中…" : uploading ? "上传中…" : preparing ? "准备中…" : waiting ? "等待保存…" : interrupt ? "停止并重新发送" : "重新发送"}
+						{busy || uploading || preparing || waiting ? (
+							<BusyLabel>{busy ? "处理中" : uploading ? "上传中" : preparing ? "准备中" : "等待保存"}</BusyLabel>
+						) : interrupt ? "停止并重新发送" : "重新发送"}
 					</button>
 				</div>
 			</div>

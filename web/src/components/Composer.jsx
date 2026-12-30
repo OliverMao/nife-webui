@@ -1,3 +1,4 @@
+import { Activity, AttachmentLoading, BusyLabel } from "./Loading.jsx";
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -145,7 +146,7 @@ function ModelChip() {
 							title={t.streaming ? "请先停止当前任务" : "压缩对话上下文"}
 							onClick={() => void S.compactContext()}
 						>
-							<span className="icon-[solar--minimize-square-2-linear] h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+							{t.compacting ? <Activity /> : <span className="icon-[solar--minimize-square-2-linear] h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
 							<span className="min-w-0 flex-1 truncate">{t.compacting ? "压缩中…" : "压缩上下文"}</span>
 							{t.contextPercent !== null ? (
 								<span className="shrink-0 text-[11px] text-muted-foreground">{Math.round(t.contextPercent)}%</span>
@@ -316,7 +317,7 @@ function QueueStrip() {
 									发送失败
 								</span>
 							) : t.draining && index === 0 && !t.paused ? (
-								<span className="shrink-0 text-[11px] text-muted-foreground">发送中…</span>
+								<span className="shrink-0 text-[11px] text-muted-foreground"><BusyLabel>发送中</BusyLabel></span>
 							) : S.metaOf(item) ? (
 								<span className="shrink-0 text-[11px] text-muted-foreground">{S.metaOf(item)}</span>
 							) : null}
@@ -344,6 +345,7 @@ function Attachments({ images, files }) {
 			{images.map((image) => (
 				<figure key={image.id} className={cn("attachment", image.loading && "loading")}>
 					<img src={image.previewUrl || image.url} alt={image.name} title={image.loading ? "准备中…" : image.name} />
+					{image.loading && <AttachmentLoading />}
 					<button type="button" className="attachment-remove" title="移除图片" onClick={() => S.removeImage(image.id)}>
 						×
 					</button>
@@ -355,7 +357,7 @@ function Attachments({ images, files }) {
 					className="relative flex min-w-0 items-center gap-1.5 rounded-lg border border-border/60 bg-secondary/60 px-2 py-1.5 text-[12px]"
 					title={file.path || file.name}
 				>
-					<FileIcon name={file.name} />
+					{!file.path && typeof file.text !== "string" ? <Activity /> : <FileIcon name={file.name} />}
 					<span className="flex min-w-0 flex-col">
 						<span className="max-w-[140px] truncate">{file.name}</span>
 						<span className="text-[10.5px] text-muted-foreground">{S.fileSize(file)}</span>
@@ -384,7 +386,7 @@ function VoiceBar() {
 	if (t.state === "idle") return null;
 	return (
 		<div className="mx-3 mb-1 flex items-center gap-2 rounded-lg bg-primary/10 px-2.5 py-1.5 text-[12px]" role="status" aria-live="polite">
-			<span className="inline-block h-1.5 w-1.5 rounded-full bg-primary pulse-soft" aria-hidden="true" />
+			<Activity variant="signal" size={16} className="text-primary" />
 			<span className="font-medium text-foreground">{t.label}</span>
 			{t.state !== "starting" ? <span className="tabular-nums text-muted-foreground">{t.time}</span> : null}
 			<button
@@ -437,6 +439,7 @@ export function WorkspacePicker() {
 		hostTab: S.hostTab.value,
 		hostAlias: S.hostAlias.value,
 		hosts: S.hostRows.value,
+		loadingHosts: S.hostRequests.value > 0,
 		hostsLoaded: S.hostsLoaded.value,
 		deviceForm: S.deviceForm.value,
 		deviceStatus: S.deviceStatus.value,
@@ -533,7 +536,9 @@ export function WorkspacePicker() {
 							</button>
 						</div>
 					))}
-					{t.hosts.length === 0 ? (
+					{t.loadingHosts && !t.hosts.length ? (
+						<p className="px-2 py-2 text-xs text-muted-foreground"><BusyLabel>正在载入设备</BusyLabel></p>
+					) : t.hosts.length === 0 ? (
 						<p className="px-1.5 py-1 text-[11.5px] text-muted-foreground">还没有 SSH 设备。加一台，之后就在这里选它。</p>
 					) : null}
 					<button
@@ -588,7 +593,7 @@ export function WorkspacePicker() {
 						<input className={fieldClass} value={draft.proxyJump} spellCheck={false} placeholder="可选" onChange={(e) => { S.deviceDraft.proxyJump = e.target.value; }} />
 					</label>
 					{t.deviceStatus ? (
-						<p className={cn("text-[11.5px]", t.deviceBad ? "text-destructive" : "text-muted-foreground")}>{t.deviceStatus}</p>
+						<p className={cn("text-[11.5px]", t.deviceBad ? "text-destructive" : "text-muted-foreground")}>{t.deviceBusy ? <BusyLabel>{t.deviceStatus}</BusyLabel> : t.deviceStatus}</p>
 					) : null}
 					<div className="flex items-center gap-1.5">
 						{t.deviceForm !== "new" ? (
@@ -771,7 +776,7 @@ export function WorkspacePicker() {
 							</div>
 							<div className="flex max-h-52 flex-col gap-0.5 overflow-y-auto">
 								{t.browseBusy ? (
-									<p className="px-2 py-1 text-[11.5px] text-muted-foreground">读取文件夹…</p>
+									<p className="px-2 py-1 text-[11.5px] text-muted-foreground"><BusyLabel>读取文件夹</BusyLabel></p>
 								) : t.browseError ? (
 									<p className="px-2 py-1 text-[11.5px] text-destructive">{t.browseError}</p>
 								) : t.browseDirs.length === 0 ? (
@@ -811,7 +816,7 @@ export function WorkspacePicker() {
 					disabled={t.newBusy || !t.targetPath || (!t.hostAlias && t.targetPath === t.cwd)}
 					onClick={() => void S.pickWorkspace(S.targetPath.value)}
 				>
-					{!t.hostAlias && t.targetPath === t.cwd ? "已是当前目录" : "在此新建对话"}
+					{t.newBusy ? <BusyLabel>创建中</BusyLabel> : !t.hostAlias && t.targetPath === t.cwd ? "已是当前目录" : "在此新建对话"}
 				</button>
 			</div>
 		</div>
@@ -908,7 +913,7 @@ export default function Composer({ home = false }) {
 
 	return (
 		<form
-			aria-busy={t.busy}
+			aria-busy={t.busy || t.switching}
 			inert={t.busy || t.switching}
 			className="composer relative shrink-0 px-2 pb-3 pt-1 sm:px-4 sm:pb-4"
 			onSubmit={(event) => {
@@ -918,6 +923,7 @@ export default function Composer({ home = false }) {
 		>
 			{t.connectionError || (!t.online && t.sessionId) ? (
 				<div className="mx-auto mb-2 flex w-full max-w-2xl items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[12px] text-amber-200" role="status">
+					{!t.online && !t.connectionError && <Activity />}
 					<span className="min-w-0 flex-1">{t.connectionError || "连接中断，正在重连。草稿保留在本页。"}</span>
 					<button type="button" className="shrink-0 rounded-md px-1.5 py-0.5 text-[11.5px] underline hover:no-underline" onClick={S.connect}>
 						重新连接
@@ -936,6 +942,9 @@ export default function Composer({ home = false }) {
 						)}
 					>
 						<MessageInputContent>
+							{t.preparing && !t.attachments.length && !t.files.length && (
+								<div className="px-3 pt-2 text-xs text-muted-foreground"><BusyLabel>正在读取附件</BusyLabel></div>
+							)}
 							<Attachments images={t.attachments} files={t.files} />
 							<textarea
 								ref={textareaRef}
@@ -971,11 +980,11 @@ export default function Composer({ home = false }) {
 									) : null}
 								</MessageInputToolbarLeading>
 								<MessageInputToolbarTrailing>
-									{!home && <ContextRingView
+									{!home && !t.compacting && <ContextRingView
 										percent={t.contextPercent ?? 0}
 										offset={CIRCUMFERENCE * (1 - Math.min(100, Math.max(0, t.contextPercent ?? 0)) / 100)}
 										color={ringColor}
-										isCompacting={t.compacting}
+										isCompacting={false}
 										tooltip={t.usageDetail || t.usageLine || "上下文用量"}
 										className="mr-1"
 									/>}
@@ -1014,22 +1023,26 @@ export default function Composer({ home = false }) {
 											加入队列
 										</button>
 									) : null}
-									<SendButton
-										pending={t.busy ? {label:"创建中"} : undefined}
-										canSend={t.canSend}
-										isStreaming={t.composerStopsTask}
-										labels={{ sendMessage: "发送", stopGenerating: "停止任务" }}
-										onSend={() => void S.send()}
-										onAbort={() => void S.abort()}
-									/>
+									{t.busy || t.switching ? (
+										<button type="button" disabled aria-busy="true" className="h-8 shrink-0 rounded-full bg-primary px-2.5 text-xs text-primary-foreground">
+											<BusyLabel>{t.busy ? "创建中" : "切换中"}</BusyLabel>
+										</button>
+									) : (
+										<SendButton
+											canSend={t.canSend}
+											isStreaming={t.composerStopsTask}
+											labels={{ sendMessage: "发送", stopGenerating: "停止任务" }}
+											onSend={() => void S.send()}
+											onAbort={() => void S.abort()}
+										/>
+									)}
 								</MessageInputToolbarTrailing>
 							</MessageInputToolbar>
 						</MessageInputContent>
 					</MessageInputSurface>
 					{!t.draft && t.compacting ? (
 						<div className="absolute inset-0 z-20 flex items-center justify-center gap-2 rounded-[20px] bg-background/60 text-[12px] font-medium text-foreground backdrop-blur-sm">
-							<span className="icon-[solar--refresh-linear] h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-							正在压缩上下文…
+							<BusyLabel>正在压缩上下文</BusyLabel>
 						</div>
 					) : null}
 				</div>

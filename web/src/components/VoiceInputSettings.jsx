@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../bridge.js";
 import { Section, Field, inputClass, btnPrimary, btnGhost } from "./settings-ui.jsx";
@@ -5,7 +6,8 @@ import { Section, Field, inputClass, btnPrimary, btnGhost } from "./settings-ui.
 export default function VoiceInputSettings() {
 	const [form, setForm] = useState({ url: "", apiKey: "", model: "", language: "auto" });
 	const [status, setStatus] = useState({ configured: false, hasKey: false, effective: null, error: "" });
-	const [busy, setBusy] = useState(false);
+	const [operation, setOperation] = useState(null);
+	const busy = operation !== null;
 	const [message, setMessage] = useState("");
 	const [error, setError] = useState("");
 	const controller = useRef(null);
@@ -26,7 +28,7 @@ export default function VoiceInputSettings() {
 	};
 
 	const load = async () => {
-		setBusy(true);
+		setOperation("load");
 		setError("");
 		try {
 			const response = await fetch(api("voice/config"), { signal: controller.current?.signal });
@@ -35,7 +37,7 @@ export default function VoiceInputSettings() {
 		} catch (caught) {
 			if (!controller.current?.signal.aborted) setError(caught instanceof Error ? caught.message : "无法读取语音输入配置");
 		} finally {
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
@@ -51,7 +53,7 @@ export default function VoiceInputSettings() {
 			setError("请填写模型 id");
 			return;
 		}
-		setBusy(true);
+		setOperation("save");
 		setError("");
 		setMessage("");
 		try {
@@ -68,13 +70,13 @@ export default function VoiceInputSettings() {
 		} catch (caught) {
 			if (!controller.current?.signal.aborted) setError(caught instanceof Error ? caught.message : "无法保存语音输入配置");
 		} finally {
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
 	const test = async () => {
 		if (busy) return;
-		setBusy(true);
+		setOperation("test");
 		setError("");
 		setMessage("");
 		try {
@@ -85,7 +87,7 @@ export default function VoiceInputSettings() {
 		} catch (caught) {
 			if (!controller.current?.signal.aborted) setError(caught instanceof Error ? caught.message : "测试失败");
 		} finally {
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
@@ -127,11 +129,12 @@ export default function VoiceInputSettings() {
 				</p>
 			) : null}
 			<div className="flex items-center gap-2 px-3.5 pb-3">
+				{operation === "load" && <BusyLabel>载入中</BusyLabel>}
 				<button type="button" className={btnPrimary} disabled={busy} onClick={() => void save()}>
-					{busy ? "处理中…" : "保存"}
+					{operation === "save" ? <BusyLabel>保存中</BusyLabel> : "保存"}
 				</button>
 				<button type="button" className={btnGhost} disabled={busy} onClick={() => void test()}>
-					测试模型
+					{operation === "test" ? <BusyLabel>测试中</BusyLabel> : "测试模型"}
 				</button>
 			</div>
 			{error ? (

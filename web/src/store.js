@@ -5,6 +5,7 @@ import { createConversations, observeAbort, sendHead } from "./conversations.js"
 import { blobToBase64, imageFileName, previewImage } from "./images.js";
 import { audioOf, blocksOf, dataUrl, imagesOf, textOf } from "./message-utils.js";
 import { closeViewer, openViewer, viewerImage } from "./image-viewer.js";
+import { snapshotImageJobs, updateImageJobs } from "./image-jobs.js";
 import { IMAGE_MAX_COUNT, asImageFile, expandPastes, imageFiles, imageFromLink, imageLinkOf, imageProblem, pasteMarker, readClipboard } from "./paste.js";
 import { metaOf, previewOf, promptTextOf, queueProblem } from "./queue.js";
 export { metaOf, previewOf };
@@ -45,6 +46,7 @@ export const messages = shallowRef([]);
 export const loadedFrom = ref(0);
 export const live = ref(null);
 export const streaming = ref(false);
+export const imageJobs = shallowRef([]);
 export const online = ref(false);
 export const state = ref(reactive({
 	name: "",
@@ -982,7 +984,10 @@ export async function openModelManager() {
 	await loadModelManager();
 }
 
+export const modelRequests = ref(0);
+
 export async function loadModelManager() {
+	modelRequests.value++;
 	modelManagerError.value = "";
 	try {
 		const response = await fetch(api("models"));
@@ -993,6 +998,8 @@ export async function loadModelManager() {
 		modelManager.value = await response.json();
 	} catch {
 		modelManagerError.value = "无法读取模型列表，请检查连接后重试";
+	} finally {
+		modelRequests.value--;
 	}
 }
 
@@ -3221,6 +3228,7 @@ export const liveHosted = computed(() => liveRowKey.value !== "");
 export const liveHasText = computed(() => Boolean(live.value?.text));
 
 export const waitingForModel = computed(() => {
+	if (imageJobs.value.length) return false;
 	if (!streaming.value && !turnPending.value) return false;
 	if (liveHasText.value || Boolean(live.value?.thinking)) return false;
 	if (workingRowKey.value || liveRowKey.value) return false;
@@ -3341,7 +3349,20 @@ export const rowWorking = (row) => {
 };
 
 const GENERATIVE_TOOLS = new Set(["image_gen", "tts"]);
-export function promotedMedia(row) {
+// Some hosts start execution before the assistant row has arrived.
+export const unplacedImageJobs = computed(() => {
+	if (!imageJobs.value.length) return [];
+	const placed = new Set();
+	for (const row of rows.value) {
+		if (row.kind !== "process") continue;
+		for (const step of row.steps) {
+			for (const block of blocksOf(step.message)) if (block?.type === "toolCall") placed.add(block.id);
+		}
+	}
+	return imageJobs.value.filter(job => !placed.has(job.id));
+});
+
+export function promotedMedia(row, jobs = []) {
 	if (row.kind !== "process") return [];
 	const out = [];
 	const collect = (toolName, content) => {
@@ -3350,7 +3371,15 @@ export function promotedMedia(row) {
 	};
 	for (const step of row.steps) {
 		if (step.kind === "result") collect(step.message?.toolName, step.message?.content);
-		else for (const result of Object.values(step.results ?? {})) collect(result?.toolName, result?.content);
+		else for (const block of blocksOf(step.message)) {
+			if (block?.type !== "toolCall") continue;
+			const result = step.results?.[block.id];
+			if (result) collect(result.toolName ?? block.name, result.content);
+			else if (block.name === "image_gen") {
+				const job = jobs.find(job => job.id === block.id);
+				if (job) out.push(job);
+			}
+		}
 	}
 	return out;
 }
@@ -3413,13 +3442,13 @@ watch(() => rows.value.length, () => {
 	if (!stick.value) trimWindow();
 });
 
-let loadingOlder = false;
+export const loadingOlder = ref(false);
 export const hasOlder = computed(() => loadedFrom.value > 0);
 
 export async function loadOlder() {
-	if (loadingOlder || loadedFrom.value === 0) return 0;
+	if (loadingOlder.value || loadedFrom.value === 0) return 0;
 	const version = transcriptVersion;
-	loadingOlder = true;
+	loadingOlder.value = true;
 	try {
 		const response = await fetch(api(`messages?before=${loadedFrom.value}`));
 		if (!response.ok) return 0;
@@ -3446,7 +3475,7 @@ export async function loadOlder() {
 		if (version === transcriptVersion) showNotice("无法加载更早的消息，请重试");
 		return 0;
 	} finally {
-		if (version === transcriptVersion) loadingOlder = false;
+		if (version === transcriptVersion) loadingOlder.value = false;
 	}
 }
 
@@ -4097,6 +4126,7 @@ export function handle(payload) {
 	}
 	trackRunning(payload);
 	if (fromOtherSession(payload)) return;
+	if (payload.type !== "message_update") imageJobs.value = updateImageJobs(imageJobs.value, payload);
 	switch (payload.type) {
 		case "message_start":
 			if (payload.message?.role === "assistant") {
@@ -4224,7 +4254,8 @@ async function finishCompaction(owner) {
 	if (activeConversation.value === owner) void drain();
 }
 
-const transcriptEvents = new Set(["message_start", "message_update", "message_end", "entry_id", "agent_start", "agent_settled"]);
+const transcriptEvents = new Set(["message_start", "message_update", "message_end", "entry_id", "agent_start", "agent_settled",
+	"tool_execution_start", "tool_execution_end"]);
 let snapshotId = 0;
 let syncing;
 let firstConnection = true;
@@ -4328,7 +4359,7 @@ export async function loadState(destination, moveDraft = false) {
 	connectionError.value = "";
 	metaRequest++;
 	transcriptVersion++;
-	loadingOlder = false;
+	loadingOlder.value = false;
 	if (state.value.sessionId !== loaded.sessionId || state.value.sid !== loaded.sid) {
 		if (voiceClient.value || voice.state !== "idle") cancelVoice(true);
 		cancelEdit();
@@ -4361,6 +4392,7 @@ export async function loadState(destination, moveDraft = false) {
 	messages.value = page ?? [];
 	loadedFrom.value = loaded.loadedFrom ?? 0;
 	streaming.value = Boolean(loaded.streaming);
+	imageJobs.value = snapshotImageJobs(messages.value, streaming.value);
 	live.value = loaded.live ? reactive({ text: loaded.live.text ?? "", thinking: loaded.live.thinking ?? "" }) : null;
 	pendingText = "";
 	pendingThinking = "";
@@ -4649,8 +4681,11 @@ export { viewerImage, closeViewer, openViewer } from "./image-viewer.js";
 export { stepLabel } from "./transcript.js";
 
 /* ------------------------------------------------------------------ hosts (SSH devices) */
+export const hostRequests = ref(0);
+
 export async function loadHosts({ force = false } = {}) {
 	if (hostsLoaded.value && !force) return;
+	hostRequests.value++;
 	try {
 		const response = await fetch(api("hosts"));
 		if (!response.ok) return;
@@ -4659,6 +4694,8 @@ export async function loadHosts({ force = false } = {}) {
 		hostsLoaded.value = true;
 	} catch {
 		// a picker without devices is still a picker: the local filesystem keeps working
+	} finally {
+		hostRequests.value--;
 	}
 }
 
@@ -4695,6 +4732,8 @@ export const deviceHasPassword = computed(() => {
 export async function clearDevicePassword() {
 	if (!deviceForm.value || deviceBusy.value) return;
 	deviceBusy.value = true;
+	deviceBad.value = false;
+	deviceStatus.value = "正在清除密码";
 	const result = await postDetailed("hosts/save", {
 		alias: deviceForm.value,
 		host: deviceDraft.host.trim() || hostRows.value.find((host) => host.alias === deviceForm.value)?.host,
@@ -4712,8 +4751,8 @@ export async function clearDevicePassword() {
 	}
 	hostRows.value = Array.isArray(result.data?.hosts) ? result.data.hosts : hostRows.value;
 	deviceDraft.password = "";
-	await loadHosts({ force: true });
 	deviceStatus.value = "已清除密码";
+	await loadHosts({ force: true });
 	deviceBad.value = false;
 }
 
@@ -4751,11 +4790,15 @@ export async function testHostAlias(host) {
 	);
 }
 
+export const removingHost = ref("");
+
 export async function removeHostAlias(host) {
 	if (deviceBusy.value) return;
 	if (!window.confirm(`删除设备“${host.alias}”？`)) return;
 	deviceBusy.value = true;
+	removingHost.value = host.alias;
 	const result = await postDetailed("hosts/remove", { alias: host.alias });
+	removingHost.value = "";
 	deviceBusy.value = false;
 	if (!result.ok) {
 		showNotice(result.message || "删除失败");
@@ -4792,7 +4835,7 @@ export async function saveDevice() {
 		return;
 	}
 	deviceBusy.value = true;
-	deviceStatus.value = "";
+	deviceStatus.value = "保存中";
 	deviceBad.value = false;
 	const result = await postDetailed("hosts/save", {
 		alias: draft.alias.trim(),
@@ -4825,7 +4868,7 @@ export async function testDevice() {
 		return;
 	}
 	deviceBusy.value = true;
-	deviceStatus.value = "连接中…";
+	deviceStatus.value = "连接中";
 	deviceBad.value = false;
 	const saved = await postDetailed("hosts/save", {
 		alias: draft.alias.trim(),
@@ -4865,6 +4908,8 @@ export async function testDevice() {
 export async function removeDevice() {
 	if (deviceBusy.value || deviceForm.value === "new") return;
 	deviceBusy.value = true;
+	deviceBad.value = false;
+	deviceStatus.value = "删除中";
 	const result = await postDetailed("hosts/remove", { alias: deviceForm.value });
 	deviceBusy.value = false;
 	if (!result.ok) {

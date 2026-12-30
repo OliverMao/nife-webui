@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { useState } from "react";
 import { cn } from "@vetta-org/ui/utils";
 import { useTracked } from "../hooks.js";
@@ -121,7 +122,7 @@ function ProviderEditor({ form }) {
 					disabled={busy || !writable || (form.defined && !dirty)}
 					onClick={() => void S.saveModelForm()}
 				>
-					{busy ? "保存中…" : "保存"}
+					{busy ? <BusyLabel>保存中</BusyLabel> : "保存"}
 				</button>
 			</div>
 		</div>
@@ -357,7 +358,7 @@ function ModelEditor({ form }) {
 					disabled={busy || !writable || (form.mode === "edit" && !dirty)}
 					onClick={() => void S.saveModelForm()}
 				>
-					{busy ? "保存中…" : form.mode === "create" ? "添加模型" : "保存"}
+					{busy ? <BusyLabel>保存中</BusyLabel> : form.mode === "create" ? "添加模型" : "保存"}
 				</button>
 			</div>
 		</div>
@@ -367,6 +368,7 @@ function ModelEditor({ form }) {
 export default function ModelsSettings() {
 	const t = useTracked(() => ({
 		manager: S.modelManager.value,
+		loading: S.modelRequests.value > 0,
 		busy: S.modelManagerBusy.value,
 		error: S.modelManagerError.value,
 		filter: S.modelFilter.value,
@@ -382,7 +384,7 @@ export default function ModelsSettings() {
 	if (!t.manager) {
 		return (
 			<Panel title="模型" description="尚未载入模型目录。">
-				<p className="text-[12px] text-muted-foreground">{t.error || "正在载入模型…"}</p>
+				<p className="text-[12px] text-muted-foreground">{t.error || <BusyLabel>正在载入模型</BusyLabel>}</p>
 				{t.error && <button type="button" className="text-sm text-primary" onClick={() => void S.loadModelManager()}>重新加载</button>}
 			</Panel>
 		);
@@ -423,8 +425,8 @@ export default function ModelsSettings() {
 					<button type="button" className={btnGhost} disabled={t.busy} onClick={S.startCreateProvider}>
 						添加供应商
 					</button>
-					<button type="button" className={btnGhost} disabled={t.busy} onClick={() => void S.loadModelManager()}>
-						重新载入
+					<button type="button" className={btnGhost} disabled={t.busy || t.loading} onClick={() => void S.loadModelManager()}>
+						{t.loading ? <BusyLabel>载入中</BusyLabel> : "重新载入"}
 					</button>
 				</div>
 			}
@@ -520,7 +522,7 @@ export default function ModelsSettings() {
 														取消
 													</button>
 													<button type="button" className={btnDanger} disabled={t.busy} onClick={() => void S.confirmDeleteModel()}>
-														{t.busy ? "删除中…" : "删除"}
+														{t.busy ? <BusyLabel>删除中</BusyLabel> : "删除"}
 													</button>
 												</>
 											) : (

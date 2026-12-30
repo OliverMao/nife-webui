@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { cn } from "@vetta-org/ui/utils";
 import { useEffect, useRef, useState } from "react";
 import { FILE_ICONS, fileKind, splitAttachments } from "../files.js";
@@ -46,7 +47,7 @@ export function BlockItem({ block, results, flat = false }) {
 					<span className="icon-[solar--alt-arrow-right-linear] h-3 w-3 shrink-0 transition-transform group-open/tool:rotate-90" aria-hidden="true" />
 					<span className="shrink-0 font-medium text-foreground/90">{toolLabel(block)}</span>
 					<span className="min-w-0 truncate">{toolArg(block)}</span>
-					{!result ? <span className="ml-auto shrink-0 text-[11px] text-primary">运行中</span> : null}
+					{!result ? <span className="ml-auto shrink-0 text-[11px] text-primary"><BusyLabel>运行中</BusyLabel></span> : null}
 				</summary>
 				<div className="ml-3 mt-1 flex flex-col gap-2 border-l border-border pl-3">
 					<pre className="overflow-x-auto rounded-lg border border-border bg-black/20 p-2 font-mono text-[11.5px] leading-relaxed text-foreground/90">

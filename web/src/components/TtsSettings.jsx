@@ -1,3 +1,4 @@
+import { BusyLabel } from "./Loading.jsx";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../bridge.js";
 import * as S from "../store.js";
@@ -70,7 +71,8 @@ export default function TtsSettings() {
 		referenceMode: "auto", referenceAudio: "", referenceText: "",
 	});
 	const [models, setModels] = useState([]);
-	const [busy, setBusy] = useState(false);
+	const [operation, setOperation] = useState(null);
+	const busy = operation !== null;
 	const [playing, setPlaying] = useState(false);
 	const [error, setError] = useState("");
 	const [status, setStatus] = useState("");
@@ -167,7 +169,7 @@ export default function TtsSettings() {
 	};
 
 	const load = async () => {
-		setBusy(true);
+		setOperation("load");
 		clearFeedback();
 		try {
 			const response = await fetch(api("tts/config"), { signal: controller.current?.signal });
@@ -181,7 +183,7 @@ export default function TtsSettings() {
 		} catch {
 			if (!controller.current?.signal.aborted) setError("无法连接 Nife，请稍后重试。");
 		} finally {
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
@@ -381,7 +383,7 @@ export default function TtsSettings() {
 			setError("最长生成 max_new_tokens 必须是 0–32768 的整数");
 			return;
 		}
-		setBusy(true);
+		setOperation("save");
 		clearFeedback();
 		try {
 			const response = await fetch(api("tts/config"), {
@@ -410,7 +412,7 @@ export default function TtsSettings() {
 		} catch {
 			if (!controller.current?.signal.aborted) setError("无法连接 Nife，请稍后重试。");
 		} finally {
-			setBusy(false);
+			setOperation(null);
 		}
 	};
 
@@ -498,6 +500,7 @@ export default function TtsSettings() {
 
 			<Section title="音色" label="音色">
 				<div className="flex flex-col gap-1 p-2">
+					{voicesBusy && <span className="px-2.5 text-xs text-muted-foreground"><BusyLabel>正在更新音色</BusyLabel></span>}
 					<button
 						type="button"
 						className={cn(
@@ -567,7 +570,7 @@ export default function TtsSettings() {
 						disabled={voicesBusy || voiceBusy || voiceSaving || Boolean(voiceForm)}
 						onClick={() => voiceFileInput.current?.click()}
 					>
-						{voiceBusy ? "转写中…" : "添加音色…"}
+						{voiceBusy ? <BusyLabel>转写中</BusyLabel> : "添加音色…"}
 					</button>
 				</div>
 				<input ref={voiceFileInput} type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.aac,.flac,.webm" hidden onChange={onVoiceFileChange} />
@@ -608,7 +611,7 @@ export default function TtsSettings() {
 								</button>
 							)}
 							<button type="button" className={btnPrimary} disabled={voiceSaving} onClick={() => void confirmVoice()}>
-								{voiceSaving ? "保存中…" : voiceForm.mode === "add" ? "确认添加" : "确认修改"}
+								{voiceSaving ? <BusyLabel>保存中</BusyLabel> : voiceForm.mode === "add" ? "确认添加" : "确认修改"}
 							</button>
 							<button type="button" className={btnGhost} disabled={voiceSaving} onClick={() => setVoiceForm(null)}>
 								取消
@@ -629,10 +632,10 @@ export default function TtsSettings() {
 				) : null}
 				<div className="flex items-center gap-2 px-3.5 pb-3">
 					<button type="button" className={btnPrimary} disabled={!saved || !dirty || busy} onClick={() => void save()}>
-						{busy ? "保存中…" : "保存设置"}
+						{operation === "save" ? <BusyLabel>保存中</BusyLabel> : "保存设置"}
 					</button>
 					<button type="button" className={btnGhost} disabled={busy} onClick={() => void load()}>
-						重新载入
+						{operation === "load" ? <BusyLabel>载入中</BusyLabel> : "重新载入"}
 					</button>
 				</div>
 				{error ? (
@@ -655,7 +658,7 @@ export default function TtsSettings() {
 					</p>
 					<div className="flex items-center gap-2">
 						<button type="button" className={btnPrimary} disabled={playing || !previewText.trim()} onClick={() => void preview()}>
-							{playing ? "合成中…" : "生成并播放"}
+							{playing ? <BusyLabel>合成中</BusyLabel> : "生成并播放"}
 						</button>
 						{previewUrl ? (
 							<button type="button" className={btnGhost} onClick={clearPreview}>

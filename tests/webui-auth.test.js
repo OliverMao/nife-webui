@@ -150,6 +150,8 @@ test("the page is a login gate, and every API call waits behind it", async () =>
 	assert.equal(page.status, 200);
 	const html = await page.text();
 	assert.match(html, /type="password"/, "the gate should offer a password field");
+	assert.match(html, /class="il-loader"[^>]*data-variant="orbit"/, "login must embed its loader before assets are accessible");
+	assert.match(html, /@keyframes il-turn/, "the inline animation should work without the app stylesheet");
 	assert.ok(!html.includes(`id="app"`), "the app shell must not load before the gate");
 
 	assert.equal((await fetch(url("/api/state?sid=host"))).status, 401);

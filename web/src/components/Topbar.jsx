@@ -1,3 +1,4 @@
+import { Activity } from "./Loading.jsx";
 import { PageHeaderFrame } from "@vetta-org/theme-ui/app-shell/PageHeaderFrame";
 import { PageHeaderTitle } from "@vetta-org/theme-ui/app-shell/PageHeaderTitle";
 import { PageHeaderActionGroup } from "@vetta-org/theme-ui/app-shell/PageHeaderActionGroup";
@@ -31,6 +32,7 @@ export default function Topbar() {
 		materialOpen: S.materialOpen.value,
 		privateMode: S.privateMode.value,
 		privateBusy: S.privateBusy.value || S.newBusy.value,
+		changingPrivacy: S.privateBusy.value,
 		online: S.online.value,
 		streaming: S.streaming.value,
 	}));
@@ -83,7 +85,7 @@ export default function Topbar() {
 							? "隐私对话 · 点击关闭并丢弃本地会话"
 							: "开启隐私对话 · 本地不保存会话文件，工具操作和上传仍可能留存"
 					}
-					icon={
+					icon={t.changingPrivacy ? <Activity size={16} /> :
 						<span
 							className={cn(
 								"h-4 w-4",
@@ -97,13 +99,12 @@ export default function Topbar() {
 				{triggerVisible && (
 					<GlassButton title="设置" aria-label="设置" icon={<span className="icon-[solar--settings-linear] h-4 w-4" />} onClick={() => void S.openSettings("general")} />
 				)}
-				<span
-					className={cn(
-						"mx-1 inline-block h-2 w-2 rounded-full",
-						!t.online ? "bg-destructive" : t.streaming ? "bg-primary pulse-soft" : "bg-emerald-500",
-					)}
-					title={!t.online ? "离线" : t.streaming ? "运行中" : "在线"}
-				/>
+				{t.online && t.streaming ? (
+					<Activity variant="signal" size={16} className="text-primary" label="运行中" />
+				) : (
+					<span className={cn("mx-1 inline-block h-2 w-2 rounded-full", t.online ? "bg-emerald-500" : "bg-destructive")}
+						title={t.online ? "在线" : "离线"} />
+				)}
 			</PageHeaderActionGroup>
 		</PageHeaderFrame>
 	);
