@@ -69,7 +69,9 @@ const shimUrl = pathToFileURL(shimPath).href;
 registerHooks({
 	resolve(specifier, context, nextResolve) {
 		// the shims re-export the real modules: let those through or they would import themselves
-		if (specifier === "node:child_process" && context.parentURL !== shimUrl) return { url: shimUrl, shortCircuit: true };
+		// Exercise the real Windows ACL writer on the scratch ModelHub config only.
+		if (specifier === "node:child_process" && context.parentURL !== shimUrl &&
+			!context.parentURL?.endsWith("/config/windows-private-file.ts")) return { url: shimUrl, shortCircuit: true };
 		if (specifier === "nife-coding-agent" && nifeShimUrl && context.parentURL !== nifeShimUrl) {
 			return { url: nifeShimUrl, shortCircuit: true };
 		}

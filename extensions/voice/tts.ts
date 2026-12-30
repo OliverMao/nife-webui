@@ -42,7 +42,7 @@ import { createHash } from "node:crypto";
 import { readFile, rm, stat } from "node:fs/promises";
 import { updateConfig } from "../config/store.ts";
 import { homedir } from "node:os";
-import { dirname, extname, join } from "node:path";
+import { dirname, extname, join, win32 } from "node:path";
 import { getAgentDir } from "nife-coding-agent";
 
 export interface StoredTtsConfig {
@@ -514,14 +514,19 @@ export async function localFileFingerprint(source: string): Promise<string> {
 	}
 }
 
+// win32.basename understands both separators, including mixed paths on non-Windows hosts.
+function referenceFileName(source: string): string {
+	const path = /^https?:\/\//i.test(source) ? new URL(source).pathname : source;
+	return win32.basename(path);
+}
+
 /**
  * A stable vLLM-Omni voice name for a reference locator: a slug of its file name plus a short
  * hash of the full locator, so two references sharing a basename do not collide while the same
  * locator always maps to the same (overwritten) voice.
  */
 export function voiceNameForReference(source: string): string {
-	const withoutQuery = source.split("?")[0];
-	const base = withoutQuery.slice(withoutQuery.lastIndexOf("/") + 1).replace(/\.[^.\\/]+$/, "");
+	const base = referenceFileName(source).replace(/\.[^.\\/]+$/, "");
 	const slug = base.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "").slice(0, 48).toLowerCase() || "reference";
 	const hash = createHash("sha1").update(source).digest("hex").slice(0, 8);
 	return `nife-${slug}-${hash}`;
@@ -593,7 +598,15 @@ export async function effectiveCloneMode(config: StoredTtsConfig): Promise<Clone
 export async function referenceCacheValid(config: StoredTtsConfig, mode: CloneMode): Promise<boolean> {
 	if (!config.referenceInputId) return false;
 	if (mode === "voice" && config.referenceIdKind !== "voice") return false;
-	if (mode === "input-id" && config.referenceIdKind === "voice") return false;
+	if (mode === "input-id" && config.referenceIdKind && config.referenceIdKind !== "input-id") return false;
+	// Pre-1.0.1 voice IDs could include Windows directories. Invalidate our
+	// generated IDs for the same locator, but keep opaque IDs set by the server.
+	if (mode === "voice" && config.referenceAudio?.includes("\\")) {
+		const name = voiceNameForReference(config.referenceAudio);
+		const id = config.referenceInputId;
+		const suffix = name.slice(name.lastIndexOf("-"));
+		if (id.startsWith("nife-") && id.endsWith(suffix) && id !== name) return false;
+	}
 	const current = await localFileFingerprint(config.referenceAudio);
 	if (current && config.referenceFingerprint && current !== config.referenceFingerprint) return false;
 	return true;
@@ -644,8 +657,7 @@ async function uploadVoiceReference(config: StoredTtsConfig): Promise<{ id: stri
 	const { bytes, contentType } = await loadReferenceAudio(config.referenceAudio);
 	if (bytes.length > 10 * 1024 * 1024) throw new Error("reference audio exceeds the 10 MB voice upload limit");
 	const name = voiceNameForReference(config.referenceAudio);
-	const withoutQuery = config.referenceAudio.split("?")[0];
-	const fileName = withoutQuery.slice(withoutQuery.lastIndexOf("/") + 1) || "reference.wav";
+	const fileName = referenceFileName(config.referenceAudio) || "reference.wav";
 	const form = new FormData();
 	form.append("audio_sample", new Blob([new Uint8Array(bytes)], { type: contentType }), fileName);
 	form.append("name", name);

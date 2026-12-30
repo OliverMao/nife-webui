@@ -11,6 +11,9 @@
  */
 import { readFile } from "node:fs/promises";
 import { updateConfig } from "./store.ts";
+import { writeWindowsPrivateFile } from "./windows-private-file.ts";
+
+const privateWriter = process.platform === "win32" ? writeWindowsPrivateFile : undefined;
 
 export interface SyncRecord {
 	version: number | null;
@@ -96,7 +99,7 @@ export function resolveModelhubConfig(config: StoredModelhubConfig): StoredModel
 }
 
 export function saveModelhubConfig(file: string, input: Record<string, unknown>): Promise<StoredModelhubConfig> {
-	return updateConfig(file, loadModelhubConfig, (current) => merge(current, input));
+	return updateConfig(file, loadModelhubConfig, (current) => merge(current, input), privateWriter);
 }
 
 function merge(current: StoredModelhubConfig, input: Record<string, unknown>): StoredModelhubConfig {
@@ -126,5 +129,5 @@ export function recordModelhubSync(
 		const at = new Date().toISOString();
 		for (const entry of applied) lastSync[entry.doc] = { version: entry.version, sha256: entry.sha256, at };
 		return { ...current, lastSync };
-	});
+	}, privateWriter);
 }

@@ -31,8 +31,8 @@
  * configured TTL (default 7 days, 0 disables; NIFE_WEBUI_S3_TTL_DAYS overrides) and empty buckets.
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createReadStream, existsSync } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { getAgentDir } from "nife-coding-agent";
@@ -728,7 +728,7 @@ async function putObject(req: IncomingMessage, res: ServerResponse, shape: S3Sha
 	const objectPath = objectPathFor(shape.bucket, shape.key);
 	await mkdir(dirname(objectPath), { recursive: true });
 	const { maxBytes } = resolveS3Limits(b.s3Config);
-	// A declared length over the cap is refused before the body is touched at all.
+	// Reject a declared oversize before creating a temporary file.
 	const rawLength = req.headers["content-length"];
 	const declaredLength = rawLength === undefined ? NaN : Number(rawLength);
 	if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
@@ -737,27 +737,28 @@ async function putObject(req: IncomingMessage, res: ServerResponse, shape: S3Sha
 	const temporary = `${objectPath}.tmp-${randomBytes(6).toString("hex")}`;
 	const hash = createHash("md5");
 	let size = 0;
-	const output = createWriteStream(temporary);
+	const output = await open(temporary, "wx");
 	try {
-		for await (const chunk of req) {
-			const buffer = chunk as Buffer;
-			size += buffer.length;
-			if (size > maxBytes) {
-				output.destroy();
-				await rm(temporary, { force: true });
-				throw new S3Error(400, "EntityTooLarge", `object exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit`);
+		try {
+			// An early exit from the default iterator destroys the HTTP socket.
+			for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+				const buffer = chunk as Buffer;
+				size += buffer.length;
+				if (size > maxBytes) {
+					throw new S3Error(400, "EntityTooLarge", `object exceeds the ${Math.round(maxBytes / 1024 / 1024)} MB limit`);
+				}
+				hash.update(buffer);
+				await output.writeFile(buffer);
 			}
-			hash.update(buffer);
-			if (!output.write(buffer)) await new Promise<void>((done) => output.once("drain", done));
+		} finally {
+			await output.close();
 		}
-		await new Promise<void>((done, fail) => output.end((error?: Error | null) => (error ? fail(error) : done())));
+		await rename(temporary, objectPath);
 	}
 	catch (error) {
-		output.destroy();
 		await rm(temporary, { force: true });
 		throw error;
 	}
-	await rename(temporary, objectPath);
 	const etag = hash.digest("hex");
 	const key = objectPath.slice(dir.length + 1).split(sep).join("/");
 	await writeMeta(objectPath, {
@@ -981,10 +982,15 @@ export async function handleS3Request(
 			res.destroy();
 			return;
 		}
-		// Answering before the request body was consumed would leave a half-read socket in the
-		// client's pool; close it along with the error instead.
 		const method = (req.method ?? "").toUpperCase();
-		if (method !== "GET" && method !== "HEAD" && !req.readableEnded) res.setHeader("connection", "close");
+		if (error instanceof S3Error && error.code === "EntityTooLarge") {
+			// Discard pending bytes without buffering. Closing while the client is still
+			// sending can reset the socket before it receives the XML error on Windows.
+			req.resume();
+		} else if (method !== "GET" && method !== "HEAD" && !req.readableEnded) {
+			// Other rejections (including failed auth) should not keep accepting the body.
+			res.setHeader("connection", "close");
+		}
 		sendError(res, error, resource);
 	}
 }

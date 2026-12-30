@@ -15,7 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import { extname } from "node:path";
-import { putObjectToUpstream, resolveUpstream, type S3Config, type S3UpstreamConfig } from "../files/s3.ts";
+import { putObjectToUpstream, resolveUpstream, upstreamObjectUrl, type S3Config, type S3UpstreamConfig } from "../files/s3.ts";
 import {
 	effectiveCloneMode,
 	loadReferenceAudio,
@@ -48,13 +48,14 @@ export async function stageReferenceForUpstream(
 	if (!upstream) return config;
 	const fingerprint = await localFileFingerprint(config.referenceAudio);
 	if (!fingerprint) return config;
-	let url = config.referenceIdKind === "upstream" && config.referenceFingerprint === fingerprint ? config.referenceInputId : "";
-	if (!url) {
+	const extension = extname(config.referenceAudio).toLowerCase();
+	const key = `tts-ref/${voiceNameForReference(config.referenceAudio)}${/^\.[a-z0-9]{1,5}$/.test(extension) ? extension : ".bin"}`;
+	const version = createHash("sha1").update(fingerprint).digest("hex").slice(0, 8);
+	const url = `${upstreamObjectUrl(upstream, key)}?v=${version}`;
+	// Older Windows uploads embedded directory names. Never forward those cached URLs.
+	if (config.referenceIdKind !== "upstream" || config.referenceFingerprint !== fingerprint || config.referenceInputId !== url) {
 		const { bytes } = await loadReferenceAudio(config.referenceAudio);
-		const extension = extname(config.referenceAudio.split("?")[0]).toLowerCase();
-		const key = `tts-ref/${voiceNameForReference(config.referenceAudio)}${/^\.[a-z0-9]{1,5}$/.test(extension) ? extension : ".bin"}`;
-		const version = createHash("sha1").update(fingerprint).digest("hex").slice(0, 8);
-		url = `${await putObjectToUpstream(upstream, key, bytes)}?v=${version}`;
+		await putObjectToUpstream(upstream, key, bytes);
 		if (config.referenceAudio === stored.referenceAudio && config.url === stored.url && config.apiKey === stored.apiKey) {
 			await saveTtsConfig({
 				referenceInputId: url,

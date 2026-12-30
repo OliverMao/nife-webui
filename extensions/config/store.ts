@@ -10,6 +10,8 @@ export function updateConfig<T extends object>(
 	file: string,
 	load: (file: string) => Promise<T>,
 	merge: (current: T) => T,
+	writeTemporary: (path: string, data: string) => Promise<void> = (path, data) =>
+		writeFile(path, data, { mode: 0o600, flag: "wx" }),
 ): Promise<T> {
 	const previous = writes.get(file);
 	const job = (async () => {
@@ -20,7 +22,7 @@ export function updateConfig<T extends object>(
 		await mkdir(dirname(file), { recursive: true });
 		const temporary = `${file}.${randomUUID()}.tmp`;
 		try {
-			await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx" });
+			await writeTemporary(temporary, `${JSON.stringify(next, null, 2)}\n`);
 			await rename(temporary, file);
 		} catch (error) {
 			await unlink(temporary).catch(() => {});

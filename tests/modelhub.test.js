@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -68,10 +69,33 @@ test("env vars override the saved modelhub config field by field", async (t) => 
 	assert.equal(effective.password, "saved-pass");
 });
 
-test("modelhub config file is written with 0600 permissions", async (t) => {
-	const file = join(await scratch(t), "modelhub.json");
-	await saveModelhubConfig(file, { url: "https://hub.example.com", username: "alice", password: "secret-1" });
-	const { stat } = await import("node:fs/promises");
-	assert.equal((await stat(file)).mode & 0o777, 0o600);
-	assert.ok((await readFile(file, "utf8")).includes("secret-1"));
+async function checkPrivate(file) {
+	if (process.platform !== "win32") {
+		assert.equal((await stat(file)).mode & 0o777, 0o600);
+		return;
+	}
+	// stat.mode cannot report who can read a Windows file. Inspect the final
+	// file independently of the writer, after the atomic rename.
+	const check = `
+		$ErrorActionPreference = 'Stop'
+		$acl = [IO.File]::GetAccessControl($env:TEST_CONFIG)
+		$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+		if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1) { throw 'Inherited or extra permissions' }
+		if ($rules[0].IdentityReference -ne [Security.Principal.WindowsIdentity]::GetCurrent().User) { throw 'Wrong user' }
+		if ($rules[0].AccessControlType -ne 'Allow' -or $rules[0].FileSystemRights -ne 'FullControl') { throw 'Wrong rights' }
+	`;
+	execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", check], {
+		windowsHide: true, encoding: "utf8", env: { ...process.env, TEST_CONFIG: file },
+	});
+}
+
+test("modelhub config is private on save and sync (0600 or current user DACL)", async (t) => {
+	const file = join(await scratch(t), "模型 [test] 'config'.json");
+	await writeFile(file, "{}", { mode: 0o644 });
+	const password = "中文-1$()'&";
+	await saveModelhubConfig(file, { url: "https://hub.example.com", username: "alice", password });
+	await checkPrivate(file);
+	await recordModelhubSync(file, [{ doc: "models", version: 1, sha256: "test" }]);
+	await checkPrivate(file);
+	assert.equal(JSON.parse(await readFile(file, "utf8")).password, password);
 });

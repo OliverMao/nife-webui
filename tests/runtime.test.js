@@ -25,6 +25,7 @@ import {
 	voiceNameForReference,
 } from "../extensions/voice/tts.ts";
 import { RemoteHost } from "../extensions/ssh/transport.ts";
+import { stageReferenceForUpstream } from "../extensions/voice/synthesize.ts";
 
 async function scratch(t) {
 	const dir = await mkdtemp(join(tmpdir(), "nife-tests-"));
@@ -288,6 +289,47 @@ test("TTS voice names are stable, locator-specific and server-safe", () => {
 	assert.notEqual(name, voiceNameForReference("/other/My Voice #1.wav"));
 	// an unusable basename falls back to a safe placeholder
 	assert.match(voiceNameForReference("???"), /^nife-reference-[0-9a-f]{8}$/);
+	for (const source of [
+		"C:\\Users\\alice\\recordings\\voice.wav",
+		"\\\\server\\share\\alice\\voice.wav",
+		"D:/recordings/alice\\voice.wav",
+		"https://example.invalid/alice/voice.wav?next=/secret",
+	]) assert.match(voiceNameForReference(source), /^nife-voice-[0-9a-f]{8}$/);
+});
+
+test("TTS invalidates directory-bearing Windows voice IDs without discarding provider IDs", async () => {
+	const referenceAudio = "C:\\Users\\alice\\voice.wav";
+	const config = { referenceAudio, referenceIdKind: "voice", referenceInputId: voiceNameForReference(referenceAudio) };
+	const legacy = config.referenceInputId.replace("nife-voice-", "nife-c-users-alice-voice-");
+	assert.equal(await referenceCacheValid({ ...config, referenceInputId: legacy }, "voice"), false);
+	assert.equal(await referenceCacheValid(config, "voice"), true);
+	assert.equal(await referenceCacheValid({ ...config, referenceInputId: "server-123" }, "voice"), true);
+	assert.equal(await referenceCacheValid({ ...config, referenceIdKind: "upstream" }, "input-id"), false);
+});
+
+test("TTS replaces cached upstream URLs that contain local directory names", async t => {
+	const referenceAudio = join(await scratch(t), "voice.wav");
+	await writeFile(referenceAudio, "RIFF-fake");
+	const config = {
+		referenceAudio, referenceMode: "auto", referenceIdKind: "upstream",
+		referenceFingerprint: await localFileFingerprint(referenceAudio),
+		referenceInputId: "https://files.invalid/bucket/tts-ref/nife-c-users-alice-voice-12345678.wav?v=12345678",
+	};
+	const upstream = { endpoint: "https://files.invalid", bucket: "bucket", region: "test", accessKey: "fake", secretKey: "fake" };
+	const previous = globalThis.fetch;
+	t.after(() => { globalThis.fetch = previous; });
+	const puts = [];
+	globalThis.fetch = async (url, init) => {
+		assert.equal(init.method, "PUT");
+		puts.push(String(url));
+		return new Response(null, { status: 200 });
+	};
+	const next = await stageReferenceForUpstream(upstream, config, {});
+	assert.equal(puts.length, 1);
+	assert.match(puts[0], /\/tts-ref\/nife-voice-[a-f0-9]{8}\.wav$/);
+	assert.equal(next.referenceAudio.split("?")[0], puts[0]);
+	await stageReferenceForUpstream(upstream, { ...config, referenceInputId: next.referenceAudio }, {});
+	assert.equal(puts.length, 1);
 });
 
 test("TTS clone mode resolves explicit dialects, cached ids and the auto probe", async t => {
@@ -397,6 +439,7 @@ test("TTS voice upload posts the multipart form to /v1/audio/voices", async t =>
 	assert.equal(seen.init.body.get("ref_text"), "transcript");
 	const sample = seen.init.body.get("audio_sample");
 	assert.ok(sample instanceof Blob);
+	assert.equal(sample.name, "克隆 样本.wav");
 	assert.equal(sample.type, "audio/wav");
 });
 

@@ -501,6 +501,31 @@ test("S3 listing, bucket lifecycle and traversal safety", async (t) => {
 	assert.deepEqual((await readdir(join(dir, "webui", "s3", "library", "a"))).sort(), ["two.txt", "two.txt.meta"]);
 });
 
+test("S3 rejects oversized fixed and chunked PUTs with XML and keeps the previous object intact", async (t) => {
+	const dir = await scratch(t);
+	useAgentDir(t, dir);
+	useEnv(t, "NIFE_WEBUI_S3_MAX_MB", "1");
+	const { base } = await s3Server(t);
+	const bucket = base + "/size-limit";
+	const object = bucket + "/sample.bin";
+	const put = (body) => fetch(object + "?t=testtoken", { method: "PUT", duplex: "half", body });
+	assert.equal((await fetch(bucket + "?t=testtoken", { method: "PUT" })).status, 200);
+	const limit = 1024 * 1024;
+	const valid = Buffer.alloc(limit, 17);
+	valid[limit - 1] = 42;
+	assert.equal((await put(valid)).status, 200);
+	async function* chunked() {
+		for (let i = 0; i < 32; i++) yield Buffer.alloc(64 * 1024, 1);
+	}
+	for (const body of [Buffer.alloc(limit + 1), chunked()]) {
+		const rejected = await put(body);
+		assert.equal(rejected.status, 400);
+		assert.match(await rejected.text(), /<Code>EntityTooLarge<\/Code>/);
+		assert.deepEqual(Buffer.from(await (await fetch(object)).arrayBuffer()), valid);
+		assert.deepEqual((await readdir(join(dir, "webui", "s3", "size-limit"))).sort(), ["sample.bin", "sample.bin.meta"]);
+	}
+});
+
 test("S3 pruning removes objects past the TTL and empties buckets", async (t) => {
 	const dir = await scratch(t);
 	useAgentDir(t, dir);
